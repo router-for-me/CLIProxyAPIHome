@@ -5,18 +5,24 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	copilotauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/copilot"
@@ -29,6 +35,7 @@ import (
 	xaiauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/util"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
@@ -43,22 +50,20 @@ const (
 	codexAuthURL     = "https://auth.openai.com/oauth/authorize"
 	codexRedirectURI = "http://localhost:1455/auth/callback"
 
-	antigravityAuthEndpoint     = "https://accounts.google.com/o/oauth2/v2/auth"
-	antigravityTokenEndpoint    = "https://oauth2.googleapis.com/token"
-	antigravityUserInfoEndpoint = "https://www.googleapis.com/oauth2/v2/userinfo?alt=json"
-	antigravityCallbackPort     = 51121
-	antigravityAPIEndpoint      = "https://cloudcode-pa.googleapis.com"
-	antigravityDailyAPIEndpoint = "https://daily-cloudcode-pa.googleapis.com"
-	antigravityAPIVersion       = "v1internal"
-	antigravityFallbackVersion  = "1.21.9"
-	antigravityNodeAPIClientUA  = "google-api-nodejs-client/10.3.0"
-	antigravityGoogAPIClientUA  = "gl-node/22.21.1"
+	antigravityAuthEndpoint                           = "https://accounts.google.com/o/oauth2/v2/auth"
+	antigravityTokenEndpoint                          = "https://oauth2.googleapis.com/token"
+	antigravityUserInfoEndpoint                       = "https://www.googleapis.com/oauth2/v2/userinfo?alt=json"
+	antigravityCallbackPort                           = 51121
+	antigravityDailyAPIEndpoint                       = "https://daily-cloudcode-pa.googleapis.com"
+	antigravityAPIVersion                             = "v1internal"
+	antigravityFallbackVersion                        = "2.35.2"
+	antigravityLoadCodeAssistModeFullEligibilityCheck = "FULL_ELIGIBILITY_CHECK"
 )
 
 var (
-	errInvalidOAuthState   = errors.New("invalid oauth state")
-	errUnsupportedProvider = errors.New("unsupported oauth provider")
-	antigravityScopes      = []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile", "https://www.googleapis.com/auth/cclog", "https://www.googleapis.com/auth/experimentsandconfigs"}
+	errInvalidOAuthState           = errors.New("invalid oauth state")
+	errUnsupportedProvider         = errors.New("unsupported oauth provider")
+	antigravityOnboardPollInterval = 2 * time.Second
 )
 
 type pkceCodes struct {
@@ -128,6 +133,12 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 
 // RequestAntigravityToken handles request antigravity token.
 func (h *Handler) RequestAntigravityToken(c *gin.Context) {
+	pkce, errPKCE := generatePKCECodes()
+	if errPKCE != nil {
+		log.Errorf("cluster oauth: failed to generate antigravity PKCE codes: %v", errPKCE)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
+		return
+	}
 	state, errState := generateOAuthState("agv")
 	if errState != nil {
 		log.Errorf("cluster oauth: failed to generate antigravity state: %v", errState)
@@ -135,9 +146,11 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		return
 	}
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", antigravityCallbackPort)
-	authURL := buildAntigravityAuthURL(state, redirectURI)
+	authURL := buildAntigravityAuthURL(state, redirectURI, pkce)
 	if errRegister := h.registerOAuthSession(c, "antigravity", state, map[string]any{
-		"redirect_uri": redirectURI,
+		"redirect_uri":   redirectURI,
+		"code_verifier":  pkce.CodeVerifier,
+		"code_challenge": pkce.CodeChallenge,
 	}); errRegister != nil {
 		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errRegister)
 		return
@@ -854,6 +867,9 @@ func (h *Handler) exchangeAntigravityCallback(ctx context.Context, code string, 
 	form.Set("client_secret", antigravity.ClientSecret)
 	form.Set("redirect_uri", redirectURI)
 	form.Set("grant_type", "authorization_code")
+	if codeVerifier := stringFromAny(data["code_verifier"]); codeVerifier != "" {
+		form.Set("code_verifier", codeVerifier)
+	}
 
 	req, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, antigravityTokenEndpoint, strings.NewReader(form.Encode()))
 	if errRequest != nil {
@@ -861,7 +877,9 @@ func (h *Handler) exchangeAntigravityCallback(ctx context.Context, code string, 
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, errDo := h.oauthHTTPClient().Do(req)
+	httpClient, cleanup := h.oauthAntigravityHTTPClient()
+	defer cleanup()
+	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
 		return errDo
 	}
@@ -1032,15 +1050,19 @@ func buildCodexAuthURL(state string, pkce *pkceCodes) string {
 }
 
 // buildAntigravityAuthURL builds an antigravity auth url.
-func buildAntigravityAuthURL(state, redirectURI string) string {
+func buildAntigravityAuthURL(state, redirectURI string, pkce *pkceCodes) string {
 	params := url.Values{}
 	params.Set("access_type", "offline")
 	params.Set("client_id", antigravity.ClientID)
 	params.Set("prompt", "consent")
 	params.Set("redirect_uri", redirectURI)
 	params.Set("response_type", "code")
-	params.Set("scope", strings.Join(antigravityScopes, " "))
+	params.Set("scope", strings.Join(antigravity.Scopes, " "))
 	params.Set("state", state)
+	if pkce != nil && strings.TrimSpace(pkce.CodeChallenge) != "" {
+		params.Set("code_challenge", pkce.CodeChallenge)
+		params.Set("code_challenge_method", "S256")
+	}
 	return antigravityAuthEndpoint + "?" + params.Encode()
 }
 
@@ -1067,7 +1089,10 @@ func (h *Handler) fetchAntigravityEmail(ctx context.Context, accessToken string)
 		return "", errRequest
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(accessToken))
-	resp, errDo := h.oauthHTTPClient().Do(req)
+	req.Header.Set("User-Agent", home.AntigravityRequestUserAgent(""))
+	httpClient, cleanup := h.oauthAntigravityHTTPClient()
+	defer cleanup()
+	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
 		return "", errDo
 	}
@@ -1090,35 +1115,301 @@ func (h *Handler) fetchAntigravityEmail(ctx context.Context, accessToken string)
 	return email, nil
 }
 
-// fetchAntigravityProjectID fetches an antigravity project id.
-func (h *Handler) fetchAntigravityProjectID(ctx context.Context, accessToken string) (string, error) {
-	// Validate request inputs before mutating persisted state.
-	accessToken = strings.TrimSpace(accessToken)
-	if accessToken == "" {
-		return "", fmt.Errorf("antigravity project: missing access token")
+// validateAntigravityDynamicEndpointURL validates and normalizes a dynamic
+// Google API endpoint URL returned by Antigravity loadCodeAssist responses.
+func validateAntigravityDynamicEndpointURL(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n?#") {
+		return "", false
 	}
-	userAgent := cpasdkauth.AntigravityRequestUserAgent("")
+	trimmed = strings.TrimRight(trimmed, "/")
+	parsed, errParse := url.Parse(trimmed)
+	if errParse != nil || parsed == nil {
+		return "", false
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return "", false
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.RawFragment != "" {
+		return "", false
+	}
+	if parsed.Path != "" || parsed.RawPath != "" || parsed.Opaque != "" {
+		return "", false
+	}
+	if parsed.Host == "" {
+		return "", false
+	}
+	if strings.Contains(parsed.Host, ":") {
+		splitHost, port, errSplit := net.SplitHostPort(parsed.Host)
+		if errSplit != nil || splitHost == "" || port != "443" {
+			return "", false
+		}
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host == "" {
+		return "", false
+	}
+	if _, errIP := netip.ParseAddr(host); errIP == nil {
+		return "", false
+	}
+	if !isValidTrustedGoogleAPIsHost(host) {
+		return "", false
+	}
+	return "https://" + host, true
+}
+
+func isValidTrustedGoogleAPIsHost(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	if host != "googleapis.com" && !strings.HasSuffix(host, ".googleapis.com") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			isLower := ch >= 'a' && ch <= 'z'
+			isDigit := ch >= '0' && ch <= '9'
+			if !isLower && !isDigit && ch != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func antigravityOnboardingBaseURLs(dynamicEndpoint string) []string {
+	if normalized, ok := validateAntigravityDynamicEndpointURL(dynamicEndpoint); ok && normalized != antigravityDailyAPIEndpoint {
+		return []string{normalized, antigravityDailyAPIEndpoint}
+	}
+	return []string{antigravityDailyAPIEndpoint}
+}
+
+// antigravityNoRedirectHTTPClient returns a shallow copy of client with automatic
+// HTTP redirect following disabled so shared clients are never mutated.
+func antigravityNoRedirectHTTPClient(client *http.Client) *http.Client {
+	if client == nil {
+		return &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	copied := *client
+	copied.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &copied
+}
+
+type antigravityOAuthRPCError struct {
+	code    int
+	status  string
+	message string
+}
+
+func (e antigravityOAuthRPCError) summary() string {
+	parts := make([]string, 0, 3)
+	if e.code != 0 {
+		parts = append(parts, fmt.Sprintf("code=%d", e.code))
+	}
+	if e.status != "" {
+		parts = append(parts, "status="+e.status)
+	}
+	if e.message != "" {
+		msg := e.message
+		if len(msg) > 200 {
+			msg = msg[:200]
+		}
+		parts = append(parts, msg)
+	}
+	if len(parts) == 0 {
+		return "unknown RPC error"
+	}
+	return strings.Join(parts, ": ")
+}
+
+func parseAntigravityOAuthGoogleRPCError(body []byte) (antigravityOAuthRPCError, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return antigravityOAuthRPCError{}, false
+	}
+	top := ojson.ParseBytes(trimmed)
+	var errNode ojson.Result
+	switch {
+	case top.IsObject():
+		errNode = top.Get("error")
+		if !errNode.Exists() || errNode.Type == ojson.Null {
+			errNode = top.Get("response.error")
+		}
+	case top.IsArray():
+		for _, elem := range top.Array() {
+			if !elem.IsObject() {
+				continue
+			}
+			candidate := elem.Get("error")
+			if !candidate.Exists() || candidate.Type == ojson.Null {
+				candidate = elem.Get("response.error")
+			}
+			if candidate.Exists() && candidate.Type != ojson.Null {
+				errNode = candidate
+				break
+			}
+		}
+	default:
+		return antigravityOAuthRPCError{}, false
+	}
+	if !errNode.Exists() || errNode.Type == ojson.Null {
+		return antigravityOAuthRPCError{}, false
+	}
+	if errNode.Type == ojson.String {
+		errStr := strings.TrimSpace(errNode.Str)
+		if errStr == "" {
+			return antigravityOAuthRPCError{}, false
+		}
+		return antigravityOAuthRPCError{status: errStr, message: errStr}, true
+	}
+	if !errNode.IsObject() {
+		return antigravityOAuthRPCError{}, false
+	}
+	var out antigravityOAuthRPCError
+	if codeNode := errNode.Get("code"); codeNode.Exists() && codeNode.Type != ojson.Null {
+		rawCode := ""
+		switch codeNode.Type {
+		case ojson.Number:
+			rawCode = strings.TrimSpace(codeNode.Raw)
+		case ojson.String:
+			rawCode = strings.TrimSpace(codeNode.Str)
+		}
+		if parsedCode, errParse := strconv.ParseInt(rawCode, 10, 64); errParse == nil && parsedCode >= 0 && parsedCode <= math.MaxInt {
+			out.code = int(parsedCode)
+		}
+	}
+	out.status = strings.TrimSpace(errNode.Get("status").String())
+	out.message = strings.TrimSpace(errNode.Get("message").String())
+	details := errNode.Get("details")
+	hasDetails := details.Exists() && details.IsArray() && len(details.Array()) > 0
+	if out.code == 0 && out.status == "" && out.message == "" && !hasDetails {
+		return antigravityOAuthRPCError{}, false
+	}
+	return out, true
+}
+
+func antigravityOAuthRPCErrorHTTPCode(rpcCode int, rpcStatus string) int {
+	if rpcCode >= http.StatusBadRequest && rpcCode <= 599 {
+		return rpcCode
+	}
+	switch rpcCode {
+	case 1:
+		return 499
+	case 2:
+		return http.StatusInternalServerError
+	case 3:
+		return http.StatusBadRequest
+	case 4:
+		return http.StatusGatewayTimeout
+	case 5:
+		return http.StatusNotFound
+	case 6:
+		return http.StatusConflict
+	case 7:
+		return http.StatusForbidden
+	case 8:
+		return http.StatusTooManyRequests
+	case 9:
+		return http.StatusBadRequest
+	case 10:
+		return http.StatusConflict
+	case 11:
+		return http.StatusBadRequest
+	case 12:
+		return http.StatusNotImplemented
+	case 13:
+		return http.StatusInternalServerError
+	case 14:
+		return http.StatusServiceUnavailable
+	case 15:
+		return http.StatusInternalServerError
+	case 16:
+		return http.StatusUnauthorized
+	}
+	switch strings.ToUpper(strings.TrimSpace(rpcStatus)) {
+	case "CANCELLED":
+		return 499
+	case "UNKNOWN":
+		return http.StatusInternalServerError
+	case "INVALID_ARGUMENT":
+		return http.StatusBadRequest
+	case "DEADLINE_EXCEEDED":
+		return http.StatusGatewayTimeout
+	case "NOT_FOUND":
+		return http.StatusNotFound
+	case "ALREADY_EXISTS":
+		return http.StatusConflict
+	case "PERMISSION_DENIED":
+		return http.StatusForbidden
+	case "RESOURCE_EXHAUSTED":
+		return http.StatusTooManyRequests
+	case "FAILED_PRECONDITION":
+		return http.StatusBadRequest
+	case "ABORTED":
+		return http.StatusConflict
+	case "OUT_OF_RANGE":
+		return http.StatusBadRequest
+	case "UNIMPLEMENTED":
+		return http.StatusNotImplemented
+	case "INTERNAL":
+		return http.StatusInternalServerError
+	case "UNAVAILABLE":
+		return http.StatusServiceUnavailable
+	case "DATA_LOSS":
+		return http.StatusInternalServerError
+	case "UNAUTHENTICATED":
+		return http.StatusUnauthorized
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+// loadAntigravityCodeAssist calls the fixed loadCodeAssist endpoint with
+// FULL_ELIGIBILITY_CHECK and returns the decoded response plus any validated
+// per-flow dynamic endpointUrl.
+func (h *Handler) loadAntigravityCodeAssist(ctx context.Context, accessToken string) (map[string]any, string, error) {
+	userAgent := home.AntigravityRequestUserAgent("")
 	loadReqBody := map[string]any{
 		"metadata": map[string]string{
 			"ideType": "ANTIGRAVITY",
 		},
+		"mode": antigravityLoadCodeAssistModeFullEligibilityCheck,
 	}
 	rawBody, errMarshal := json.Marshal(loadReqBody)
 	if errMarshal != nil {
-		return "", fmt.Errorf("marshal request body: %w", errMarshal)
+		return nil, "", fmt.Errorf("marshal request body: %w", errMarshal)
 	}
+	// Always query the fixed endpoint so a broken dynamic endpoint never wedges future discoveries.
 	endpointURL := fmt.Sprintf("%s/%s:loadCodeAssist", antigravityDailyAPIEndpoint, antigravityAPIVersion)
 	req, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(rawBody))
 	if errRequest != nil {
-		return "", fmt.Errorf("create request: %w", errRequest)
+		return nil, "", fmt.Errorf("create request: %w", errRequest)
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 
-	resp, errDo := h.oauthHTTPClient().Do(req)
+	httpClient, cleanup := h.oauthAntigravityHTTPClient()
+	defer cleanup()
+	resp, errDo := antigravityNoRedirectHTTPClient(httpClient).Do(req)
 	if errDo != nil {
-		return "", fmt.Errorf("execute request: %w", errDo)
+		return nil, "", fmt.Errorf("execute request: %w", errDo)
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
@@ -1127,14 +1418,40 @@ func (h *Handler) fetchAntigravityProjectID(ctx context.Context, accessToken str
 	}()
 	bodyBytes, errRead := io.ReadAll(resp.Body)
 	if errRead != nil {
-		return "", fmt.Errorf("read response: %w", errRead)
+		return nil, "", fmt.Errorf("read response: %w", errRead)
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("request failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+		return nil, "", fmt.Errorf("request failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+	}
+	if rpcErr, hasRPC := parseAntigravityOAuthGoogleRPCError(bodyBytes); hasRPC {
+		return nil, "", fmt.Errorf("antigravity loadCodeAssist RPC error: %s", rpcErr.summary())
 	}
 	var loadResp map[string]any
 	if errDecode := json.Unmarshal(bodyBytes, &loadResp); errDecode != nil {
-		return "", fmt.Errorf("decode response: %w", errDecode)
+		return nil, "", fmt.Errorf("decode response: %w", errDecode)
+	}
+	dynamicEndpoint := ""
+	for _, key := range []string{"endpointUrl", "endpoint_url"} {
+		if rawEndpoint, okEP := loadResp[key].(string); okEP {
+			if normalized, okValid := validateAntigravityDynamicEndpointURL(rawEndpoint); okValid {
+				dynamicEndpoint = normalized
+				break
+			}
+		}
+	}
+	return loadResp, dynamicEndpoint, nil
+}
+
+// fetchAntigravityProjectID fetches an antigravity project id.
+func (h *Handler) fetchAntigravityProjectID(ctx context.Context, accessToken string) (string, error) {
+	// Validate request inputs before mutating persisted state.
+	accessToken = strings.TrimSpace(accessToken)
+	if accessToken == "" {
+		return "", fmt.Errorf("antigravity project: missing access token")
+	}
+	loadResp, dynamicEndpoint, errLoad := h.loadAntigravityCodeAssist(ctx, accessToken)
+	if errLoad != nil {
+		return "", errLoad
 	}
 	projectID := geminiProjectIDFromMap(loadResp)
 	if projectID != "" {
@@ -1156,22 +1473,22 @@ func (h *Handler) fetchAntigravityProjectID(ctx context.Context, accessToken str
 			}
 		}
 	}
-	return h.onboardAntigravityUser(ctx, accessToken, tierID)
+	return h.onboardAntigravityUser(ctx, accessToken, tierID, dynamicEndpoint)
 }
 
 // onboardAntigravityUser handles an onboard antigravity user.
-func (h *Handler) onboardAntigravityUser(ctx context.Context, accessToken string, tierID string) (string, error) {
+func (h *Handler) onboardAntigravityUser(ctx context.Context, accessToken string, tierID string, dynamicEndpoint ...string) (string, error) {
 	// Validate request inputs before mutating persisted state.
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	userAgent := antigravityOnboardUserUserAgent()
+	userAgent := home.AntigravityRequestUserAgent("")
 	requestBody := map[string]any{
 		"tierId": strings.TrimSpace(tierID),
 		"metadata": map[string]string{
-			"ide_type":    "ANTIGRAVITY",
-			"ide_version": antigravityVersionFromUserAgent(userAgent),
-			"ide_name":    "antigravity",
+			"ideType":    "ANTIGRAVITY",
+			"ideVersion": antigravityVersionFromUserAgent(userAgent),
+			"ideName":    "antigravity",
 		},
 	}
 	rawBody, errMarshal := json.Marshal(requestBody)
@@ -1179,28 +1496,48 @@ func (h *Handler) onboardAntigravityUser(ctx context.Context, accessToken string
 		return "", fmt.Errorf("marshal request body: %w", errMarshal)
 	}
 
+	httpClient, cleanup := h.oauthAntigravityHTTPClient()
+	defer cleanup()
+	noRedirectClient := antigravityNoRedirectHTTPClient(httpClient)
+
+	resolvedDynamic := ""
+	if len(dynamicEndpoint) > 0 {
+		resolvedDynamic = dynamicEndpoint[0]
+	}
+	baseURLs := antigravityOnboardingBaseURLs(resolvedDynamic)
+	var lastErr error
+	for idx, baseURL := range baseURLs {
+		projectID, fallbackEligible, errOnboard := h.onboardAntigravityUserAtBaseURL(ctx, noRedirectClient, accessToken, baseURL, userAgent, rawBody)
+		if errOnboard == nil {
+			return projectID, nil
+		}
+		lastErr = errOnboard
+		if !fallbackEligible || idx == len(baseURLs)-1 || ctx.Err() != nil {
+			return "", errOnboard
+		}
+		log.Warnf("antigravity onboardUser: dynamic endpoint %s failed (%v); falling back to %s", baseURL, errOnboard, baseURLs[idx+1])
+	}
+	return "", lastErr
+}
+
+func (h *Handler) onboardAntigravityUserAtBaseURL(ctx context.Context, httpClient *http.Client, accessToken, baseURL, userAgent string, rawBody []byte) (string, bool, error) {
 	const maxAttempts = 5
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		reqCtx := ctx
-		if reqCtx == nil {
-			reqCtx = context.Background()
-		}
-		reqCtx, cancel := context.WithTimeout(reqCtx, 30*time.Second)
-		endpointURL := fmt.Sprintf("%s/%s:onboardUser", antigravityAPIEndpoint, antigravityAPIVersion)
+		reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		endpointURL := fmt.Sprintf("%s/%s:onboardUser", baseURL, antigravityAPIVersion)
 		req, errRequest := http.NewRequestWithContext(reqCtx, http.MethodPost, endpointURL, bytes.NewReader(rawBody))
 		if errRequest != nil {
 			cancel()
-			return "", fmt.Errorf("create request: %w", errRequest)
+			return "", false, fmt.Errorf("create request: %w", errRequest)
 		}
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", userAgent)
-		req.Header.Set("X-Goog-Api-Client", antigravityGoogAPIClientUA)
 
-		resp, errDo := h.oauthHTTPClient().Do(req)
+		resp, errDo := httpClient.Do(req)
 		if errDo != nil {
 			cancel()
-			return "", fmt.Errorf("execute request: %w", errDo)
+			return "", ctx.Err() == nil, fmt.Errorf("execute request: %w", errDo)
 		}
 		bodyBytes, errRead := io.ReadAll(resp.Body)
 		if errClose := resp.Body.Close(); errClose != nil {
@@ -1208,50 +1545,63 @@ func (h *Handler) onboardAntigravityUser(ctx context.Context, accessToken string
 		}
 		cancel()
 		if errRead != nil {
-			return "", fmt.Errorf("read response: %w", errRead)
+			return "", false, fmt.Errorf("read response: %w", errRead)
 		}
 		if resp.StatusCode != http.StatusOK {
 			responsePreview := strings.TrimSpace(string(bodyBytes))
 			if len(responsePreview) > 200 {
 				responsePreview = responsePreview[:200]
 			}
-			return "", fmt.Errorf("http %d: %s", resp.StatusCode, responsePreview)
+			fallback := resp.StatusCode == http.StatusNotFound || resp.StatusCode >= http.StatusInternalServerError
+			return "", fallback, fmt.Errorf("http %d: %s", resp.StatusCode, responsePreview)
+		}
+		if rpcErr, hasRPC := parseAntigravityOAuthGoogleRPCError(bodyBytes); hasRPC {
+			mappedHTTP := antigravityOAuthRPCErrorHTTPCode(rpcErr.code, rpcErr.status)
+			fallback := mappedHTTP == http.StatusNotFound || mappedHTTP >= http.StatusInternalServerError
+			return "", fallback, fmt.Errorf("antigravity onboardUser RPC error: %s", rpcErr.summary())
 		}
 		var data map[string]any
 		if errDecode := json.Unmarshal(bodyBytes, &data); errDecode != nil {
-			return "", fmt.Errorf("decode response: %w", errDecode)
+			return "", false, fmt.Errorf("decode response: %w", errDecode)
 		}
 		if done, okDone := data["done"].(bool); okDone && done {
 			if responseData, okResp := data["response"].(map[string]any); okResp {
 				projectID := geminiProjectIDFromMap(responseData)
 				if projectID != "" {
-					return projectID, nil
+					return projectID, false, nil
 				}
 			}
-			return "", fmt.Errorf("no project_id in response")
+			return "", false, fmt.Errorf("no project_id in response")
 		}
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(2 * time.Second):
+		if attempt < maxAttempts && antigravityOnboardPollInterval > 0 {
+			select {
+			case <-ctx.Done():
+				return "", false, ctx.Err()
+			case <-time.After(antigravityOnboardPollInterval):
+			}
+		} else if ctx.Err() != nil {
+			return "", false, ctx.Err()
 		}
 	}
-	return "", nil
+	return "", true, fmt.Errorf("antigravity onboarding did not complete after %d attempts", maxAttempts)
 }
 
-// antigravityOnboardUserUserAgent preserves the legacy onboarding fingerprint.
-func antigravityOnboardUserUserAgent() string {
-	return fmt.Sprintf("antigravity/%s darwin/arm64 %s", antigravityFallbackVersion, antigravityNodeAPIClientUA)
-}
-
-// antigravityVersionFromUserAgent derives antigravity version from user agent.
+// antigravityVersionFromUserAgent derives antigravity version from either the
+// Hub UA family ("antigravity/hub/<ver> ...") or legacy "antigravity/<ver>".
 func antigravityVersionFromUserAgent(userAgent string) string {
 	userAgent = strings.TrimSpace(userAgent)
 	lower := strings.ToLower(userAgent)
-	if !strings.HasPrefix(lower, "antigravity/") {
+	const hubPrefix = "antigravity/hub/"
+	const legacyPrefix = "antigravity/"
+	var rest string
+	switch {
+	case strings.HasPrefix(lower, hubPrefix):
+		rest = userAgent[len(hubPrefix):]
+	case strings.HasPrefix(lower, legacyPrefix):
+		rest = userAgent[len(legacyPrefix):]
+	default:
 		return antigravityFallbackVersion
 	}
-	rest := userAgent[len("antigravity/"):]
 	if idx := strings.IndexAny(rest, " \t"); idx >= 0 {
 		rest = rest[:idx]
 	}
@@ -1406,6 +1756,50 @@ func (h *Handler) oauthHTTPClient() *http.Client {
 		sdkCfg.ProxyURL = strings.TrimSpace(cfg.ProxyURL)
 	}
 	return util.SetProxy(&sdkCfg, &http.Client{Timeout: 60 * time.Second})
+}
+
+// oauthAntigravityHTTPClient returns an isolated HTTP/1.1 no-ALPN client for
+// Antigravity OAuth login and onboarding requests, matching native Hub 2.35.2.
+func (h *Handler) oauthAntigravityHTTPClient() (*http.Client, func()) {
+	client := h.oauthHTTPClient()
+	cleanup := func() {}
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	var base *http.Transport
+	switch transport := client.Transport.(type) {
+	case nil:
+		if defaultTransport, okDefault := http.DefaultTransport.(*http.Transport); okDefault && defaultTransport != nil {
+			base = defaultTransport
+		} else if http.DefaultTransport != nil {
+			return client, cleanup
+		}
+	case *http.Transport:
+		base = transport
+	default:
+		return client, cleanup
+	}
+	var owned *http.Transport
+	if base != nil {
+		owned = base.Clone()
+	} else {
+		owned = &http.Transport{}
+	}
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	owned.Protocols = &protocols
+	owned.ForceAttemptHTTP2 = false
+	owned.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	if owned.TLSClientConfig != nil {
+		owned.TLSClientConfig = owned.TLSClientConfig.Clone()
+	} else {
+		owned.TLSClientConfig = &tls.Config{}
+	}
+	owned.TLSClientConfig.NextProtos = nil
+	owned.MaxIdleConnsPerHost = -1
+	client.Transport = owned
+	cleanup = owned.CloseIdleConnections
+	return client, cleanup
 }
 
 // requestContextOrBackground handles a request context or background.

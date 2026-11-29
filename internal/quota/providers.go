@@ -3,20 +3,28 @@ package quota
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/MoeForge/moego/ojson"
 	cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
+	log "github.com/sirupsen/logrus"
 )
 
 func (c *Collector) probeClaude(ctx context.Context, auth *coreauth.Auth) (probeResult, *probeError) {
@@ -58,17 +66,13 @@ func (c *Collector) probeClaude(ctx context.Context, auth *coreauth.Auth) (probe
 	return result, nil
 }
 
-var antigravityCodeAssistRequestBody = []byte(`{"metadata":{"ideType":"ANTIGRAVITY"}}`)
+var antigravityCodeAssistRequestBody = []byte(`{"metadata":{"ideType":"ANTIGRAVITY"},"mode":"FULL_ELIGIBILITY_CHECK"}`)
 
 func (c *Collector) probeAntigravity(ctx context.Context, auth *coreauth.Auth) (probeResult, *probeError) {
+	if c.shouldSkipAntigravityTOSProbe(auth) {
+		return probeResult{}, &probeError{code: "TOS_VIOLATION_SKIPPED", message: "Antigravity quota probe skipped due to TOS_VIOLATION.", retryable: false}
+	}
 	projectID := quotaMetadataString(auth.Metadata, "project_id", "projectId", "project")
-	if projectID == "" {
-		return probeResult{}, &probeError{code: "PROJECT_ID_UNAVAILABLE", message: "Credential project ID is unavailable.", retryable: false}
-	}
-	body, errMarshal := json.Marshal(map[string]string{"project": projectID})
-	if errMarshal != nil {
-		return probeResult{}, &probeError{code: "PROBE_REQUEST_INVALID", message: "Antigravity quota request could not be created.", retryable: false}
-	}
 	// Match the CPA inference User-Agent; outdated clients receive responses without the Gemini quota group.
 	configuredUserAgent := ""
 	if auth.Attributes != nil {
@@ -77,16 +81,68 @@ func (c *Collector) probeAntigravity(ctx context.Context, auth *coreauth.Auth) (
 	if configuredUserAgent == "" {
 		configuredUserAgent = quotaMetadataString(auth.Metadata, "user_agent")
 	}
-	headers := http.Header{"Content-Type": []string{"application/json"}, "User-Agent": []string{cpasdkauth.AntigravityRequestUserAgent(configuredUserAgent)}}
+	userAgent := cpasdkauth.AntigravityRequestUserAgent(configuredUserAgent)
+
+	switch mode := c.antigravityAICodeEndpointMode(); mode {
+	case "v1alpha":
+		flags, loaded := c.lookupAntigravityAICodeFlags(ctx, auth)
+		preprod := loaded && flags[antigravityAICodeFlagUsePreprodEndpoint]
+		result, errV1Alpha, scopeMissing := c.probeAntigravityV1Alpha(ctx, auth, projectID, userAgent, mode, preprod, true)
+		if !scopeMissing {
+			return result, errV1Alpha
+		}
+	case "auto":
+		flags, loaded := c.lookupAntigravityAICodeFlags(ctx, auth)
+		jetski := loaded && flags[antigravityAICodeFlagUseJetskiEndpoint]
+		preprod := loaded && flags[antigravityAICodeFlagUsePreprodEndpoint]
+		darkLaunch := loaded && flags[antigravityAICodeFlagDarkLaunchQuotaStatus]
+		fetchLicensesFlag := loaded && flags[antigravityAICodeFlagUseFetchLicenses]
+		if jetski || preprod {
+			result, errV1Alpha, scopeMissing := c.probeAntigravityV1Alpha(ctx, auth, projectID, userAgent, mode, preprod, fetchLicensesFlag)
+			if !scopeMissing {
+				return result, errV1Alpha
+			}
+		} else {
+			result, errV1Internal := c.probeAntigravityV1Internal(ctx, auth, projectID, userAgent, fetchLicensesFlag)
+			if darkLaunch && errV1Internal == nil && ctx.Err() == nil {
+				c.launchAntigravityAICodeQuotaShadowEval(auth, userAgent, result)
+			}
+			return result, errV1Internal
+		}
+	}
+
+	return c.probeAntigravityV1Internal(ctx, auth, projectID, userAgent, false)
+}
+
+func (c *Collector) probeAntigravityV1Internal(ctx context.Context, auth *coreauth.Auth, projectID, userAgent string, useAICodeLicenses bool) (probeResult, *probeError) {
+	if projectID == "" {
+		return probeResult{}, &probeError{code: "PROJECT_ID_UNAVAILABLE", message: "Credential project ID is unavailable.", retryable: false}
+	}
+	body, errMarshal := json.Marshal(map[string]string{"project": projectID})
+	if errMarshal != nil {
+		return probeResult{}, &probeError{code: "PROBE_REQUEST_INVALID", message: "Antigravity quota request could not be created.", retryable: false}
+	}
+	headers := http.Header{"Content-Type": []string{"application/json"}, "User-Agent": []string{userAgent}}
 	probeCtx, cancelProbe := context.WithTimeout(ctx, c.options.ProbeTimeout)
 	defer cancelProbe()
 	var windows []cluster.QuotaWindow
 	var lastError *probeError
 	for _, targetURL := range c.options.AntigravityURLs {
-		payload, _, errRequest := c.probeRequest(probeCtx, auth, http.MethodPost, targetURL, body, headers)
+		payload, respHeaders, errRequest := c.probeRequest(probeCtx, auth, http.MethodPost, targetURL, body, headers)
 		if errRequest != nil {
 			lastError = errRequest
 			if errRequest.code == "UPSTREAM_AUTH_REJECTED" || probeCtx.Err() != nil {
+				break
+			}
+			if deadline, ok := probeCtx.Deadline(); ok && !time.Now().Before(deadline) {
+				break
+			}
+			continue
+		}
+		if rpcErr, hasRPC := parseAntigravityGoogleRPCError(payload); hasRPC {
+			rpcFailure := antigravityRPCProbeError(rpcErr, respHeaders)
+			lastError = rpcFailure
+			if rpcFailure.code == "UPSTREAM_AUTH_REJECTED" || probeCtx.Err() != nil {
 				break
 			}
 			if deadline, ok := probeCtx.Deadline(); ok && !time.Now().Before(deadline) {
@@ -109,23 +165,112 @@ func (c *Collector) probeAntigravity(ctx context.Context, auth *coreauth.Auth) (
 	}
 
 	result := probeResult{windows: windows, replaceWindows: true, replacePlan: true}
-	if codeAssistURL := strings.TrimSpace(c.options.AntigravityCodeAssistURL); codeAssistURL != "" {
-		codeAssistPayload, _, errCodeAssist := c.probeRequest(ctx, auth, http.MethodPost, codeAssistURL, antigravityCodeAssistRequestBody, headers)
-		if errCodeAssist != nil {
-			result.partial = true
-			result.collectionError = probeCollectionError(errCodeAssist, c.options.Now().UTC())
-			result.replacePlan = false
-		} else if plan, errPlan := parseAntigravitySubscriptionPlan(codeAssistPayload); errPlan != nil {
-			planError := &probeError{code: "SUBSCRIPTION_RESPONSE_INVALID", message: "Antigravity subscription response could not be parsed.", retryable: true}
-			result.partial = true
-			result.collectionError = probeCollectionError(planError, c.options.Now().UTC())
-			result.replacePlan = false
-		} else {
-			result.plan = plan
-			result.replacePlan = true
-		}
+	if useAICodeLicenses {
+		c.populateAntigravityAICodeLicensesPlan(ctx, auth, userAgent, &result)
+	} else {
+		c.populateAntigravityCodeAssistPlan(ctx, auth, userAgent, &result)
 	}
 	return result, nil
+}
+
+func (c *Collector) populateAntigravityCodeAssistPlan(ctx context.Context, auth *coreauth.Auth, userAgent string, result *probeResult) {
+	if result == nil {
+		return
+	}
+	codeAssistURL := strings.TrimSpace(c.options.AntigravityCodeAssistURL)
+	if codeAssistURL == "" {
+		return
+	}
+	headers := http.Header{"Content-Type": []string{"application/json"}, "User-Agent": []string{userAgent}}
+	codeAssistPayload, respHeaders, errCodeAssist := c.probeRequest(ctx, auth, http.MethodPost, codeAssistURL, antigravityCodeAssistRequestBody, headers)
+	if errCodeAssist != nil {
+		result.partial = true
+		result.collectionError = probeCollectionError(errCodeAssist, c.options.Now().UTC())
+		result.replacePlan = false
+		return
+	}
+	if rpcErr, hasRPC := parseAntigravityGoogleRPCError(codeAssistPayload); hasRPC {
+		rpcFailure := antigravityRPCProbeError(rpcErr, respHeaders)
+		result.partial = true
+		result.collectionError = probeCollectionError(rpcFailure, c.options.Now().UTC())
+		result.replacePlan = false
+		return
+	}
+	plan, errPlan := parseAntigravitySubscriptionPlan(codeAssistPayload)
+	if errPlan != nil {
+		planError := &probeError{code: "SUBSCRIPTION_RESPONSE_INVALID", message: "Antigravity subscription response could not be parsed.", retryable: true}
+		result.partial = true
+		result.collectionError = probeCollectionError(planError, c.options.Now().UTC())
+		result.replacePlan = false
+		return
+	}
+	result.plan = plan
+	result.replacePlan = true
+}
+
+func (c *Collector) populateAntigravityAICodeLicensesPlan(ctx context.Context, auth *coreauth.Auth, userAgent string, result *probeResult) {
+	if result == nil {
+		return
+	}
+	downscopedToken, errToken, scopeMissing := c.ensureAntigravityAICodeAccessToken(ctx, auth)
+	if scopeMissing {
+		c.populateAntigravityCodeAssistPlan(ctx, auth, userAgent, result)
+		return
+	}
+	if errToken != nil {
+		result.partial = true
+		result.collectionError = probeCollectionError(errToken, c.options.Now().UTC())
+		result.replacePlan = false
+		return
+	}
+	_, licensesURL := c.resolveAntigravityAICodeEndpoints(auth, false)
+	if licensesURL == "" {
+		c.populateAntigravityCodeAssistPlan(ctx, auth, userAgent, result)
+		return
+	}
+	cacheKey := antigravityAICodeCacheKey(auth)
+	headers := http.Header{
+		"Accept":        []string{"application/json"},
+		"Authorization": []string{"Bearer " + downscopedToken},
+		"User-Agent":    []string{userAgent},
+	}
+	if bareQuotaProject := resolveAntigravityAICodeQuotaProject(auth); bareQuotaProject != "" {
+		headers.Set("X-Goog-User-Project", bareQuotaProject)
+	}
+	licBody, licStatus, licHeaders, errLic := c.probeHTTPRequestRawHTTP11NoALPNNoRedirect(ctx, auth, http.MethodGet, licensesURL, nil, headers)
+	if errLic != nil {
+		if isAntigravityAICodeScopeError(licStatus, licBody) {
+			c.markAntigravityAICodeScopeMissing(cacheKey, c.options.Now().UTC())
+			c.populateAntigravityCodeAssistPlan(ctx, auth, userAgent, result)
+			return
+		}
+		result.partial = true
+		result.collectionError = probeCollectionError(errLic, c.options.Now().UTC())
+		result.replacePlan = false
+		return
+	}
+	if rpcErr, hasRPC := parseAntigravityGoogleRPCError(licBody); hasRPC {
+		if rpcErr.isScopeInsufficient {
+			c.markAntigravityAICodeScopeMissing(cacheKey, c.options.Now().UTC())
+			c.populateAntigravityCodeAssistPlan(ctx, auth, userAgent, result)
+			return
+		}
+		licErr := antigravityRPCProbeError(rpcErr, licHeaders)
+		result.partial = true
+		result.collectionError = probeCollectionError(licErr, c.options.Now().UTC())
+		result.replacePlan = false
+		return
+	}
+	plan, errPlan := parseAntigravityAICodeLicensesPlan(licBody)
+	if errPlan != nil {
+		planError := &probeError{code: "SUBSCRIPTION_RESPONSE_INVALID", message: "Antigravity v1alpha license response could not be parsed.", retryable: true}
+		result.partial = true
+		result.collectionError = probeCollectionError(planError, c.options.Now().UTC())
+		result.replacePlan = false
+		return
+	}
+	result.plan = plan
+	result.replacePlan = true
 }
 
 func (c *Collector) probeKimi(ctx context.Context, auth *coreauth.Auth) ([]cluster.QuotaWindow, *probeError) {
@@ -539,6 +684,9 @@ func parseAntigravitySubscriptionPlan(body []byte) (*cluster.QuotaPlan, error) {
 	if root["error"] != nil {
 		return nil, fmt.Errorf("antigravity subscription response contains an error")
 	}
+	if nestedResp, okResp := root["response"].(map[string]any); okResp && nestedResp != nil && nestedResp["error"] != nil {
+		return nil, fmt.Errorf("antigravity subscription response contains a nested error")
+	}
 	currentTier := normalizeAntigravitySubscriptionTier(root["currentTier"])
 	if currentTier == nil {
 		currentTier = normalizeAntigravitySubscriptionTier(root["current_tier"])
@@ -554,22 +702,1508 @@ func parseAntigravitySubscriptionPlan(body []byte) (*cluster.QuotaPlan, error) {
 	if effectiveTier == nil {
 		return nil, nil
 	}
-	switch strings.ToLower(strings.TrimSpace(effectiveTier.id)) {
+	return antigravityQuotaPlanFromTier(effectiveTier.id, effectiveTier.name), nil
+}
+
+func antigravityQuotaPlanFromTier(tierID, tierDisplayName string) *cluster.QuotaPlan {
+	switch strings.ToLower(strings.TrimSpace(tierID)) {
 	case "g1-ultra-tier":
-		return &cluster.QuotaPlan{Name: "Ultra", Premium: true}, nil
+		return &cluster.QuotaPlan{Name: "Ultra", Premium: true}
 	case "g1-ultra-lite-tier":
-		return &cluster.QuotaPlan{Name: "Ultra Lite", Premium: true}, nil
+		return &cluster.QuotaPlan{Name: "Ultra Lite", Premium: true}
 	case "g1-pro-tier":
-		return &cluster.QuotaPlan{Name: "Pro", Premium: false}, nil
+		return &cluster.QuotaPlan{Name: "Pro", Premium: false}
 	case "free-tier":
-		return &cluster.QuotaPlan{Name: "Free", Premium: false}, nil
+		return &cluster.QuotaPlan{Name: "Free", Premium: false}
 	default:
-		name := firstNonEmptyString(effectiveTier.name, effectiveTier.id)
+		name := firstNonEmptyString(tierDisplayName, tierID)
 		if name == "" {
-			return nil, nil
+			return nil
 		}
-		return &cluster.QuotaPlan{Name: name, Premium: false}, nil
+		return &cluster.QuotaPlan{Name: name, Premium: false}
 	}
+}
+
+func (c *Collector) antigravityAICodeEndpointMode() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("USE_AICODE"))) {
+	case "1", "t", "true", "yes", "on":
+		return "v1alpha"
+	case "0", "f", "false", "no", "off":
+		return "v1internal"
+	}
+	raw := c.options.AntigravityAICodeEndpointMode
+	if c.options.AntigravityAICodeEndpointModeProvider != nil {
+		raw = c.options.AntigravityAICodeEndpointModeProvider()
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "auto", "v1alpha":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "v1internal"
+	}
+}
+
+func (c *Collector) lookupAntigravityAICodeFlags(ctx context.Context, auth *coreauth.Auth) (map[string]bool, bool) {
+	if c == nil || c.antigravityAICodeFlagsProvider == nil {
+		return nil, false
+	}
+	return c.antigravityAICodeFlagsProvider(ctx, auth)
+}
+
+// normalizeAntigravityQuotaProjectID extracts the bare Google Cloud project ID from raw,
+// rejecting any control characters before trimming outer ASCII spaces, stripping at most
+// one leading "projects/" prefix without re-trimming, and rejecting empty values,
+// embedded "/" path separators, whitespace, and control characters so normalization is idempotent.
+func normalizeAntigravityQuotaProjectID(raw string) string {
+	if strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return ""
+	}
+	trimmed := strings.Trim(raw, " ")
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) >= len("projects/") && strings.EqualFold(trimmed[:len("projects/")], "projects/") {
+		trimmed = trimmed[len("projects/"):]
+	}
+	if trimmed == "" {
+		return ""
+	}
+	for _, r := range trimmed {
+		if r == '/' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+func resolveAntigravityAICodeQuotaProject(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if auth.Attributes != nil {
+		if qp := normalizeAntigravityQuotaProjectID(auth.Attributes["quota_project"]); qp != "" {
+			return qp
+		}
+	}
+	if auth.Metadata != nil {
+		// Match Home model probe and CPA precedence 1:1:
+		// Attributes["quota_project"] -> Metadata["quota_project"] ->
+		// Metadata["project_id"] -> Metadata["quotaProject"] ->
+		// Metadata["projectId"] -> Metadata["project"].
+		for _, key := range []string{"quota_project", "project_id", "quotaProject", "projectId", "project"} {
+			if raw, ok := auth.Metadata[key].(string); ok {
+				if qp := normalizeAntigravityQuotaProjectID(raw); qp != "" {
+					return qp
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func isValidAntigravityAICodeHost(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	if _, errIP := netip.ParseAddr(host); errIP == nil {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			isLower := ch >= 'a' && ch <= 'z'
+			isDigit := ch >= '0' && ch <= '9'
+			if !isLower && !isDigit && ch != '-' {
+				return false
+			}
+		}
+	}
+	switch host {
+	case "aicode.googleapis.com",
+		"businessaicode.googleapis.com",
+		"preprod-aicode.sandbox.googleapis.com":
+		return true
+	}
+	return strings.HasSuffix(host, "-aicode.sandbox.googleapis.com") ||
+		strings.HasSuffix(host, ".aicode.googleapis.com") ||
+		strings.HasSuffix(host, "-businessaicode.sandbox.googleapis.com") ||
+		strings.HasSuffix(host, ".businessaicode.googleapis.com")
+}
+
+// validateAntigravityCustomAICodeBaseURL validates and reconstructs a credential-supplied
+// AICode base URL, strictly requiring HTTPS on a trusted Google AICode host without
+// userinfo, path, query, fragment, or non-443 port.
+func validateAntigravityCustomAICodeBaseURL(rawURL string) (string, bool) {
+	if strings.IndexFunc(rawURL, unicode.IsControl) >= 0 {
+		return "", false
+	}
+	trimmed := strings.Trim(rawURL, " ")
+	if trimmed == "" || strings.IndexFunc(trimmed, unicode.IsSpace) >= 0 || strings.ContainsAny(trimmed, "?#") {
+		return "", false
+	}
+	trimmed = strings.TrimRight(trimmed, "/")
+	parsed, errParse := url.Parse(trimmed)
+	if errParse != nil || parsed == nil {
+		return "", false
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return "", false
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.RawFragment != "" {
+		return "", false
+	}
+	if parsed.Path != "" || parsed.RawPath != "" || parsed.Opaque != "" {
+		return "", false
+	}
+	if parsed.Host == "" {
+		return "", false
+	}
+	if strings.Contains(parsed.Host, ":") {
+		splitHost, port, errSplit := net.SplitHostPort(parsed.Host)
+		if errSplit != nil || splitHost == "" || port != "443" {
+			return "", false
+		}
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if !isValidAntigravityAICodeHost(host) {
+		return "", false
+	}
+	return "https://" + host, true
+}
+
+func appendAntigravityRawBaseURLCandidates(dst []string, rawValue any) []string {
+	switch typed := rawValue.(type) {
+	case string:
+		for _, part := range strings.Split(typed, ",") {
+			dst = append(dst, part)
+		}
+	case []string:
+		dst = append(dst, typed...)
+	case []any:
+		for _, item := range typed {
+			if s, ok := item.(string); ok {
+				dst = append(dst, s)
+			}
+		}
+	}
+	return dst
+}
+
+func antigravityCustomAICodeBaseURL(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	var candidates []string
+	if auth.Attributes != nil {
+		if raw, ok := auth.Attributes["base_url"]; ok {
+			candidates = append(candidates, raw)
+		}
+	}
+	if auth.Metadata != nil {
+		for _, key := range []string{"base_url", "baseUrl"} {
+			if raw, ok := auth.Metadata[key].(string); ok {
+				candidates = append(candidates, raw)
+			}
+		}
+	}
+	if auth.Attributes != nil {
+		if raw, ok := auth.Attributes["base_urls"]; ok && raw != "" {
+			candidates = appendAntigravityRawBaseURLCandidates(candidates, raw)
+		}
+	}
+	if auth.Metadata != nil {
+		if raw, ok := auth.Metadata["base_urls"]; ok && raw != nil {
+			candidates = appendAntigravityRawBaseURLCandidates(candidates, raw)
+		}
+	}
+	for _, candidate := range candidates {
+		if normalized, okValid := validateAntigravityCustomAICodeBaseURL(candidate); okValid {
+			return normalized
+		}
+	}
+	return ""
+}
+
+func isBusinessAICodeURL(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "https://" + trimmed
+	}
+	parsed, errParse := url.Parse(trimmed)
+	if errParse != nil || parsed == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(strings.TrimSpace(parsed.Hostname())), "businessaicode")
+}
+
+func antigravityAICodeQuotaStatusRequestURL(rawURL, bareQuotaProject string) string {
+	if bareQuotaProject == "" || !isBusinessAICodeURL(rawURL) {
+		return rawURL
+	}
+	parsed, errParse := url.Parse(rawURL)
+	if errParse != nil || parsed == nil {
+		return rawURL
+	}
+	query := parsed.Query()
+	query.Set("parent", "projects/"+bareQuotaProject)
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
+func (c *Collector) resolveAntigravityAICodeEndpoints(auth *coreauth.Auth, usePreprod bool) (string, string) {
+	envBase := strings.TrimRight(strings.TrimSpace(os.Getenv("AICODE_ENDPOINT_URL")), "/")
+	customAuthBase := antigravityCustomAICodeBaseURL(auth)
+	hasExplicitBase := c.aicodeQuotaStatusURLExplicit || c.aicodeLicensesURLExplicit || envBase != "" || customAuthBase != ""
+
+	defaultBase := antigravityAICodeBaseURL
+	switch {
+	case envBase != "":
+		defaultBase = envBase
+	case customAuthBase != "":
+		defaultBase = customAuthBase
+	case usePreprod && !hasExplicitBase:
+		defaultBase = antigravityAICodePreprodBaseURL
+	}
+
+	quotaStatusURL := defaultBase + antigravityAICodeQuotaStatusPath
+	if c.aicodeQuotaStatusURLExplicit {
+		quotaStatusURL = strings.TrimSpace(c.options.AntigravityAICodeQuotaStatusURL)
+	}
+	licensesURL := defaultBase + antigravityAICodeLicensesPath
+	if c.aicodeLicensesURLExplicit {
+		licensesURL = strings.TrimSpace(c.options.AntigravityAICodeLicensesURL)
+	}
+	return quotaStatusURL, licensesURL
+}
+
+func antigravityAICodeCacheKey(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	identity := strings.TrimSpace(auth.ID)
+	grant := quotaMetadataString(auth.Metadata, "refresh_token", "refreshToken")
+	grantPrefix := "refresh:"
+	if grant == "" {
+		grant = quotaAccessToken(auth)
+		grantPrefix = "token:"
+	}
+	if identity == "" && grant == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(grant))
+	return fmt.Sprintf("%s|%s%s", identity, grantPrefix, hex.EncodeToString(digest[:8]))
+}
+
+func (c *Collector) isAntigravityAICodeInScopeCooldown(cacheKey string, now time.Time) bool {
+	if cacheKey == "" {
+		return false
+	}
+	c.aicodeMu.Lock()
+	defer c.aicodeMu.Unlock()
+	until, ok := c.aicodeScopeCooldown[cacheKey]
+	if !ok {
+		return false
+	}
+	if now.Before(until) {
+		return true
+	}
+	delete(c.aicodeScopeCooldown, cacheKey)
+	return false
+}
+
+func (c *Collector) markAntigravityAICodeScopeMissing(cacheKey string, now time.Time) {
+	if cacheKey == "" {
+		return
+	}
+	c.aicodeMu.Lock()
+	defer c.aicodeMu.Unlock()
+	delete(c.aicodeTokenCache, cacheKey)
+	if _, exists := c.aicodeScopeCooldown[cacheKey]; !exists && len(c.aicodeScopeCooldown) >= antigravityAICodeCacheCapacity {
+		for key, until := range c.aicodeScopeCooldown {
+			if !now.Before(until) {
+				delete(c.aicodeScopeCooldown, key)
+			}
+		}
+		if len(c.aicodeScopeCooldown) >= antigravityAICodeCacheCapacity {
+			var evictKey string
+			var evictUntil time.Time
+			for key, until := range c.aicodeScopeCooldown {
+				if evictKey == "" || until.Before(evictUntil) || (until.Equal(evictUntil) && key < evictKey) {
+					evictKey = key
+					evictUntil = until
+				}
+			}
+			if evictKey != "" {
+				delete(c.aicodeScopeCooldown, evictKey)
+			}
+		}
+	}
+	c.aicodeScopeCooldown[cacheKey] = now.Add(antigravityAICodeScopeCooldownPeriod)
+}
+
+func (c *Collector) cachedAntigravityAICodeToken(cacheKey string, now time.Time) (string, bool) {
+	if cacheKey == "" {
+		return "", false
+	}
+	c.aicodeMu.Lock()
+	defer c.aicodeMu.Unlock()
+	entry, ok := c.aicodeTokenCache[cacheKey]
+	if !ok || entry.accessToken == "" {
+		return "", false
+	}
+	if entry.expiresAt.After(now.Add(antigravityAICodeTokenSafetyWindow)) {
+		return entry.accessToken, true
+	}
+	delete(c.aicodeTokenCache, cacheKey)
+	return "", false
+}
+
+func (c *Collector) storeAntigravityAICodeToken(cacheKey, token string, expiresAt, now time.Time) {
+	if cacheKey == "" || token == "" {
+		return
+	}
+	c.aicodeMu.Lock()
+	defer c.aicodeMu.Unlock()
+	if _, exists := c.aicodeTokenCache[cacheKey]; !exists && len(c.aicodeTokenCache) >= antigravityAICodeCacheCapacity {
+		for key, entry := range c.aicodeTokenCache {
+			if !entry.expiresAt.After(now) {
+				delete(c.aicodeTokenCache, key)
+			}
+		}
+		if len(c.aicodeTokenCache) >= antigravityAICodeCacheCapacity {
+			var evictKey string
+			var evictExpiresAt time.Time
+			for key, entry := range c.aicodeTokenCache {
+				if evictKey == "" || entry.expiresAt.Before(evictExpiresAt) || (entry.expiresAt.Equal(evictExpiresAt) && key < evictKey) {
+					evictKey = key
+					evictExpiresAt = entry.expiresAt
+				}
+			}
+			if evictKey != "" {
+				delete(c.aicodeTokenCache, evictKey)
+			}
+		}
+	}
+	c.aicodeTokenCache[cacheKey] = antigravityAICodeTokenEntry{
+		accessToken: token,
+		expiresAt:   expiresAt,
+	}
+}
+
+type antigravityGoogleInBandRPCError struct {
+	code                int
+	status              string
+	message             string
+	isScopeInsufficient bool
+}
+
+// parseAntigravityExactJSONInt64 parses an exact int64 value from a JSON number or a string
+// strictly matching RFC 8259 JSON number grammar (including exact decimal and scientific
+// notation such as 1.5e2/"1.5e2" and 100.0/"100.0", with no surrounding whitespace,
+// leading plus sign, or leading zeros). Fractional values and values outside
+// [math.MinInt64, math.MaxInt64] return (0, false).
+func parseAntigravityExactJSONInt64(res ojson.Result) (int64, bool) {
+	if !res.Exists() || res.Type == ojson.Null {
+		return 0, false
+	}
+	var raw string
+	switch res.Type {
+	case ojson.Number:
+		raw = strings.TrimSpace(res.Raw)
+	case ojson.String:
+		raw = res.Str
+	default:
+		return 0, false
+	}
+	if !isAntigravityStrictJSONNumber(raw) {
+		return 0, false
+	}
+	if n, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil {
+		return n, true
+	}
+	return parseAntigravityExactDecimalInt64(raw)
+}
+
+// isAntigravityStrictJSONNumber validates s against RFC 8259 JSON number grammar:
+// -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+func isAntigravityStrictJSONNumber(s string) bool {
+	n := len(s)
+	if n == 0 {
+		return false
+	}
+	i := 0
+	if s[i] == '-' {
+		i++
+		if i == n {
+			return false
+		}
+	}
+	if s[i] == '0' {
+		i++
+	} else if s[i] >= '1' && s[i] <= '9' {
+		i++
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i < n && s[i] == '.' {
+		i++
+		if i == n || s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	if i < n && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < n && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		if i == n || s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	return i == n
+}
+
+func parseAntigravityExactDecimalInt64(raw string) (int64, bool) {
+	if !strings.ContainsAny(raw, ".eE") {
+		return 0, false
+	}
+	s := raw
+	neg := false
+	if strings.HasPrefix(s, "-") {
+		neg = true
+		s = s[1:]
+	} else if strings.HasPrefix(s, "+") {
+		return 0, false
+	}
+	if s == "" {
+		return 0, false
+	}
+
+	mantissa := s
+	var exp int64
+	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
+		mantissa = s[:idx]
+		expPart := s[idx+1:]
+		if expPart == "" {
+			return 0, false
+		}
+		parsedExp, errExp := strconv.ParseInt(expPart, 10, 64)
+		if errExp != nil {
+			return 0, false
+		}
+		exp = parsedExp
+	}
+
+	intPart := mantissa
+	fracPart := ""
+	if dot := strings.IndexByte(mantissa, '.'); dot >= 0 {
+		if strings.IndexByte(mantissa[dot+1:], '.') >= 0 {
+			return 0, false
+		}
+		intPart = mantissa[:dot]
+		fracPart = mantissa[dot+1:]
+		if intPart == "" || fracPart == "" {
+			return 0, false
+		}
+	}
+	if intPart == "" {
+		return 0, false
+	}
+	for i := 0; i < len(intPart); i++ {
+		if intPart[i] < '0' || intPart[i] > '9' {
+			return 0, false
+		}
+	}
+	for i := 0; i < len(fracPart); i++ {
+		if fracPart[i] < '0' || fracPart[i] > '9' {
+			return 0, false
+		}
+	}
+
+	digits := strings.TrimLeft(intPart+fracPart, "0")
+	if digits == "" {
+		return 0, true
+	}
+
+	fracLen := int64(len(fracPart))
+	if exp < math.MinInt64+fracLen {
+		return 0, false
+	}
+	shift := exp - fracLen
+	if shift < 0 {
+		if shift < -int64(len(digits)) {
+			return 0, false
+		}
+		cut := len(digits) + int(shift)
+		for i := cut; i < len(digits); i++ {
+			if digits[i] != '0' {
+				return 0, false
+			}
+		}
+		digits = digits[:cut]
+		if digits == "" {
+			return 0, true
+		}
+	} else if shift > 0 {
+		if shift > 19 || int64(len(digits))+shift > 19 {
+			return 0, false
+		}
+		digits += strings.Repeat("0", int(shift))
+	}
+
+	if neg {
+		digits = "-" + digits
+	}
+	n, errParse := strconv.ParseInt(digits, 10, 64)
+	if errParse != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// parseAntigravityGoogleRPCError inspects an HTTP response payload for either an object
+// ({"error":{...}} / {"response":{"error":{...}}}) or array-wrapped ([{"error":{...}}])
+// Google RPC error envelope.
+func parseAntigravityGoogleRPCError(body []byte) (antigravityGoogleInBandRPCError, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return antigravityGoogleInBandRPCError{}, false
+	}
+	top := ojson.ParseBytes(trimmed)
+	var errNode ojson.Result
+	switch {
+	case top.IsObject():
+		errNode = top.Get("error")
+		if !errNode.Exists() || errNode.Type == ojson.Null {
+			errNode = top.Get("response.error")
+		}
+	case top.IsArray():
+		for _, elem := range top.Array() {
+			if !elem.IsObject() {
+				continue
+			}
+			candidate := elem.Get("error")
+			if !candidate.Exists() || candidate.Type == ojson.Null {
+				candidate = elem.Get("response.error")
+			}
+			if candidate.Exists() && candidate.Type != ojson.Null {
+				errNode = candidate
+				break
+			}
+		}
+	default:
+		return antigravityGoogleInBandRPCError{}, false
+	}
+	if !errNode.Exists() || errNode.Type == ojson.Null {
+		return antigravityGoogleInBandRPCError{}, false
+	}
+	if errNode.Type == ojson.String {
+		errStr := strings.TrimSpace(errNode.Str)
+		if errStr == "" {
+			return antigravityGoogleInBandRPCError{}, false
+		}
+		if strings.EqualFold(errStr, "invalid_scope") {
+			return antigravityGoogleInBandRPCError{
+				code:                http.StatusBadRequest,
+				status:              "INVALID_SCOPE",
+				message:             errStr,
+				isScopeInsufficient: true,
+			}, true
+		}
+		return antigravityGoogleInBandRPCError{
+			status:              errStr,
+			message:             errStr,
+			isScopeInsufficient: strings.Contains(strings.ToUpper(errStr), "ACCESS_TOKEN_SCOPE_INSUFFICIENT"),
+		}, true
+	}
+	if !errNode.IsObject() {
+		return antigravityGoogleInBandRPCError{}, false
+	}
+
+	var out antigravityGoogleInBandRPCError
+	if parsedCode, okCode := parseAntigravityExactJSONInt64(errNode.Get("code")); okCode && parsedCode >= 0 && parsedCode <= math.MaxInt {
+		out.code = int(parsedCode)
+	}
+	out.status = strings.TrimSpace(errNode.Get("status").String())
+	out.message = strings.TrimSpace(errNode.Get("message").String())
+	details := errNode.Get("details")
+	hasDetails := details.Exists() && details.IsArray() && len(details.Array()) > 0
+	if out.code == 0 && out.status == "" && out.message == "" && !hasDetails {
+		return antigravityGoogleInBandRPCError{}, false
+	}
+	if hasDetails {
+		for _, detail := range details.Array() {
+			reason := strings.TrimSpace(detail.Get("reason").String())
+			if strings.EqualFold(reason, "ACCESS_TOKEN_SCOPE_INSUFFICIENT") || strings.EqualFold(reason, "INVALID_SCOPE") {
+				out.isScopeInsufficient = true
+				break
+			}
+		}
+	}
+	if !out.isScopeInsufficient && (strings.Contains(strings.ToUpper(out.message), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
+		strings.Contains(strings.ToUpper(out.status), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
+		strings.Contains(strings.ToUpper(errNode.Raw), "ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
+		out.isScopeInsufficient = true
+	}
+	return out, true
+}
+
+func mapAntigravityGoogleRPCErrorToHTTPCode(rpcCode int, rpcStatus string, isScopeInsufficient bool) int {
+	if rpcCode >= http.StatusBadRequest && rpcCode <= 599 {
+		return rpcCode
+	}
+	switch rpcCode {
+	case 1:
+		return 499
+	case 2:
+		return http.StatusInternalServerError
+	case 3:
+		return http.StatusBadRequest
+	case 4:
+		return http.StatusGatewayTimeout
+	case 5:
+		return http.StatusNotFound
+	case 6:
+		return http.StatusConflict
+	case 7:
+		return http.StatusForbidden
+	case 8:
+		return http.StatusTooManyRequests
+	case 9:
+		return http.StatusBadRequest
+	case 10:
+		return http.StatusConflict
+	case 11:
+		return http.StatusBadRequest
+	case 12:
+		return http.StatusNotImplemented
+	case 13:
+		return http.StatusInternalServerError
+	case 14:
+		return http.StatusServiceUnavailable
+	case 15:
+		return http.StatusInternalServerError
+	case 16:
+		return http.StatusUnauthorized
+	}
+	switch strings.ToUpper(strings.TrimSpace(rpcStatus)) {
+	case "CANCELLED":
+		return 499
+	case "UNKNOWN":
+		return http.StatusInternalServerError
+	case "INVALID_ARGUMENT":
+		return http.StatusBadRequest
+	case "DEADLINE_EXCEEDED":
+		return http.StatusGatewayTimeout
+	case "NOT_FOUND":
+		return http.StatusNotFound
+	case "ALREADY_EXISTS":
+		return http.StatusConflict
+	case "PERMISSION_DENIED":
+		return http.StatusForbidden
+	case "RESOURCE_EXHAUSTED":
+		return http.StatusTooManyRequests
+	case "FAILED_PRECONDITION":
+		return http.StatusBadRequest
+	case "ABORTED":
+		return http.StatusConflict
+	case "OUT_OF_RANGE":
+		return http.StatusBadRequest
+	case "UNIMPLEMENTED":
+		return http.StatusNotImplemented
+	case "INTERNAL":
+		return http.StatusInternalServerError
+	case "UNAVAILABLE":
+		return http.StatusServiceUnavailable
+	case "DATA_LOSS":
+		return http.StatusInternalServerError
+	case "UNAUTHENTICATED":
+		return http.StatusUnauthorized
+	default:
+		if isScopeInsufficient {
+			return http.StatusForbidden
+		}
+		return http.StatusBadGateway
+	}
+}
+
+func antigravityRPCProbeError(rpcErr antigravityGoogleInBandRPCError, headers http.Header) *probeError {
+	statusCode := mapAntigravityGoogleRPCErrorToHTTPCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
+	return quotaHTTPProbeError(statusCode, quotaResponseRequestID(headers))
+}
+
+func isAntigravityAICodeScopeError(statusCode int, body []byte) bool {
+	if statusCode != 0 && statusCode != http.StatusBadRequest && statusCode != http.StatusForbidden {
+		return false
+	}
+	if rpcErr, hasRPC := parseAntigravityGoogleRPCError(body); hasRPC && rpcErr.isScopeInsufficient {
+		return true
+	}
+	return strings.Contains(strings.ToUpper(string(body)), "ACCESS_TOKEN_SCOPE_INSUFFICIENT")
+}
+
+func (c *Collector) ensureAntigravityAICodeAccessToken(ctx context.Context, auth *coreauth.Auth) (string, *probeError, bool) {
+	if c.shouldSkipAntigravityTOSProbe(auth) {
+		return "", &probeError{code: "TOS_VIOLATION_SKIPPED", message: "Antigravity AICode token refresh skipped due to TOS_VIOLATION.", retryable: false}, false
+	}
+	now := c.options.Now().UTC()
+	cacheKey := antigravityAICodeCacheKey(auth)
+	if c.isAntigravityAICodeInScopeCooldown(cacheKey, now) {
+		return "", nil, true
+	}
+	if cached, ok := c.cachedAntigravityAICodeToken(cacheKey, now); ok {
+		return cached, nil, false
+	}
+	refreshToken := quotaMetadataString(auth.Metadata, "refresh_token", "refreshToken")
+	if refreshToken == "" {
+		return "", nil, true
+	}
+	form := url.Values{}
+	form.Set("grant_type", "refresh_token")
+	form.Set("refresh_token", refreshToken)
+	form.Set("client_id", antigravityauth.ClientID)
+	form.Set("client_secret", antigravityauth.ClientSecret)
+	form.Set("scope", antigravityAICodeScope)
+
+	headers := http.Header{
+		"Content-Type": []string{"application/x-www-form-urlencoded"},
+		"Accept":       []string{"application/json"},
+	}
+	rawBody, statusCode, respHeaders, failure := c.probeHTTPRequestRawHTTP11NoALPNNoRedirect(ctx, auth, http.MethodPost, c.options.AntigravityOAuthTokenURL, []byte(form.Encode()), headers)
+	if failure != nil {
+		if isAntigravityAICodeScopeError(statusCode, rawBody) {
+			c.markAntigravityAICodeScopeMissing(cacheKey, now)
+			return "", nil, true
+		}
+		return "", failure, false
+	}
+	if rpcErr, hasRPC := parseAntigravityGoogleRPCError(rawBody); hasRPC {
+		if rpcErr.isScopeInsufficient {
+			c.markAntigravityAICodeScopeMissing(cacheKey, now)
+			return "", nil, true
+		}
+		return "", antigravityRPCProbeError(rpcErr, respHeaders), false
+	}
+	var tokenResp struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int64  `json:"expires_in"`
+	}
+	if errDecode := json.Unmarshal(rawBody, &tokenResp); errDecode != nil || strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return "", &probeError{code: "UPSTREAM_RESPONSE_INVALID", message: "Antigravity AICode token response was invalid.", retryable: true}, false
+	}
+	token := strings.TrimSpace(tokenResp.AccessToken)
+	if tokenResp.ExpiresIn > 0 {
+		c.storeAntigravityAICodeToken(cacheKey, token, now.Add(time.Duration(tokenResp.ExpiresIn)*time.Second), now)
+	}
+	return token, nil, false
+}
+
+func (c *Collector) probeAntigravityV1Alpha(ctx context.Context, auth *coreauth.Auth, projectID, userAgent, mode string, usePreprod, fetchLicensesFlag bool) (probeResult, *probeError, bool) {
+	_ = projectID
+	downscopedToken, errToken, scopeMissing := c.ensureAntigravityAICodeAccessToken(ctx, auth)
+	if scopeMissing {
+		return probeResult{}, nil, true
+	}
+	if errToken != nil {
+		return probeResult{}, errToken, false
+	}
+
+	cacheKey := antigravityAICodeCacheKey(auth)
+	headers := http.Header{
+		"Accept":        []string{"application/json"},
+		"Authorization": []string{"Bearer " + downscopedToken},
+		"User-Agent":    []string{userAgent},
+	}
+	bareQuotaProject := resolveAntigravityAICodeQuotaProject(auth)
+	if bareQuotaProject != "" {
+		headers.Set("X-Goog-User-Project", bareQuotaProject)
+	}
+
+	quotaStatusURL, licensesURL := c.resolveAntigravityAICodeEndpoints(auth, usePreprod)
+	targetQuotaURL := antigravityAICodeQuotaStatusRequestURL(quotaStatusURL, bareQuotaProject)
+
+	rawBody, statusCode, respHeaders, errQuota := c.probeHTTPRequestRawHTTP11NoALPNNoRedirect(ctx, auth, http.MethodGet, targetQuotaURL, nil, headers)
+	if errQuota != nil {
+		if isAntigravityAICodeScopeError(statusCode, rawBody) {
+			c.markAntigravityAICodeScopeMissing(cacheKey, c.options.Now().UTC())
+			return probeResult{}, nil, true
+		}
+		return probeResult{}, errQuota, false
+	}
+	if rpcErr, hasRPC := parseAntigravityGoogleRPCError(rawBody); hasRPC {
+		if rpcErr.isScopeInsufficient {
+			c.markAntigravityAICodeScopeMissing(cacheKey, c.options.Now().UTC())
+			return probeResult{}, nil, true
+		}
+		return probeResult{}, antigravityRPCProbeError(rpcErr, respHeaders), false
+	}
+
+	isBusinessEndpoint := isBusinessAICodeURL(targetQuotaURL)
+	parsed, errParse := parseAntigravityV1AlphaQuotaStatusForEndpoint(rawBody, c.options.Now().UTC(), isBusinessEndpoint)
+	quotaComplete := antigravityQuotaGroupsComplete(parsed.windows)
+	if parsed.isBusinessSchema {
+		quotaComplete = len(parsed.windows) > 0
+	}
+	if errParse != nil || !quotaComplete {
+		return probeResult{}, &probeError{code: "UPSTREAM_RESPONSE_INVALID", message: "Antigravity v1alpha quota response did not contain usable quota buckets.", retryable: true}, false
+	}
+
+	result := probeResult{windows: parsed.windows, replaceWindows: true, replacePlan: true}
+	if mode == "v1alpha" || fetchLicensesFlag {
+		if licensesURL != "" {
+			licBody, licStatus, licHeaders, errLic := c.probeHTTPRequestRawHTTP11NoALPNNoRedirect(ctx, auth, http.MethodGet, licensesURL, nil, headers)
+			if errLic != nil {
+				if isAntigravityAICodeScopeError(licStatus, licBody) {
+					c.markAntigravityAICodeScopeMissing(cacheKey, c.options.Now().UTC())
+					return probeResult{}, nil, true
+				}
+				result.partial = true
+				result.collectionError = probeCollectionError(errLic, c.options.Now().UTC())
+				result.replacePlan = false
+			} else if rpcErr, hasRPC := parseAntigravityGoogleRPCError(licBody); hasRPC {
+				if rpcErr.isScopeInsufficient {
+					c.markAntigravityAICodeScopeMissing(cacheKey, c.options.Now().UTC())
+					return probeResult{}, nil, true
+				}
+				licErr := antigravityRPCProbeError(rpcErr, licHeaders)
+				result.partial = true
+				result.collectionError = probeCollectionError(licErr, c.options.Now().UTC())
+				result.replacePlan = false
+			} else if plan, errPlan := parseAntigravityAICodeLicensesPlan(licBody); errPlan != nil {
+				planError := &probeError{code: "SUBSCRIPTION_RESPONSE_INVALID", message: "Antigravity v1alpha license response could not be parsed.", retryable: true}
+				result.partial = true
+				result.collectionError = probeCollectionError(planError, c.options.Now().UTC())
+				result.replacePlan = false
+			} else {
+				result.plan = plan
+				result.replacePlan = true
+			}
+		}
+	} else {
+		c.populateAntigravityCodeAssistPlan(ctx, auth, userAgent, &result)
+	}
+	return result, nil, false
+}
+
+// launchAntigravityAICodeQuotaShadowEval dispatches dark-launch shadow evaluation
+// asynchronously with per-credential deduplication, a non-blocking global concurrency
+// cap, and a collector-owned cancelable context so it never blocks authoritative
+// v1internal persistence or collector slots.
+func (c *Collector) launchAntigravityAICodeQuotaShadowEval(auth *coreauth.Auth, userAgent string, authoritative probeResult) {
+	if c == nil || auth == nil {
+		return
+	}
+	dedupKey := strings.TrimSpace(auth.ID)
+	if dedupKey == "" {
+		dedupKey = antigravityAICodeCacheKey(auth)
+	}
+	if dedupKey == "" {
+		return
+	}
+	authSnapshot := auth.Clone()
+	if authSnapshot == nil {
+		return
+	}
+	authoritativeSnapshot := probeResult{
+		windows: append([]cluster.QuotaWindow(nil), authoritative.windows...),
+	}
+
+	c.shadowMu.Lock()
+	if c.shadowStopped || (c.shadowCtx != nil && c.shadowCtx.Err() != nil) {
+		c.shadowMu.Unlock()
+		return
+	}
+	if c.shadowInFlight == nil {
+		c.shadowInFlight = make(map[string]chan struct{})
+	}
+	if _, inFlight := c.shadowInFlight[dedupKey]; inFlight {
+		c.shadowMu.Unlock()
+		return
+	}
+	maxShadow := c.antigravityShadowConcurrencyLimit()
+	if len(c.shadowInFlight) >= maxShadow {
+		activeShadow := len(c.shadowInFlight)
+		c.shadowMu.Unlock()
+		log.WithFields(log.Fields{
+			"credential_id": auth.ID,
+			"active_shadow": activeShadow,
+			"max_shadow":    maxShadow,
+		}).Debug("quota collector: antigravity dark-launch shadow skipped (concurrency cap reached)")
+		return
+	}
+	doneCh := make(chan struct{})
+	c.shadowInFlight[dedupKey] = doneCh
+	baseCtx := c.shadowCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	c.shadowMu.Unlock()
+
+	go func() {
+		defer func() {
+			c.shadowMu.Lock()
+			if c.shadowInFlight[dedupKey] == doneCh {
+				delete(c.shadowInFlight, dedupKey)
+			}
+			c.shadowMu.Unlock()
+			close(doneCh)
+		}()
+		c.runAntigravityAICodeQuotaShadowEval(baseCtx, authSnapshot, userAgent, authoritativeSnapshot)
+	}()
+}
+
+// runAntigravityAICodeQuotaShadowEval performs a non-mutating dark-launch comparison
+// against GET /v1alpha:fetchQuotaStatus alongside an authoritative v1internal probe.
+// It logs status/drift and honors scope-insufficient cooldown without altering the
+// authoritative quota or plan result.
+func (c *Collector) runAntigravityAICodeQuotaShadowEval(ctx context.Context, auth *coreauth.Auth, userAgent string, authoritative probeResult) {
+	if c == nil || auth == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tokenTimeout := c.options.ProbeTimeout
+	if tokenTimeout <= 0 {
+		tokenTimeout = defaultProbeTimeout
+	}
+	tokenCtx, cancelToken := context.WithTimeout(ctx, tokenTimeout)
+	downscopedToken, errToken, scopeMissing := c.ensureAntigravityAICodeAccessToken(tokenCtx, auth)
+	cancelToken()
+	if scopeMissing {
+		log.WithField("credential_id", auth.ID).Debug("quota collector: antigravity dark-launch shadow skipped (aicode scope unavailable or cooldown active)")
+		return
+	}
+	if errToken != nil {
+		log.WithFields(log.Fields{"credential_id": auth.ID, "error_code": errToken.code}).Debug("quota collector: antigravity dark-launch shadow token error")
+		return
+	}
+
+	cacheKey := antigravityAICodeCacheKey(auth)
+	headers := http.Header{
+		"Accept":        []string{"application/json"},
+		"Authorization": []string{"Bearer " + downscopedToken},
+		"User-Agent":    []string{userAgent},
+	}
+	bareQuotaProject := resolveAntigravityAICodeQuotaProject(auth)
+	if bareQuotaProject != "" {
+		headers.Set("X-Goog-User-Project", bareQuotaProject)
+	}
+
+	quotaStatusURL, _ := c.resolveAntigravityAICodeEndpoints(auth, false)
+	targetQuotaURL := antigravityAICodeQuotaStatusRequestURL(quotaStatusURL, bareQuotaProject)
+	rawBody, statusCode, _, errQuota := c.probeHTTPRequestRawHTTP11NoALPNNoRedirectNoTimeout(ctx, auth, http.MethodGet, targetQuotaURL, nil, headers)
+	if errQuota != nil {
+		if isAntigravityAICodeScopeError(statusCode, rawBody) {
+			c.markAntigravityAICodeScopeMissing(cacheKey, c.options.Now().UTC())
+			log.WithField("credential_id", auth.ID).Debug("quota collector: antigravity dark-launch shadow entered scope cooldown")
+			return
+		}
+		log.WithFields(log.Fields{"credential_id": auth.ID, "error_code": errQuota.code, "status_code": statusCode}).Debug("quota collector: antigravity dark-launch shadow request failed")
+		return
+	}
+	if rpcErr, hasRPC := parseAntigravityGoogleRPCError(rawBody); hasRPC {
+		if rpcErr.isScopeInsufficient {
+			c.markAntigravityAICodeScopeMissing(cacheKey, c.options.Now().UTC())
+			log.WithField("credential_id", auth.ID).Debug("quota collector: antigravity dark-launch shadow in-band scope error entered cooldown")
+			return
+		}
+		log.WithFields(log.Fields{"credential_id": auth.ID, "rpc_code": rpcErr.code, "rpc_status": rpcErr.status}).Debug("quota collector: antigravity dark-launch shadow returned in-band RPC error")
+		return
+	}
+
+	parsed, errParse := parseAntigravityV1AlphaQuotaStatusForEndpoint(rawBody, c.options.Now().UTC(), isBusinessAICodeURL(targetQuotaURL))
+	if errParse != nil {
+		log.WithError(errParse).WithField("credential_id", auth.ID).Debug("quota collector: antigravity dark-launch shadow parse failed")
+		return
+	}
+	driftCount := countAntigravityShadowWindowDrift(authoritative.windows, parsed.windows)
+	log.WithFields(log.Fields{
+		"credential_id":         auth.ID,
+		"authoritative_windows": len(authoritative.windows),
+		"shadow_windows":        len(parsed.windows),
+		"drift_windows":         driftCount,
+	}).Debug("quota collector: antigravity dark-launch shadow comparison completed")
+}
+
+func countAntigravityShadowWindowDrift(authoritative, shadow []cluster.QuotaWindow) int {
+	shadowByID := make(map[string]cluster.QuotaWindow, len(shadow))
+	for _, w := range shadow {
+		shadowByID[w.ID] = w
+	}
+	drift := 0
+	for _, w := range authoritative {
+		sw, ok := shadowByID[w.ID]
+		if !ok {
+			drift++
+			continue
+		}
+		if w.RemainingRatio != nil && sw.RemainingRatio != nil {
+			if math.Abs(*w.RemainingRatio-*sw.RemainingRatio) > 1e-6 {
+				drift++
+			}
+		} else if (w.RemainingRatio == nil) != (sw.RemainingRatio == nil) {
+			drift++
+		}
+	}
+	if len(shadow) > len(authoritative) {
+		drift += len(shadow) - len(authoritative)
+	}
+	return drift
+}
+
+type antigravityAICodeCredit struct {
+	creditType                string
+	creditAmount              int64
+	minimumUsableCreditAmount int64
+}
+
+type antigravityAICodeOverageInfo struct {
+	enabled bool
+}
+
+type antigravityAICodeQuotaStatus struct {
+	windows          []cluster.QuotaWindow
+	availableCredits []antigravityAICodeCredit
+	overageInfo      *antigravityAICodeOverageInfo
+	description      string
+	isBusinessSchema bool
+}
+
+func firstOJSONString(node ojson.Result, keys ...string) string {
+	for _, key := range keys {
+		if res := node.Get(key); res.Exists() && res.Type != ojson.Null {
+			return res.String()
+		}
+	}
+	return ""
+}
+
+func parseOptionalAntigravityExactJSONInt64(node ojson.Result, keys ...string) (int64, bool) {
+	for _, key := range keys {
+		res := node.Get(key)
+		if !res.Exists() || res.Type == ojson.Null {
+			continue
+		}
+		return parseAntigravityExactJSONInt64(res)
+	}
+	return 0, true
+}
+
+func parseAntigravityOJSONFraction(res ojson.Result) (float64, bool) {
+	if !res.Exists() || res.Type == ojson.Null {
+		return 0, false
+	}
+	var raw string
+	switch res.Type {
+	case ojson.Number:
+		raw = strings.TrimSpace(res.Raw)
+	case ojson.String:
+		raw = strings.TrimSpace(res.Str)
+	default:
+		return 0, false
+	}
+	if raw == "" {
+		return 0, false
+	}
+	percentage := strings.HasSuffix(raw, "%")
+	if percentage {
+		raw = strings.TrimSpace(strings.TrimSuffix(raw, "%"))
+	}
+	value, errParse := strconv.ParseFloat(raw, 64)
+	if errParse != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, false
+	}
+	if percentage {
+		value /= 100
+	}
+	if value < 0 || value > 1 {
+		return 0, false
+	}
+	return value, true
+}
+
+func parseAntigravityBusinessWindowPeriod(raw string) (string, *float64, *int64) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return "unknown", nil, nil
+	}
+	switch trimmed {
+	case "hourly":
+		return structuredPeriod(1, "hour")
+	case "daily":
+		return structuredPeriod(1, "day")
+	case "weekly":
+		return structuredPeriod(1, "week")
+	case "monthly":
+		return structuredPeriod(1, "month")
+	}
+	digitsEnd := 0
+	for digitsEnd < len(trimmed) && trimmed[digitsEnd] >= '0' && trimmed[digitsEnd] <= '9' {
+		digitsEnd++
+	}
+	if digitsEnd == 0 || digitsEnd == len(trimmed) {
+		return "unknown", nil, nil
+	}
+	duration, errDuration := strconv.ParseInt(trimmed[:digitsEnd], 10, 64)
+	if errDuration != nil || duration <= 0 {
+		return "unknown", nil, nil
+	}
+	unitPart := strings.TrimSpace(trimmed[digitsEnd:])
+	switch unitPart {
+	case "s", "sec", "secs", "second", "seconds":
+		switch {
+		case duration%(7*24*60*60) == 0:
+			return structuredPeriod(duration/(7*24*60*60), "week")
+		case duration%(24*60*60) == 0:
+			return structuredPeriod(duration/(24*60*60), "day")
+		case duration%(60*60) == 0:
+			return structuredPeriod(duration/(60*60), "hour")
+		case duration%60 == 0:
+			return structuredPeriod(duration/60, "minute")
+		default:
+			return "unknown", nil, quotaInt64Ptr(duration)
+		}
+	case "m", "min", "mins", "minute", "minutes":
+		return structuredPeriod(duration, "minute")
+	case "h", "hr", "hrs", "hour", "hours":
+		return structuredPeriod(duration, "hour")
+	case "d", "day", "days":
+		return structuredPeriod(duration, "day")
+	case "w", "wk", "wks", "week", "weeks":
+		return structuredPeriod(duration, "week")
+	case "mo", "mon", "month", "months":
+		return structuredPeriod(duration, "month")
+	default:
+		return "unknown", nil, nil
+	}
+}
+
+func antigravityGroupsHaveBusinessFields(groups ojson.Result) bool {
+	if !groups.Exists() || !groups.IsArray() {
+		return false
+	}
+	for _, gItem := range groups.Array() {
+		if !gItem.IsObject() {
+			continue
+		}
+		buckets := gItem.Get("buckets")
+		if !buckets.Exists() || !buckets.IsArray() {
+			continue
+		}
+		for _, bItem := range buckets.Array() {
+			if !bItem.IsObject() {
+				continue
+			}
+			if strings.TrimSpace(bItem.Get("window").String()) != "" {
+				return true
+			}
+			if bItem.Get("remainingAmount").Exists() || bItem.Get("remaining_amount").Exists() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseAntigravityV1AlphaQuotaStatusForEndpoint(body []byte, observedAt time.Time, isBusinessEndpoint bool) (antigravityAICodeQuotaStatus, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return antigravityAICodeQuotaStatus{}, fmt.Errorf("decode antigravity v1alpha quota response: invalid JSON")
+	}
+	top := ojson.ParseBytes(trimmed)
+	if !top.IsObject() {
+		return antigravityAICodeQuotaStatus{}, fmt.Errorf("decode antigravity v1alpha quota response: top-level value is not an object")
+	}
+
+	out := antigravityAICodeQuotaStatus{
+		description: strings.TrimSpace(top.Get("description").String()),
+	}
+
+	creditsNode := top.Get("availableCredits")
+	if !creditsNode.Exists() || creditsNode.Type == ojson.Null {
+		creditsNode = top.Get("available_credits")
+	}
+	if creditsNode.Exists() && creditsNode.Type != ojson.Null {
+		if !creditsNode.IsArray() {
+			return antigravityAICodeQuotaStatus{}, fmt.Errorf("decode antigravity v1alpha quota response: availableCredits must be an array")
+		}
+		for _, cItem := range creditsNode.Array() {
+			if !cItem.IsObject() {
+				continue
+			}
+			creditAmt, okCreditAmt := parseOptionalAntigravityExactJSONInt64(cItem, "creditAmount", "credit_amount")
+			if !okCreditAmt {
+				return antigravityAICodeQuotaStatus{}, fmt.Errorf("decode antigravity v1alpha quota response: invalid creditAmount")
+			}
+			minUsableAmt, okMinUsable := parseOptionalAntigravityExactJSONInt64(cItem, "minimumUsableCreditAmount", "minimum_usable_credit_amount")
+			if !okMinUsable {
+				return antigravityAICodeQuotaStatus{}, fmt.Errorf("decode antigravity v1alpha quota response: invalid minimumUsableCreditAmount")
+			}
+			out.availableCredits = append(out.availableCredits, antigravityAICodeCredit{
+				creditType:                strings.TrimSpace(firstOJSONString(cItem, "creditType", "credit_type")),
+				creditAmount:              creditAmt,
+				minimumUsableCreditAmount: minUsableAmt,
+			})
+		}
+	}
+
+	overageNode := top.Get("overageInfo")
+	if !overageNode.Exists() || overageNode.Type == ojson.Null {
+		overageNode = top.Get("overage_info")
+	}
+	if overageNode.Exists() && overageNode.IsObject() {
+		out.overageInfo = &antigravityAICodeOverageInfo{
+			enabled: overageNode.Get("enabled").Bool(),
+		}
+	}
+
+	summaryNode := top.Get("quotaSummary")
+	if !summaryNode.Exists() || summaryNode.Type == ojson.Null {
+		summaryNode = top.Get("quota_summary")
+	}
+	var groupsNode ojson.Result
+	if summaryNode.Exists() && summaryNode.IsObject() {
+		groupsNode = summaryNode.Get("groups")
+		if out.description == "" {
+			out.description = strings.TrimSpace(summaryNode.Get("description").String())
+		}
+	} else {
+		groupsNode = top.Get("groups")
+		if isBusinessEndpoint || out.overageInfo != nil || antigravityGroupsHaveBusinessFields(groupsNode) {
+			out.isBusinessSchema = true
+		}
+	}
+
+	out.windows = parseAntigravityV1AlphaOJSONGroups(groupsNode, observedAt, out.isBusinessSchema)
+	return out, nil
+}
+
+func parseAntigravityV1AlphaOJSONGroups(groupsNode ojson.Result, observedAt time.Time, isBusinessSchema bool) []cluster.QuotaWindow {
+	if !groupsNode.Exists() || !groupsNode.IsArray() {
+		return nil
+	}
+	windows := make([]cluster.QuotaWindow, 0, 4)
+	seenWindowIDs := make(map[string]struct{}, 4)
+	businessIdx := 0
+	for _, gItem := range groupsNode.Array() {
+		if !gItem.IsObject() {
+			continue
+		}
+		groupLabel := strings.TrimSpace(firstOJSONString(gItem, "displayName", "display_name"))
+		bucketsNode := gItem.Get("buckets")
+		if !bucketsNode.Exists() || !bucketsNode.IsArray() {
+			continue
+		}
+		for _, bItem := range bucketsNode.Array() {
+			if !bItem.IsObject() {
+				continue
+			}
+			bucketID := strings.TrimSpace(firstOJSONString(bItem, "bucketId", "bucket_id"))
+			if bucketID == "" || bItem.Get("disabled").Bool() {
+				continue
+			}
+			spec, isKnownSpec := antigravityQuotaBucketSpec(bucketID)
+			if !isKnownSpec && !isBusinessSchema {
+				continue
+			}
+
+			var (
+				fractionPresent bool
+				fractionValid   bool
+				fractionVal     float64
+				amountPresent   bool
+				amountValid     bool
+				amountVal       int64
+				lastValidArm    string
+			)
+			bItem.ForEach(func(key, val ojson.Result) bool {
+				switch key.Str {
+				case "remainingFraction", "remaining_fraction":
+					fractionPresent = true
+					if frac, okFrac := parseAntigravityOJSONFraction(val); okFrac {
+						fractionVal = frac
+						fractionValid = true
+						lastValidArm = "fraction"
+					}
+				case "remainingAmount", "remaining_amount":
+					amountPresent = true
+					if amt, okAmt := parseAntigravityExactJSONInt64(val); okAmt && amt >= 0 {
+						amountVal = amt
+						amountValid = true
+						lastValidArm = "amount"
+					}
+				}
+				return true
+			})
+
+			var windowID string
+			var label *string
+			var scope string
+			var scopeID *string
+			var periodUnit string
+			var periodValue *float64
+			var windowSeconds *int64
+			var priority int
+
+			if isKnownSpec {
+				windowID = "antigravity-" + bucketID
+				if groupLabel != "" {
+					label = quotaStringPtr(groupLabel)
+				}
+				scope = "model"
+				scopeID = quotaStringPtr(spec.scopeID)
+				periodUnit = spec.periodUnit
+				periodValue = quotaFloatPtr(spec.periodValue)
+				windowSeconds = quotaInt64Ptr(spec.windowSeconds)
+				priority = spec.priority
+				if isBusinessSchema {
+					if winUnit, winVal, winSecs := parseAntigravityBusinessWindowPeriod(bItem.Get("window").String()); winUnit != "unknown" || winSecs != nil {
+						periodUnit = winUnit
+						periodValue = winVal
+						windowSeconds = winSecs
+					}
+				}
+			} else {
+				slug := quotaIDSlug(bucketID)
+				if slug == "" {
+					continue
+				}
+				windowID = "antigravity-" + slug
+				bucketDisplayName := strings.TrimSpace(firstOJSONString(bItem, "displayName", "display_name"))
+				labelText := firstNonEmptyString(bucketDisplayName, groupLabel, bucketID)
+				if labelText != "" {
+					label = quotaStringPtr(labelText)
+				}
+				scope = "organization"
+				scopeID = quotaStringPtr(slug)
+				periodUnit, periodValue, windowSeconds = parseAntigravityBusinessWindowPeriod(bItem.Get("window").String())
+				priority = 10 + businessIdx
+				businessIdx++
+			}
+			if _, exists := seenWindowIDs[windowID]; exists {
+				continue
+			}
+
+			resetAt := parseProviderTime(firstOJSONString(bItem, "resetTime", "reset_time"))
+			window := cluster.QuotaWindow{
+				ID:            windowID,
+				Label:         label,
+				Scope:         scope,
+				ScopeID:       scopeID,
+				Mode:          "rolling",
+				Status:        "unknown",
+				ResetAt:       resetAt,
+				WindowSeconds: windowSeconds,
+				PeriodUnit:    periodUnit,
+				PeriodValue:   periodValue,
+				Source:        "active_probe",
+				ObservedAt:    observedAt,
+				Priority:      priority,
+			}
+
+			switch {
+			case lastValidArm == "fraction" && fractionValid:
+				usedRatio := 1 - fractionVal
+				used, remaining, limit := usedRatio*100, fractionVal*100, float64(100)
+				window.Unit = "percentage"
+				window.Status = quotaProbeStatus(fractionVal)
+				window.Used = &used
+				window.Remaining = &remaining
+				window.Limit = &limit
+				window.UsedRatio = &usedRatio
+				window.RemainingRatio = &fractionVal
+			case lastValidArm == "amount" && amountValid:
+				remaining := float64(amountVal)
+				window.Unit = "credits"
+				if periodUnit == "unknown" && (windowSeconds == nil || *windowSeconds <= 0) {
+					window.Mode = "balance"
+				}
+				window.Remaining = &remaining
+			case !fractionPresent && !amountPresent && !isBusinessSchema:
+				// In consumer v1alpha proto3 JSON, remainingFraction == 0.0 is legally omitted on the wire.
+				// In businessaicode oneof remaining, omitting both fields means remaining was not provided.
+				remainingRatio := 0.0
+				usedRatio := 1.0
+				used, remaining, limit := 100.0, 0.0, 100.0
+				window.Unit = "percentage"
+				window.Status = quotaProbeStatus(remainingRatio)
+				window.Used = &used
+				window.Remaining = &remaining
+				window.Limit = &limit
+				window.UsedRatio = &usedRatio
+				window.RemainingRatio = &remainingRatio
+			default:
+				continue
+			}
+
+			seenWindowIDs[windowID] = struct{}{}
+			normalizeWindowValues(&window)
+			windows = append(windows, window)
+		}
+	}
+	sort.SliceStable(windows, func(i, j int) bool {
+		if windows[i].Priority != windows[j].Priority {
+			return windows[i].Priority < windows[j].Priority
+		}
+		return windows[i].ID < windows[j].ID
+	})
+	return windows
+}
+
+func parseAntigravityV1AlphaWindows(body []byte, observedAt time.Time) ([]cluster.QuotaWindow, error) {
+	parsed, errParse := parseAntigravityV1AlphaQuotaStatusForEndpoint(body, observedAt, false)
+	if errParse != nil {
+		return nil, errParse
+	}
+	return parsed.windows, nil
+}
+
+func parseAntigravityAICodeLicensesPlan(body []byte) (*cluster.QuotaPlan, error) {
+	var decoded struct {
+		Error    any `json:"error"`
+		Licenses []struct {
+			UserTier             string `json:"userTier"`
+			UserTierSnake        string `json:"user_tier"`
+			TierDisplayName      string `json:"tierDisplayName"`
+			TierDisplayNameSnake string `json:"tier_display_name"`
+		} `json:"licenses"`
+	}
+	if errDecode := json.Unmarshal(body, &decoded); errDecode != nil {
+		return nil, fmt.Errorf("decode antigravity licenses response: %w", errDecode)
+	}
+	if decoded.Error != nil {
+		return nil, fmt.Errorf("antigravity licenses response contains an error")
+	}
+	for _, lic := range decoded.Licenses {
+		userTier := firstNonEmptyString(lic.UserTier, lic.UserTierSnake)
+		displayName := firstNonEmptyString(lic.TierDisplayName, lic.TierDisplayNameSnake)
+		if plan := antigravityQuotaPlanFromTier(userTier, displayName); plan != nil {
+			return plan, nil
+		}
+	}
+	return nil, nil
 }
 
 func antigravityQuotaGroupsComplete(windows []cluster.QuotaWindow) bool {
@@ -590,9 +2224,13 @@ func parseAntigravityWindows(body []byte, observedAt time.Time) ([]cluster.Quota
 	if errDecode := json.Unmarshal(body, &payload); errDecode != nil {
 		return nil, fmt.Errorf("decode antigravity quota response: %w", errDecode)
 	}
+	return parseAntigravityGroupList(payload.Groups, observedAt, false), nil
+}
+
+func parseAntigravityGroupList(groups []json.RawMessage, observedAt time.Time, allowOmittedZero bool) []cluster.QuotaWindow {
 	windows := make([]cluster.QuotaWindow, 0, 4)
 	seenBuckets := make(map[string]struct{}, 4)
-	for _, rawGroup := range payload.Groups {
+	for _, rawGroup := range groups {
 		var group antigravityQuotaGroup
 		if errGroup := json.Unmarshal(rawGroup, &group); errGroup != nil {
 			continue
@@ -609,14 +2247,23 @@ func parseAntigravityWindows(body []byte, observedAt time.Time) ([]cluster.Quota
 			}
 			bucketID := strings.TrimSpace(bucket.BucketID)
 			spec, supported := antigravityQuotaBucketSpec(bucketID)
-			if !supported || bucket.Disabled || !bucket.RemainingFraction.set {
+			if !supported || bucket.Disabled {
+				continue
+			}
+			var remainingRatio float64
+			switch {
+			case bucket.RemainingFraction.set:
+				remainingRatio = bucket.RemainingFraction.value
+			case allowOmittedZero && !bucket.RemainingFraction.present:
+				// In v1alpha proto3 JSON, remainingFraction == 0.0 is legally omitted on the wire.
+				remainingRatio = 0
+			default:
 				continue
 			}
 			if _, exists := seenBuckets[bucketID]; exists {
 				continue
 			}
 			seenBuckets[bucketID] = struct{}{}
-			remainingRatio := bucket.RemainingFraction.value
 			usedRatio := 1 - remainingRatio
 			used, remaining, limit := usedRatio*100, remainingRatio*100, float64(100)
 			window := cluster.QuotaWindow{
@@ -637,18 +2284,19 @@ func parseAntigravityWindows(body []byte, observedAt time.Time) ([]cluster.Quota
 		}
 		return windows[i].ID < windows[j].ID
 	})
-	return windows, nil
+	return windows
 }
 
 // flexQuotaFraction accepts finite JSON numbers, numeric strings, and percentage strings.
 // Invalid values stay unset so one malformed bucket cannot reject the full response.
 type flexQuotaFraction struct {
-	value float64
-	set   bool
+	value   float64
+	set     bool
+	present bool
 }
 
 func (f *flexQuotaFraction) UnmarshalJSON(data []byte) error {
-	*f = flexQuotaFraction{}
+	*f = flexQuotaFraction{present: true}
 	raw, ok := flexibleNumberText(data)
 	if !ok {
 		return nil

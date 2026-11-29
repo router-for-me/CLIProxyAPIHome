@@ -41,6 +41,9 @@ func (r *Runtime) applyCoreAuthAddOrUpdate(ctx context.Context, auth *coreauth.A
 		log.Errorf("failed to %s auth %s: %v", op, auth.ID, err)
 		current, ok := r.coreManager.GetByID(auth.ID)
 		if !ok || current == nil || current.Disabled {
+			if !ok || current == nil || !strings.EqualFold(strings.TrimSpace(current.Provider), "antigravity") {
+				clearAntigravityPendingGrantVerification(auth.ID)
+			}
 			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
 			return
 		}

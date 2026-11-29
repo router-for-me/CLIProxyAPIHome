@@ -414,7 +414,7 @@ The config endpoints also accept the fields below. All values are database-backe
 
 | Scope | Fields |
 | --- | --- |
-| Home scheduling | `routing.session-affinity-rebind-on`; `oauth.providers.antigravity.tos-pause-window` |
+| Home scheduling | `routing.session-affinity-rebind-on`; `oauth.providers.antigravity.tos-pause-window`; `oauth.providers.antigravity.aicode-endpoint-mode`; `oauth.providers.antigravity.skip-refresh-on-tos-violation` |
 | Home model catalog | `oauth.settings.<provider>[]` (`name`, optional `alias`, `max-context-length`) |
 | CPA server | `server.max-request-body-bytes`, `server.response-compression.enabled/min-bytes`, `server.shutdown-timeout`, `server.github-token` |
 | CPA client compatibility | `client.codex.enable-apply-patch`, `client.codex.web-search-result-cache.enabled/ttl/limit`, `client.claude.show-codex-commentary` |
@@ -426,6 +426,10 @@ The config endpoints also accept the fields below. All values are database-backe
 `routing.session-affinity-rebind-on` controls failover when a bound credential is unavailable: `any` (default) rebinds on any failover; `quota` keeps the binding through transient failures and rebinds only for quota, authentication, or model-support failures; `never` refuses to fail over from a live binding. Changes to available providers do not change the session binding scope: disabling the bound provider's last credential rejects dispatch under `never`, while enabling another provider does not replace a healthy binding. Expired bindings are always eligible for reselection. Only current failures for the requested model, or a credential-wide fence, count; temporary concurrency or retry exclusions do not trigger a rebind under `quota`.
 
 `tos-pause-window` defaults to `0` (disabled) in Home. Omitted or blank values are explicitly distributed as `"0"` so CPA nodes do not fall back to their own default; explicit non-blank values are preserved. Set a positive duration such as `6h` to enable it; `0`, `off`, `false`, `none`, or `disabled` turns it off. A Google RPC 403 `PERMISSION_DENIED` with `ErrorInfo.reason=TOS_VIOLATION` pauses the whole Antigravity pool for the window. During the pause Home excludes only Antigravity candidates; bindings to other providers stay valid, including under `never`.
+
+`oauth.providers.antigravity.aicode-endpoint-mode` selects the Antigravity upstream protocol mode (`v1internal` default, `auto`, or `v1alpha`) for both downstream CPA nodes and Home's active quota collector. When set to `auto` or `v1alpha`, Home mints downscoped `auth/aicode` tokens and queries `aicode.googleapis.com` (`GET /v1alpha:fetchQuotaStatus` and `GET /v1alpha:fetchLicenses`), automatically falling back to `v1internal` with a 30-minute scope cooldown if a credential lacks the `aicode` scope. The `USE_AICODE=true|false` environment variable overrides the configured mode at runtime.
+
+`oauth.providers.antigravity.skip-refresh-on-tos-violation` defaults to `false` (preserving self-healing refresh behavior). When set to `true`, both Home's background refresh scheduler and downstream CPA nodes skip periodic background OAuth `/token` refreshes for Antigravity credentials in a `403 TOS_VIOLATION` state while continuing to refresh healthy, re-enabled, and non-TOS credentials normally.
 
 `oauth.settings.<provider>[]` overrides `max-context-length` for OAuth models and is applied after exclusions and aliases, before prefixes. For namespaced channels (`copilot`, `devin`), `name` matches either the bare catalog ID or the provider-qualified source ID (for example `gpt-5.3-codex` or `copilot/gpt-5.3-codex`, `swe-2` or `devin/swe-2`). An entry matching an `alias` takes precedence over one matching `name`, and credential-prefixed copies inherit the resolved setting. API-key models are not affected.
 

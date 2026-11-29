@@ -20,10 +20,12 @@ const (
 )
 
 func buildPersistedAntigravityCapabilityHintsValue(project, endpoint string, hints antigravityModelCapabilityHints) map[string]any {
-	return cpasdkauth.BuildPersistedAntigravityCapabilityHints(project, endpoint, cpasdkauth.AntigravityModelCapabilityHints{
+	value := cpasdkauth.BuildPersistedAntigravityCapabilityHints(project, endpoint, cpasdkauth.AntigravityModelCapabilityHints{
 		ModelIDs:          hints.ModelIDs,
 		WebSearchModelIDs: hints.WebSearchModelIDs,
 	})
+	appendPersistedAntigravityDeprecatedHints(value, hints)
+	return value
 }
 
 func parsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedProject, expectedEndpoint string) (antigravityModelCapabilityHints, bool) {
@@ -31,10 +33,16 @@ func parsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	if !ok {
 		return antigravityModelCapabilityHints{}, false
 	}
-	return antigravityModelCapabilityHints{
+	out := antigravityModelCapabilityHints{
 		ModelIDs:          hints.ModelIDs,
 		WebSearchModelIDs: hints.WebSearchModelIDs,
-	}, true
+	}
+	if metadata != nil {
+		if rawMap, okMap := metadata[antigravityPersistedHintsMetaKey].(map[string]any); okMap {
+			populatePersistedAntigravityExtendedHints(rawMap, &out)
+		}
+	}
+	return out, true
 }
 
 func normalizeAntigravityFetchedModelID(modelID string) string {

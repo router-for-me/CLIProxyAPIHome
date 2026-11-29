@@ -222,13 +222,16 @@ func (r *Runtime) registerModelsForAuth(a *coreauth.Auth) {
 // pruneStaleAuthModels releases obsolete model state and returns the credential that still owns the ID.
 func (r *Runtime) pruneStaleAuthModels(authID string) *coreauth.Auth {
 	r.copilotMu.Lock()
-	defer r.copilotMu.Unlock()
 	current, _ := r.coreManager.GetByID(authID)
 	if !activeCopilotAccount(current) {
 		delete(r.copilotAccounts, authID)
 	}
 	if current == nil {
 		registry.GetGlobalRegistry().UnregisterClient(authID)
+	}
+	r.copilotMu.Unlock()
+	if current == nil || !strings.EqualFold(strings.TrimSpace(current.Provider), "antigravity") {
+		clearAntigravityPendingGrantVerification(authID)
 	}
 	return current
 }
@@ -303,9 +306,15 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 		}
 	case "antigravity":
 		expectedKey := r.antigravityCapabilityKey(a)
-		hints := r.cachedAntigravityHints(a)
+		hints, grantMismatch := r.cachedAntigravityHintsWithStatus(context.Background(), a)
 		if hints.ModelIDs != nil {
 			r.applyAntigravityModelHints(context.Background(), a, provider, hints, expectedKey)
+			r.asyncProbeAntigravityCapabilities(context.Background(), a, provider)
+			return
+		}
+		if grantMismatch {
+			// Revoke stale old-grant models rather than keeping or re-registering them before the new grant's probe succeeds.
+			registry.GetGlobalRegistry().UnregisterClient(a.ID)
 			r.asyncProbeAntigravityCapabilities(context.Background(), a, provider)
 			return
 		}

@@ -3,6 +3,7 @@ package quota
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -23,32 +24,46 @@ import (
 )
 
 const (
-	defaultPollInterval        = time.Minute
-	defaultProbeTimeout        = 20 * time.Second
-	defaultProbeLeaseDuration  = time.Minute
-	defaultSnapshotFreshness   = 30 * time.Minute
-	defaultFailureBackoff      = 5 * time.Minute
-	maxFailureBackoff          = time.Hour
-	defaultProviderConcurrency = 3
-	maxProbeResponseBytes      = 1 << 20
-	codexUsageURL              = "https://chatgpt.com/backend-api/wham/usage"
-	codexResetCreditsURL       = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
-	claudeUsageURL             = "https://api.anthropic.com/api/oauth/usage"
-	claudeProfileURL           = "https://api.anthropic.com/api/oauth/profile"
-	devinQuotaURL              = "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus"
-	kimiUsageURL               = "https://api.kimi.com/coding/v1/usages"
-	xaiBillingURL              = "https://cli-chat-proxy.grok.com/v1/billing"
-	metaQuotaURL               = "https://api.meta.ai/muse-code/key"
-	codexUserAgent             = "codex_cli_rs/0.76.0 (Debian 13.0.0; x86_64) WindowsTerminal"
-	xaiTokenAuthHeader         = "X-XAI-Token-Auth"
-	xaiTokenAuthValue          = "xai-grok-cli"
-	xaiClientVersionHeader     = "x-grok-client-version"
-	xaiClientVersionValue      = "1.0.70"
-	xaiGrokUserAgent           = "grok-pager/" + xaiClientVersionValue + " grok-shell/" + xaiClientVersionValue + " (macos; aarch64)"
-	metaAPIVersionHeader       = "x-api-version"
-	metaAPIVersionValue        = "1.0.0"
-	metaMuseUserAgent          = "muse-code/1.0.2"
-	antigravityCodeAssistURL   = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
+	defaultPollInterval                        = time.Minute
+	defaultProbeTimeout                        = 20 * time.Second
+	defaultProbeLeaseDuration                  = time.Minute
+	defaultSnapshotFreshness                   = 30 * time.Minute
+	defaultFailureBackoff                      = 5 * time.Minute
+	maxFailureBackoff                          = time.Hour
+	defaultProviderConcurrency                 = 3
+	maxProbeResponseBytes                      = 1 << 20
+	codexUsageURL                              = "https://chatgpt.com/backend-api/wham/usage"
+	codexResetCreditsURL                       = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+	claudeUsageURL                             = "https://api.anthropic.com/api/oauth/usage"
+	claudeProfileURL                           = "https://api.anthropic.com/api/oauth/profile"
+	devinQuotaURL                              = "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus"
+	kimiUsageURL                               = "https://api.kimi.com/coding/v1/usages"
+	xaiBillingURL                              = "https://cli-chat-proxy.grok.com/v1/billing"
+	metaQuotaURL                               = "https://api.meta.ai/muse-code/key"
+	codexUserAgent                             = "codex_cli_rs/0.76.0 (Debian 13.0.0; x86_64) WindowsTerminal"
+	xaiTokenAuthHeader                         = "X-XAI-Token-Auth"
+	xaiTokenAuthValue                          = "xai-grok-cli"
+	xaiClientVersionHeader                     = "x-grok-client-version"
+	xaiClientVersionValue                      = "1.0.70"
+	xaiGrokUserAgent                           = "grok-pager/" + xaiClientVersionValue + " grok-shell/" + xaiClientVersionValue + " (macos; aarch64)"
+	metaAPIVersionHeader                       = "x-api-version"
+	metaAPIVersionValue                        = "1.0.0"
+	metaMuseUserAgent                          = "muse-code/1.0.2"
+	antigravityCodeAssistURL                   = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
+	antigravityOAuthTokenURL                   = "https://oauth2.googleapis.com/token"
+	antigravityAICodeScope                     = "https://www.googleapis.com/auth/aicode"
+	antigravityAICodeBaseURL                   = "https://aicode.googleapis.com"
+	antigravityAICodePreprodBaseURL            = "https://preprod-aicode.sandbox.googleapis.com"
+	antigravityAICodeQuotaStatusPath           = "/v1alpha:fetchQuotaStatus"
+	antigravityAICodeLicensesPath              = "/v1alpha:fetchLicenses"
+	antigravityAICodeFlagUseJetskiEndpoint     = "use-aicode-jetski-endpoint"
+	antigravityAICodeFlagUsePreprodEndpoint    = "use-aicode-preprod-endpoint"
+	antigravityAICodeFlagUseFetchLicenses      = "use-aicode-fetch-licenses"
+	antigravityAICodeFlagDarkLaunchQuotaStatus = "dark-launch-aicode-quota-status"
+	antigravityAICodeTokenSafetyWindow         = 5 * time.Minute
+	antigravityAICodeScopeCooldownPeriod       = 30 * time.Minute
+	antigravityAICodeCacheCapacity             = 1024
+	defaultAntigravityShadowConcurrency        = 4
 )
 
 var defaultAntigravityURLs = []string{
@@ -58,39 +73,63 @@ var defaultAntigravityURLs = []string{
 }
 
 type Options struct {
-	Owner                    string
-	HomeID                   string
-	GlobalProxyURL           string
-	GlobalProxyURLProvider   func() string
-	PollInterval             time.Duration
-	ProbeTimeout             time.Duration
-	LeaseDuration            time.Duration
-	SnapshotFreshness        time.Duration
-	ProviderConcurrency      int
-	CodexUsageURL            string
-	CodexResetCreditsURL     string
-	ClaudeUsageURL           string
-	ClaudeProfileURL         string
-	DevinQuotaURL            string
-	KimiUsageURL             string
-	XAIBillingURL            string
-	XAIProfileURL            string
-	MetaQuotaURL             string
-	AntigravityURLs          []string
-	AntigravityCodeAssistURL string
-	Now                      func() time.Time
-	HTTPClient               func(*coreauth.Auth, time.Duration) (*http.Client, error)
+	Owner                                        string
+	HomeID                                       string
+	GlobalProxyURL                               string
+	GlobalProxyURLProvider                       func() string
+	PollInterval                                 time.Duration
+	ProbeTimeout                                 time.Duration
+	LeaseDuration                                time.Duration
+	SnapshotFreshness                            time.Duration
+	ProviderConcurrency                          int
+	CodexUsageURL                                string
+	CodexResetCreditsURL                         string
+	ClaudeUsageURL                               string
+	ClaudeProfileURL                             string
+	DevinQuotaURL                                string
+	KimiUsageURL                                 string
+	XAIBillingURL                                string
+	XAIProfileURL                                string
+	MetaQuotaURL                                 string
+	AntigravityURLs                              []string
+	AntigravityCodeAssistURL                     string
+	AntigravityAICodeEndpointMode                string
+	AntigravityAICodeEndpointModeProvider        func() string
+	AntigravityAICodeFlagsProvider               func(context.Context, *coreauth.Auth) (map[string]bool, bool)
+	AntigravitySkipRefreshOnTOSViolation         bool
+	AntigravitySkipRefreshOnTOSViolationProvider func() bool
+	AntigravityOAuthTokenURL                     string
+	AntigravityAICodeQuotaStatusURL              string
+	AntigravityAICodeLicensesURL                 string
+	Now                                          func() time.Time
+	HTTPClient                                   func(*coreauth.Auth, time.Duration) (*http.Client, error)
+}
+
+type antigravityAICodeTokenEntry struct {
+	accessToken string
+	expiresAt   time.Time
 }
 
 type Collector struct {
-	repo          *cluster.Repository
-	options       Options
-	globalSem     chan struct{}
-	providerSemMu sync.Mutex
-	providerSem   map[string]chan struct{}
-	onDemandMu    sync.Mutex
-	onDemandJobs  map[string]struct{}
-	background    sync.WaitGroup
+	repo                           *cluster.Repository
+	options                        Options
+	antigravityAICodeFlagsProvider func(context.Context, *coreauth.Auth) (map[string]bool, bool)
+	aicodeQuotaStatusURLExplicit   bool
+	aicodeLicensesURLExplicit      bool
+	globalSem                      chan struct{}
+	providerSemMu                  sync.Mutex
+	providerSem                    map[string]chan struct{}
+	onDemandMu                     sync.Mutex
+	onDemandJobs                   map[string]struct{}
+	aicodeMu                       sync.Mutex
+	aicodeTokenCache               map[string]antigravityAICodeTokenEntry
+	aicodeScopeCooldown            map[string]time.Time
+	shadowCtx                      context.Context
+	shadowCancel                   context.CancelFunc
+	shadowMu                       sync.Mutex
+	shadowStopped                  bool
+	shadowInFlight                 map[string]chan struct{}
+	background                     sync.WaitGroup
 }
 
 func NewCollector(repo *cluster.Repository, options Options) *Collector {
@@ -152,6 +191,21 @@ func NewCollector(repo *cluster.Repository, options Options) *Collector {
 	if strings.TrimSpace(options.AntigravityCodeAssistURL) == "" && hasDefaultAntigravityURLs {
 		options.AntigravityCodeAssistURL = antigravityCodeAssistURL
 	}
+	if strings.TrimSpace(options.AntigravityOAuthTokenURL) == "" {
+		options.AntigravityOAuthTokenURL = antigravityOAuthTokenURL
+	}
+	hasExplicitAICodeQuotaStatusURL := strings.TrimSpace(options.AntigravityAICodeQuotaStatusURL) != ""
+	hasExplicitAICodeLicensesURL := strings.TrimSpace(options.AntigravityAICodeLicensesURL) != ""
+	aicodeBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("AICODE_ENDPOINT_URL")), "/")
+	if aicodeBaseURL == "" {
+		aicodeBaseURL = antigravityAICodeBaseURL
+	}
+	if !hasExplicitAICodeQuotaStatusURL {
+		options.AntigravityAICodeQuotaStatusURL = aicodeBaseURL + antigravityAICodeQuotaStatusPath
+	}
+	if !hasExplicitAICodeLicensesURL {
+		options.AntigravityAICodeLicensesURL = aicodeBaseURL + antigravityAICodeLicensesPath
+	}
 	if options.Now == nil {
 		options.Now = func() time.Time { return time.Now().UTC() }
 	}
@@ -164,11 +218,20 @@ func NewCollector(repo *cluster.Repository, options Options) *Collector {
 			return quotaHTTPClient(auth, globalProxyURL, timeout)
 		}
 	}
+	shadowCtx, shadowCancel := context.WithCancel(context.Background())
 	collector := &Collector{
-		repo:         repo,
-		options:      options,
-		providerSem:  make(map[string]chan struct{}),
-		onDemandJobs: make(map[string]struct{}),
+		repo:                           repo,
+		options:                        options,
+		antigravityAICodeFlagsProvider: options.AntigravityAICodeFlagsProvider,
+		aicodeQuotaStatusURLExplicit:   hasExplicitAICodeQuotaStatusURL,
+		aicodeLicensesURLExplicit:      hasExplicitAICodeLicensesURL,
+		providerSem:                    make(map[string]chan struct{}),
+		onDemandJobs:                   make(map[string]struct{}),
+		aicodeTokenCache:               make(map[string]antigravityAICodeTokenEntry),
+		aicodeScopeCooldown:            make(map[string]time.Time),
+		shadowCtx:                      shadowCtx,
+		shadowCancel:                   shadowCancel,
+		shadowInFlight:                 make(map[string]chan struct{}),
 	}
 	if repo.DialectName() == "sqlite" {
 		collector.globalSem = make(chan struct{}, options.ProviderConcurrency)
@@ -187,7 +250,60 @@ func (c *Collector) Start(ctx context.Context) {
 	log.WithFields(log.Fields{"interval": c.options.PollInterval, "concurrency": c.options.ProviderConcurrency}).Info("quota collector started")
 }
 
+func (c *Collector) antigravityShadowConcurrencyLimit() int {
+	if c != nil && c.options.ProviderConcurrency > 0 {
+		return c.options.ProviderConcurrency
+	}
+	return defaultAntigravityShadowConcurrency
+}
+
+// Stop cancels any in-flight asynchronous shadow evaluations and waits for them to exit.
+func (c *Collector) Stop() {
+	if c == nil {
+		return
+	}
+	c.shadowMu.Lock()
+	c.shadowStopped = true
+	cancel := c.shadowCancel
+	active := make([]chan struct{}, 0, len(c.shadowInFlight))
+	for _, doneCh := range c.shadowInFlight {
+		active = append(active, doneCh)
+	}
+	c.shadowMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	for _, doneCh := range active {
+		<-doneCh
+	}
+}
+
+// WaitShadow waits for all currently running asynchronous shadow evaluations to finish.
+func (c *Collector) WaitShadow() {
+	if c == nil {
+		return
+	}
+	c.shadowMu.Lock()
+	active := make([]chan struct{}, 0, len(c.shadowInFlight))
+	for _, doneCh := range c.shadowInFlight {
+		active = append(active, doneCh)
+	}
+	c.shadowMu.Unlock()
+	for _, doneCh := range active {
+		<-doneCh
+	}
+}
+
 func (c *Collector) run(ctx context.Context) {
+	defer func() {
+		c.shadowMu.Lock()
+		c.shadowStopped = true
+		cancel := c.shadowCancel
+		c.shadowMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	}()
 	c.collect(ctx)
 	ticker := time.NewTicker(c.options.PollInterval)
 	defer ticker.Stop()
@@ -228,7 +344,7 @@ func (c *Collector) TriggerCollection(ctx context.Context, credentialIDs map[str
 	accepted := make([]*coreauth.Auth, 0, len(auths))
 	c.onDemandMu.Lock()
 	for _, auth := range auths {
-		if !quotaProbeEligible(auth) {
+		if !c.quotaProbeEligible(auth) {
 			continue
 		}
 		if len(credentialIDs) > 0 {
@@ -271,7 +387,7 @@ func (c *Collector) Wait() {
 func (c *Collector) collectCredentials(ctx context.Context, auths []*coreauth.Auth, force bool) {
 	var wait sync.WaitGroup
 	for _, auth := range auths {
-		if !quotaProbeEligible(auth) {
+		if !c.quotaProbeEligible(auth) {
 			if force {
 				c.releaseOnDemandJob(auth)
 			}
@@ -615,27 +731,83 @@ func (c *Collector) probeRequestWithToken(ctx context.Context, auth *coreauth.Au
 
 // probeHTTPRequest shares transport and safe error handling with body-authenticated collectors.
 func (c *Collector) probeHTTPRequest(ctx context.Context, auth *coreauth.Auth, method string, targetURL string, body []byte, headers http.Header) ([]byte, http.Header, *probeError) {
-	requestCtx, cancel := context.WithTimeout(ctx, c.options.ProbeTimeout)
-	defer cancel()
-	req, errRequest := http.NewRequestWithContext(requestCtx, method, targetURL, bytes.NewReader(body))
+	payload, _, respHeaders, failure := c.probeHTTPRequestRaw(ctx, auth, method, targetURL, body, headers)
+	if failure != nil {
+		return nil, respHeaders, failure
+	}
+	return payload, respHeaders, nil
+}
+
+// probeHTTPRequestRaw returns the bounded raw response payload even on non-2xx
+// statuses so protocol-specific callers can classify upstream error reasons
+// without exposing raw upstream error bodies in persisted QuotaCollectionError.
+func (c *Collector) probeHTTPRequestRaw(ctx context.Context, auth *coreauth.Auth, method string, targetURL string, body []byte, headers http.Header) ([]byte, int, http.Header, *probeError) {
+	return c.probeHTTPRequestRawWithOptions(ctx, auth, method, targetURL, body, headers, false, false, true)
+}
+
+// probeHTTPRequestRawHTTP11NoALPNNoRedirect performs probeHTTPRequestRaw over an
+// isolated HTTP/1.1-only no-ALPN transport with automatic redirects disabled.
+func (c *Collector) probeHTTPRequestRawHTTP11NoALPNNoRedirect(ctx context.Context, auth *coreauth.Auth, method string, targetURL string, body []byte, headers http.Header) ([]byte, int, http.Header, *probeError) {
+	return c.probeHTTPRequestRawWithOptions(ctx, auth, method, targetURL, body, headers, true, true, true)
+}
+
+// probeHTTPRequestRawHTTP11NoALPNNoRedirectNoTimeout performs an isolated
+// HTTP/1.1-only no-ALPN no-redirect request bound only to ctx cancellation with
+// no per-request deadline or total client timeout.
+func (c *Collector) probeHTTPRequestRawHTTP11NoALPNNoRedirectNoTimeout(ctx context.Context, auth *coreauth.Auth, method string, targetURL string, body []byte, headers http.Header) ([]byte, int, http.Header, *probeError) {
+	return c.probeHTTPRequestRawWithOptions(ctx, auth, method, targetURL, body, headers, true, true, false)
+}
+
+func (c *Collector) probeHTTPRequestRawWithOptions(ctx context.Context, auth *coreauth.Auth, method string, targetURL string, body []byte, headers http.Header, forceHTTP11NoALPN bool, disableRedirects bool, applyTimeout bool) ([]byte, int, http.Header, *probeError) {
+	requestCtx := ctx
+	if requestCtx == nil {
+		requestCtx = context.Background()
+	}
+	clientTimeout := time.Duration(0)
+	if applyTimeout {
+		var cancel context.CancelFunc
+		requestCtx, cancel = context.WithTimeout(requestCtx, c.options.ProbeTimeout)
+		defer cancel()
+		clientTimeout = c.options.ProbeTimeout
+	}
+	var bodyReader io.Reader
+	if len(body) > 0 {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, errRequest := http.NewRequestWithContext(requestCtx, method, targetURL, bodyReader)
 	if errRequest != nil {
-		return nil, nil, &probeError{code: "PROBE_REQUEST_INVALID", message: "Quota probe request could not be created.", retryable: false}
+		return nil, 0, nil, &probeError{code: "PROBE_REQUEST_INVALID", message: "Quota probe request could not be created.", retryable: false}
 	}
 	for key, values := range headers {
 		for _, value := range values {
 			req.Header.Add(key, value)
 		}
 	}
-	client, errClient := c.options.HTTPClient(auth, c.options.ProbeTimeout)
+	client, errClient := c.options.HTTPClient(auth, clientTimeout)
 	if errClient != nil {
-		return nil, nil, &probeError{code: "PROBE_TRANSPORT_INVALID", message: "Credential proxy configuration is invalid.", retryable: false}
+		return nil, 0, nil, &probeError{code: "PROBE_TRANSPORT_INVALID", message: "Credential proxy configuration is invalid.", retryable: false}
 	}
 	// A client factory may share its client across concurrent probes.
-	requestClient := *client
-	requestClient.CheckRedirect = proxyutil.SameOriginRedirectPolicy(client.CheckRedirect)
+	var requestClient http.Client
+	cleanup := func() {}
+	if forceHTTP11NoALPN {
+		requestClient, cleanup = cloneQuotaHTTPClientHTTP11NoALPN(client)
+	} else {
+		requestClient = *client
+		requestClient.CheckRedirect = proxyutil.SameOriginRedirectPolicy(client.CheckRedirect)
+	}
+	if !applyTimeout {
+		requestClient.Timeout = 0
+	}
+	if disableRedirects {
+		requestClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	defer cleanup()
 	resp, errDo := requestClient.Do(req)
 	if errDo != nil {
-		return nil, nil, &probeError{code: "UPSTREAM_UNAVAILABLE", message: "Upstream quota endpoint is unavailable.", retryable: true}
+		return nil, 0, nil, &probeError{code: "UPSTREAM_UNAVAILABLE", message: "Upstream quota endpoint is unavailable.", retryable: true}
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
@@ -645,14 +817,14 @@ func (c *Collector) probeHTTPRequest(ctx context.Context, auth *coreauth.Auth, m
 	payload, errRead := io.ReadAll(io.LimitReader(resp.Body, maxProbeResponseBytes+1))
 	requestID := quotaResponseRequestID(resp.Header)
 	if errRead != nil || len(payload) > maxProbeResponseBytes {
-		return nil, resp.Header, &probeError{code: "UPSTREAM_RESPONSE_INVALID", message: "Upstream quota response could not be read safely.", retryable: true, statusCode: resp.StatusCode, requestID: requestID}
+		return nil, resp.StatusCode, resp.Header, &probeError{code: "UPSTREAM_RESPONSE_INVALID", message: "Upstream quota response could not be read safely.", retryable: true, statusCode: resp.StatusCode, requestID: requestID}
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		failure := quotaHTTPProbeError(resp.StatusCode, requestID)
 		failure.retryAfter = quotaRetryAfter(resp.Header, c.options.Now().UTC())
-		return nil, resp.Header, failure
+		return payload, resp.StatusCode, resp.Header, failure
 	}
-	return payload, resp.Header, nil
+	return payload, resp.StatusCode, resp.Header, nil
 }
 
 func (c *Collector) failProbe(ctx context.Context, credentialID string, failure *probeError) {
@@ -711,6 +883,33 @@ func quotaBackoffWithJitter(delay time.Duration, credentialID string) time.Durat
 	_, _ = hash.Write([]byte(strings.TrimSpace(credentialID)))
 	percent := time.Duration(hash.Sum32() % 21)
 	return delay + delay*percent/100
+}
+
+func (c *Collector) skipAntigravityTOSRefresh() bool {
+	if c == nil {
+		return false
+	}
+	if c.options.AntigravitySkipRefreshOnTOSViolationProvider != nil {
+		return c.options.AntigravitySkipRefreshOnTOSViolationProvider()
+	}
+	return c.options.AntigravitySkipRefreshOnTOSViolation
+}
+
+func (c *Collector) shouldSkipAntigravityTOSProbe(auth *coreauth.Auth) bool {
+	if !c.skipAntigravityTOSRefresh() {
+		return false
+	}
+	return coreauth.HasAntigravityTOSViolation(auth)
+}
+
+func (c *Collector) quotaProbeEligible(auth *coreauth.Auth) bool {
+	if !quotaProbeEligible(auth) {
+		return false
+	}
+	if c.shouldSkipAntigravityTOSProbe(auth) {
+		return false
+	}
+	return true
 }
 
 func quotaProbeEligible(auth *coreauth.Auth) bool {
@@ -807,6 +1006,55 @@ func quotaHTTPClient(auth *coreauth.Auth, globalProxyURL string, timeout time.Du
 		client.Transport = transport
 	}
 	return client, nil
+}
+
+// cloneQuotaHTTPClientHTTP11NoALPN derives an isolated HTTP/1.1-only no-ALPN
+// client for Antigravity OAuth /token exchanges, preserving custom non-*http.Transport
+// RoundTrippers and returning a cleanup callback that closes idle connections.
+func cloneQuotaHTTPClientHTTP11NoALPN(client *http.Client) (http.Client, func()) {
+	requestClient := *client
+	requestClient.CheckRedirect = proxyutil.SameOriginRedirectPolicy(client.CheckRedirect)
+	cleanup := func() {}
+	var base *http.Transport
+	switch transport := requestClient.Transport.(type) {
+	case nil:
+		if defaultTransport, okDefault := http.DefaultTransport.(*http.Transport); okDefault && defaultTransport != nil {
+			base = defaultTransport
+		} else if http.DefaultTransport != nil {
+			return requestClient, cleanup
+		}
+	case *http.Transport:
+		if transport != nil {
+			base = transport
+		} else if defaultTransport, okDefault := http.DefaultTransport.(*http.Transport); okDefault && defaultTransport != nil {
+			base = defaultTransport
+		} else if http.DefaultTransport != nil {
+			return requestClient, cleanup
+		}
+	default:
+		return requestClient, cleanup
+	}
+	var owned *http.Transport
+	if base != nil {
+		owned = base.Clone()
+	} else {
+		owned = &http.Transport{}
+	}
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	owned.Protocols = &protocols
+	owned.ForceAttemptHTTP2 = false
+	owned.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	if owned.TLSClientConfig != nil {
+		owned.TLSClientConfig = owned.TLSClientConfig.Clone()
+	} else {
+		owned.TLSClientConfig = &tls.Config{}
+	}
+	owned.TLSClientConfig.NextProtos = nil
+	owned.MaxIdleConnsPerHost = -1
+	requestClient.Transport = owned
+	cleanup = owned.CloseIdleConnections
+	return requestClient, cleanup
 }
 
 func quotaAccessToken(auth *coreauth.Auth) string {

@@ -174,3 +174,92 @@ api-keys:
 		t.Fatalf("SDK Claude cloak patterns were lost: %#v", cpa.ClaudeKey)
 	}
 }
+
+func TestParseAndValidateV8_AntigravityAICodeEndpointMode(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{raw: "", want: ""},
+		{raw: "v1internal", want: AntigravityAICodeEndpointModeV1Internal},
+		{raw: "auto", want: AntigravityAICodeEndpointModeAuto},
+		{raw: "v1alpha", want: AntigravityAICodeEndpointModeV1Alpha},
+		{raw: " V1ALPHA ", want: AntigravityAICodeEndpointModeV1Alpha},
+	} {
+		v8Content := "config-version: 8\noauth:\n  providers:\n    antigravity: {}\n"
+		if tc.raw != "" {
+			v8Content = "config-version: 8\noauth:\n  providers:\n    antigravity:\n      aicode-endpoint-mode: " + tc.raw + "\n"
+		}
+		if errValidate := ValidateV8Config([]byte(v8Content)); errValidate != nil {
+			t.Fatalf("ValidateV8Config(%q) error = %v", tc.raw, errValidate)
+		}
+		configPath := filepath.Join(t.TempDir(), "config.yaml")
+		if errWrite := os.WriteFile(configPath, []byte(v8Content), 0o600); errWrite != nil {
+			t.Fatalf("write config file: %v", errWrite)
+		}
+		cfg, errLoad := LoadConfigOptional(configPath, false)
+		if errLoad != nil {
+			t.Fatalf("LoadConfigOptional(%q) error = %v", tc.raw, errLoad)
+		}
+		if cfg.Antigravity.AICodeEndpointMode != tc.want {
+			t.Fatalf("AICodeEndpointMode(%q) = %q, want %q", tc.raw, cfg.Antigravity.AICodeEndpointMode, tc.want)
+		}
+	}
+
+	for _, invalid := range []string{
+		"config-version: 8\noauth:\n  providers:\n    antigravity:\n      aicode-endpoint-mode: bogus\n",
+		"antigravity:\n  aicode-endpoint-mode: v1alph\n",
+	} {
+		configPath := filepath.Join(t.TempDir(), "bad.yaml")
+		if errWrite := os.WriteFile(configPath, []byte(invalid), 0o600); errWrite != nil {
+			t.Fatalf("write bad config: %v", errWrite)
+		}
+		if _, errLoad := LoadConfigOptional(configPath, false); errLoad == nil {
+			t.Fatalf("LoadConfigOptional accepted invalid aicode-endpoint-mode: %s", invalid)
+		}
+	}
+	if errValidate := ValidateV8Config([]byte("config-version: 8\noauth:\n  providers:\n    antigravity:\n      aicode-endpoint-mode: invalid\n")); errValidate == nil {
+		t.Fatal("ValidateV8Config accepted invalid aicode-endpoint-mode")
+	}
+}
+
+func TestParseAndValidateV8_AntigravitySkipRefreshOnTOSViolation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{
+			name: "omitted defaults to false",
+			raw:  "config-version: 8\noauth:\n  providers:\n    antigravity: {}\n",
+			want: false,
+		},
+		{
+			name: "explicit false",
+			raw:  "config-version: 8\noauth:\n  providers:\n    antigravity:\n      skip-refresh-on-tos-violation: false\n",
+			want: false,
+		},
+		{
+			name: "explicit true",
+			raw:  "config-version: 8\noauth:\n  providers:\n    antigravity:\n      skip-refresh-on-tos-violation: true\n",
+			want: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if errValidate := ValidateV8Config([]byte(tc.raw)); errValidate != nil {
+				t.Fatalf("ValidateV8Config() error = %v", errValidate)
+			}
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			if errWrite := os.WriteFile(configPath, []byte(tc.raw), 0o600); errWrite != nil {
+				t.Fatalf("write config file: %v", errWrite)
+			}
+			cfg, errLoad := LoadConfigOptional(configPath, false)
+			if errLoad != nil {
+				t.Fatalf("LoadConfigOptional() error = %v", errLoad)
+			}
+			if cfg.Antigravity.SkipRefreshOnTOSViolation != tc.want {
+				t.Fatalf("SkipRefreshOnTOSViolation = %v, want %v", cfg.Antigravity.SkipRefreshOnTOSViolation, tc.want)
+			}
+		})
+	}
+}

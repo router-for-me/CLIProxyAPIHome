@@ -413,7 +413,7 @@ Home 在数据库和下发配置中保留兼容的
 
 | 范围 | 字段 |
 | --- | --- |
-| Home 调度 | `routing.session-affinity-rebind-on`；`oauth.providers.antigravity.tos-pause-window` |
+| Home 调度 | `routing.session-affinity-rebind-on`；`oauth.providers.antigravity.tos-pause-window`；`oauth.providers.antigravity.aicode-endpoint-mode`；`oauth.providers.antigravity.skip-refresh-on-tos-violation` |
 | Home 模型目录 | `oauth.settings.<provider>[]`（`name`、可选 `alias`、`max-context-length`） |
 | CPA 服务 | `server.max-request-body-bytes`、`server.response-compression.enabled/min-bytes`、`server.shutdown-timeout`、`server.github-token` |
 | CPA 客户端兼容 | `client.codex.enable-apply-patch`、`client.codex.web-search-result-cache.enabled/ttl/limit`、`client.claude.show-codex-commentary` |
@@ -425,6 +425,10 @@ Home 在数据库和下发配置中保留兼容的
 `routing.session-affinity-rebind-on` 控制已绑定凭证不可用时的切换行为：`any`（默认）在任何切换时重新绑定；`quota` 在临时故障时保留原绑定，仅在配额、认证或模型支持错误时重绑；`never` 拒绝从仍有效的绑定切换。可用提供商变化不会改变会话绑定作用域：禁用已绑定提供商的最后一个凭证时，`never` 会拒绝调度；启用其他提供商也不会替换健康绑定。过期绑定始终可以重新选择。重绑定只依据请求模型的当前故障或凭证级阻断；`quota` 下临时的并发避让或重试排除不会触发重绑。
 
 `tos-pause-window` 在 Home 中默认 `0`（关闭）。省略或留空时显式下发 `"0"`，避免 CPA 节点回退到自身默认值；显式非空值保持不变。设置 `6h` 等正时长可启用；设为 `0`、`off`、`false`、`none` 或 `disabled` 可禁用。带 `ErrorInfo.reason=TOS_VIOLATION` 的 Google RPC 403 `PERMISSION_DENIED` 会在该窗口内暂停整个 Antigravity 凭证池。暂停期间 Home 仅排除 Antigravity 候选，其他提供商的已有绑定保持有效，`never` 策略下也不受影响。
+
+`oauth.providers.antigravity.aicode-endpoint-mode` 控制下发给 CPA 节点与 Home 主动配额采集器的 Antigravity 上游协议模式，支持 `v1internal`（默认）、`auto` 和 `v1alpha`。设置为 `auto` 或 `v1alpha` 时，Home 会签发降权 `auth/aicode` 令牌并调用 `aicode.googleapis.com`（`GET /v1alpha:fetchQuotaStatus` 与 `GET /v1alpha:fetchLicenses`）；若旧凭据缺少 `aicode` 作用域，会自动回退至 `v1internal` 并进入 30 分钟作用域冷却。运行时环境变量 `USE_AICODE=true|false` 可覆盖配置值。
+
+`oauth.providers.antigravity.skip-refresh-on-tos-violation` 默认为 `false`（保持现有自愈刷新行为）。设为 `true` 后，Home 后台刷新调度器与下发后的 CPA 节点均会跳过处于 `403 TOS_VIOLATION` 状态的 Antigravity 凭据的周期性后台 OAuth `/token` 刷新，避免被标记账号继续经由共享代理 IP 触发刷新；健康、重新启用及非 TOS 错误凭据仍正常刷新。
 
 `oauth.settings.<provider>[]` 覆盖 OAuth 模型的 `max-context-length`，在排除规则和别名之后、前缀之前应用。对于带命名空间的渠道（`copilot`、`devin`），`name` 同时支持裸目录 ID 和 provider 限定源名（例如 `gpt-5.3-codex` 或 `copilot/gpt-5.3-codex`、`swe-2` 或 `devin/swe-2`）。匹配 `alias` 的条目优先于匹配 `name` 的条目，凭据前缀副本会继承解析结果。不影响 API Key 模型。
 

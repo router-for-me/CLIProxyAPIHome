@@ -258,6 +258,11 @@ func dispatchRequest(ctx context.Context, env dispatch.Env, args []string) (*hom
 		reply := dispatch.BulkString([]byte(buildErrorJSON(homeerrors.MessageInvalidRequestJSON)))
 		return nil, "", &reply
 	}
+	sessionAliases, validSessionAliases := dispatchSessionAliases(jsonArg)
+	if !validSessionAliases {
+		reply := dispatch.BulkString([]byte(buildErrorJSON(homeerrors.MessageInvalidRequestJSON)))
+		return nil, "", &reply
+	}
 
 	var schedulerContext struct {
 		Stream             bool   `json:"stream"`
@@ -314,6 +319,7 @@ func dispatchRequest(ctx context.Context, env dispatch.Env, args []string) (*hom
 		Stream: schedulerContext.Stream, RequestID: schedulerContext.RequestID,
 		TraceID: schedulerContext.TraceID, ExecutionSessionID: schedulerContext.ExecutionSessionID,
 		RequestedModel:    schedulerContext.RequestedModel,
+		SessionAliases:    sessionAliases,
 		Fingerprint:       env.ConnectionLifetime.Fingerprint,
 		ConnectedAt:       env.ConnectionLifetime.ConnectedAt,
 		Controlled:        env.ConnectionLifetime.Controlled,
@@ -397,6 +403,46 @@ func dispatchExcludedAuthIDs(jsonArg string) ([]string, bool, bool) {
 		return nil, true, false
 	}
 	return excluded, true, true
+}
+
+func dispatchSessionAliases(jsonArg string) ([]string, bool) {
+	values := gjson.Get(jsonArg, "session_aliases")
+	if !values.Exists() || values.Type == gjson.Null {
+		return nil, true
+	}
+	if !values.IsArray() {
+		return nil, false
+	}
+	const maxDispatchSessionAliases = 8
+	seen := make(map[string]struct{}, len(values.Array()))
+	aliases := make([]string, 0, min(len(values.Array()), maxDispatchSessionAliases))
+	valid := true
+	values.ForEach(func(_, value gjson.Result) bool {
+		if value.Type != gjson.String {
+			valid = false
+			return false
+		}
+		if len(aliases) >= maxDispatchSessionAliases {
+			return true
+		}
+		alias := coreauth.NormalizeExplicitID(value.String())
+		if alias == "" {
+			return true
+		}
+		if _, exists := seen[alias]; exists {
+			return true
+		}
+		seen[alias] = struct{}{}
+		aliases = append(aliases, alias)
+		return true
+	})
+	if !valid {
+		return nil, false
+	}
+	if len(aliases) == 0 {
+		return nil, true
+	}
+	return aliases, true
 }
 
 func dispatchPinnedAuthID(jsonArg string) (string, bool) {

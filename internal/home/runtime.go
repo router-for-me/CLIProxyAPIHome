@@ -167,6 +167,7 @@ type DispatchConcurrencyContext struct {
 	TraceID            string
 	ExecutionSessionID string
 	RequestedModel     string
+	SessionAliases     []string
 	Fingerprint        string
 	ConnectedAt        time.Time
 	Controlled         bool
@@ -963,6 +964,9 @@ func (r *Runtime) dispatchForAPIKey(ctx context.Context, reqModel string, header
 	}
 	if len(excludedAuthIDs) > 0 {
 		metadata[coreauth.ExcludedAuthIDsMetadataKey] = append([]string(nil), excludedAuthIDs...)
+	}
+	if len(concurrencyCtx.SessionAliases) > 0 {
+		metadata[coreauth.SessionAliasesMetadataKey] = append([]string(nil), concurrencyCtx.SessionAliases...)
 	}
 	if len(metadata) > 0 {
 		opts.Metadata = metadata

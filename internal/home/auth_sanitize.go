@@ -113,13 +113,40 @@ func SanitizeAuthForDownstream(auth *coreauth.Auth, cfg *config.Config) (*coreau
 
 	if out.Attributes != nil {
 		delete(out.Attributes, "refresh_token")
+		delete(out.Attributes, "refreshToken")
 		delete(out.Attributes, "service_account")
 		delete(out.Attributes, "__home_refresh_lease")
+		if strings.EqualFold(strings.TrimSpace(out.Provider), "antigravity") {
+			if rawQP, exists := out.Attributes["quota_project"]; exists {
+				if normalizedQP := normalizeAntigravityQuotaProjectID(rawQP); normalizedQP != "" {
+					out.Attributes["quota_project"] = normalizedQP
+				} else {
+					delete(out.Attributes, "quota_project")
+				}
+			}
+		}
 	}
 
 	if out.Metadata != nil {
 		delete(out.Metadata, "refresh_token")
+		delete(out.Metadata, "refreshToken")
 		if strings.EqualFold(strings.TrimSpace(out.Provider), "antigravity") {
+			if rawQP, exists := out.Metadata["quota_project"]; exists {
+				if strQP, okStr := rawQP.(string); okStr {
+					if normalizedQP := normalizeAntigravityQuotaProjectID(strQP); normalizedQP != "" {
+						out.Metadata["quota_project"] = normalizedQP
+					} else {
+						delete(out.Metadata, "quota_project")
+					}
+				}
+			}
+			for _, key := range []string{"project_id", "quotaProject", "projectId", "project"} {
+				if rawPID, okStr := out.Metadata[key].(string); okStr {
+					if normalizeAntigravityQuotaProjectID(rawPID) == "" {
+						delete(out.Metadata, key)
+					}
+				}
+			}
 			delete(out.Metadata, coreauth.AntigravitySignatureGrantScopeMetadataKey)
 			delete(out.Metadata, coreauth.AntigravitySignatureGrantBindingMetadataKey)
 			delete(out.Metadata, coreauth.AntigravitySignatureGrantHomeBindingMetadataKey)

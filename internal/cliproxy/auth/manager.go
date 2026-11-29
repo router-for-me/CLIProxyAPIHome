@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -238,11 +239,24 @@ func (m *Manager) SetConfig(cfg *internalconfig.Config) {
 		cfg = &internalconfig.Config{}
 	}
 	m.mu.Lock()
+	previousCfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
 	m.runtimeConfig.Store(cfg)
-	if m.refreshLoop != nil {
-		m.refreshLoop.resizeWorkers(m.refreshWorkers())
+	loop := m.refreshLoop
+	var rescheduleIDs []string
+	if loop != nil {
+		loop.resizeWorkers(m.refreshWorkers())
+		if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) {
+			for id, auth := range m.auths {
+				if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+					rescheduleIDs = append(rescheduleIDs, id)
+				}
+			}
+		}
 	}
 	m.mu.Unlock()
+	for _, id := range rescheduleIDs {
+		loop.queueReschedule(id)
+	}
 	if m.scheduler != nil {
 		m.scheduler.resetModelShards()
 	}
@@ -1472,7 +1486,6 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		selector := m.selector
 		affinity, _ := selector.(*SessionAffinitySelector)
 		pluginScheduler := m.pluginScheduler
-		var concurrencyBlocked map[string]struct{}
 		// Match CPA eligibility before priority scoping, independently of plugin accounting.
 		weighted := isWeightedSelector(selector)
 		trackPinnedAccounting := pinnedAuthID != "" && allowPinnedAccounting && weighted
@@ -1548,12 +1561,6 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 				continue
 			}
 			if concurrencyCandidateExcluded(opts, candidate.ID, dispatchCandidate.upstreamKey) {
-				if affinity != nil && affinity.rebindOn == "never" && pinnedAllowed {
-					if concurrencyBlocked == nil {
-						concurrencyBlocked = make(map[string]struct{})
-					}
-					concurrencyBlocked[candidate.ID] = struct{}{}
-				}
 				continue
 			}
 			// Pinning restricts selection, not the eligible pool used for accounting.
@@ -1569,12 +1576,12 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		m.mu.RUnlock()
 
 		if len(availableAuths) == 0 {
-			if len(concurrencyBlocked) > 0 {
-				bound, errBinding := affinity.activeNeverBinding(ctx, opts, selectionArgForSelector(selector, routeModel))
+			if affinity != nil && affinity.rebindOn == "never" {
+				bound, errBinding := affinity.activeNeverBinding(ctx, opts, selectionArgForSelector(selector, routeModel), requestedProviders...)
 				if errBinding != nil {
 					return nil, errBinding
 				}
-				if _, blocked := concurrencyBlocked[bound]; blocked {
+				if bound != "" {
 					return nil, sessionAuthUnavailableError(bound)
 				}
 			}
@@ -1582,11 +1589,12 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 			return nil, m.finalizeDispatchUnavailableError(errUnavailable, normalizedProviders, routeModel, opts, excludedAuthIDs, tried, nil, defaultRequestRetry)
 		}
 
+		selectorBaseCtx := context.WithValue(ctx, sessionAffinityRequestedProvidersKey{}, requestedProviders)
 		var auth *Auth
 		var pluginExcluded map[string]struct{}
 		var delegated bool
 		if pluginScheduler != nil {
-			pluginAuth, excluded, delegateBuiltin, errPluginPick := m.pickViaPluginScheduler(ctx, pluginScheduler, providerForSelector, normalizedProviders, routeModel, opts, tried, availableAuths, affinity)
+			pluginAuth, excluded, delegateBuiltin, errPluginPick := m.pickViaPluginScheduler(selectorBaseCtx, pluginScheduler, providerForSelector, normalizedProviders, routeModel, opts, tried, availableAuths, affinity)
 			if errPluginPick != nil {
 				return nil, errPluginPick
 			}
@@ -1602,7 +1610,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 					availableAuths = positiveWeightAuths(availableAuths)
 				}
 				if len(availableAuths) == 0 {
-					bound, errBinding := affinity.activeNeverBinding(ctx, opts, selectionArgForSelector(selector, routeModel))
+					bound, errBinding := affinity.activeNeverBinding(ctx, opts, selectionArgForSelector(selector, routeModel), requestedProviders...)
 					if errBinding != nil {
 						return nil, errBinding
 					}
@@ -1627,7 +1635,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 				}
 			}
 			if auth == nil {
-				selectorCtx := ctx
+				selectorCtx := selectorBaseCtx
 				if transientAuthIDs != nil {
 					selectorCtx = context.WithValue(selectorCtx, sessionAffinityTransientAuthIDsKey{}, transientAuthIDs)
 				}
@@ -1928,7 +1936,7 @@ func (m *Manager) executionModelCandidates(auth *Auth, routeModel string) []stri
 // shouldRefresh reports whether should refresh.
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	// Resolve credential context before calling upstream OAuth services.
-	if authRefreshDisabled(a) {
+	if authRefreshDisabled(a) || m.shouldSkipAntigravityTOSRefresh(a) {
 		return false
 	}
 	if !a.NextRefreshAfter.IsZero() && now.Before(a.NextRefreshAfter) {
@@ -2004,6 +2012,176 @@ func (m *Manager) ShouldRefreshCredential(auth *Auth, now time.Time) bool {
 // authRefreshDisabled reports whether auth should be absent from auto-refresh scheduling.
 func authRefreshDisabled(auth *Auth) bool {
 	return auth == nil || auth.Disabled || auth.Status == StatusDisabled
+}
+
+func skipAntigravityTOSRefreshEnabled(cfg *internalconfig.Config) bool {
+	return cfg != nil && cfg.Antigravity.SkipRefreshOnTOSViolation
+}
+
+func (m *Manager) skipAntigravityTOSRefresh() bool {
+	if m == nil {
+		return false
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return skipAntigravityTOSRefreshEnabled(cfg)
+}
+
+const (
+	antigravityTOSDisabledReasonKey = "disabled_reason"
+	antigravityTOSDisabledReason    = "TOS_VIOLATION"
+	antigravityTOSViolationMetaKey  = "tos_violation"
+	antigravityTOSAppealURLMetaKey  = "tos_appeal_url"
+	antigravityTOSAppealTextMetaKey = "tos_appeal_url_text"
+)
+
+func metaBoolValue(meta map[string]any, key string) bool {
+	if meta == nil {
+		return false
+	}
+	switch value := meta[key].(type) {
+	case bool:
+		return value
+	case string:
+		return strings.EqualFold(strings.TrimSpace(value), "true")
+	default:
+		return false
+	}
+}
+
+// isStructuredAntigravityTOSPayload reports whether raw contains a structured
+// Google RPC 403 PERMISSION_DENIED error (HTTP 403 or gRPC code 7) carrying
+// a google.rpc.ErrorInfo detail with reason=TOS_VIOLATION. Non-403 HTTP
+// statuses and unstructured text mentioning "TOS_VIOLATION" return false.
+func isStructuredAntigravityTOSPayload(httpStatus int, raw string) bool {
+	if httpStatus != 0 && httpStatus != http.StatusForbidden {
+		return false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if idx := strings.IndexAny(trimmed, "{["); idx > 0 {
+		trimmed = strings.TrimSpace(trimmed[idx:])
+	}
+	if !ojson.Valid(trimmed) {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		first := ojson.Get(trimmed, "0")
+		if !first.Exists() || !first.IsObject() || first.Raw == "" {
+			return false
+		}
+		trimmed = first.Raw
+	}
+	errObj := ojson.Get(trimmed, "error")
+	if !errObj.Exists() || !errObj.IsObject() {
+		return false
+	}
+	codeRes := errObj.Get("code")
+	if !codeRes.Exists() || codeRes.Type != ojson.Number {
+		return false
+	}
+	rpcCode := int(codeRes.Int())
+	if (rpcCode != http.StatusForbidden && rpcCode != 7) || float64(rpcCode) != codeRes.Float() {
+		return false
+	}
+	statusRes := errObj.Get("status")
+	if !statusRes.Exists() || statusRes.Type != ojson.String {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(statusRes.String()), "PERMISSION_DENIED") {
+		return false
+	}
+	details := errObj.Get("details")
+	if !details.Exists() || !details.IsArray() {
+		return false
+	}
+	matched := false
+	details.ForEach(func(_, detail ojson.Result) bool {
+		if !detail.IsObject() {
+			return true
+		}
+		if strings.TrimSpace(detail.Get("@type").String()) != "type.googleapis.com/google.rpc.ErrorInfo" {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), antigravityTOSDisabledReason) {
+			matched = true
+			return false
+		}
+		return true
+	})
+	return matched
+}
+
+// HasAntigravityTOSViolation reports whether an Antigravity credential is
+// currently suspended or in error due to 403 TOS_VIOLATION. Classification
+// relies strictly on explicit persisted metadata, canonical tos_violation
+// error/status markers, or a structured Google RPC 403 PERMISSION_DENIED
+// ErrorInfo payload with reason=TOS_VIOLATION.
+func HasAntigravityTOSViolation(auth *Auth) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		return false
+	}
+	isDisabled := auth.Disabled || auth.Status == StatusDisabled
+	if !isDisabled && auth.Status == StatusActive {
+		return false
+	}
+	if strings.EqualFold(metaStringValue(auth.Metadata, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) ||
+		metaBoolValue(auth.Metadata, antigravityTOSViolationMetaKey) {
+		return true
+	}
+	if isDisabled {
+		if metaStringValue(auth.Metadata, antigravityTOSAppealURLMetaKey) != "" || metaStringValue(auth.Metadata, antigravityTOSAppealTextMetaKey) != "" {
+			return true
+		}
+	}
+	lastErrHTTPStatus := 0
+	if auth.LastError != nil {
+		lastErrHTTPStatus = auth.LastError.HTTPStatus
+		if strings.EqualFold(strings.TrimSpace(auth.LastError.Code), "tos_violation") && (lastErrHTTPStatus == 0 || lastErrHTTPStatus == http.StatusForbidden) {
+			return true
+		}
+		if isStructuredAntigravityTOSPayload(lastErrHTTPStatus, auth.LastError.Message) {
+			return true
+		}
+	}
+	statusMsg := strings.TrimSpace(auth.StatusMessage)
+	if strings.EqualFold(statusMsg, "tos_violation") && (lastErrHTTPStatus == 0 || lastErrHTTPStatus == http.StatusForbidden) {
+		return true
+	}
+	if isStructuredAntigravityTOSPayload(lastErrHTTPStatus, statusMsg) {
+		return true
+	}
+	return false
+}
+
+func hasAntigravityTOSViolation(auth *Auth) bool {
+	return HasAntigravityTOSViolation(auth)
+}
+
+func clearTOSViolationMetadata(auth *Auth) bool {
+	if auth == nil || auth.Metadata == nil {
+		return false
+	}
+	changed := false
+	if strings.EqualFold(metaStringValue(auth.Metadata, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) {
+		delete(auth.Metadata, antigravityTOSDisabledReasonKey)
+		changed = true
+	}
+	for _, key := range []string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey} {
+		if _, exists := auth.Metadata[key]; exists {
+			delete(auth.Metadata, key)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (m *Manager) shouldSkipAntigravityTOSRefresh(auth *Auth) bool {
+	if !m.skipAntigravityTOSRefresh() {
+		return false
+	}
+	return hasAntigravityTOSViolation(auth)
 }
 
 // ApplyRefreshFailureState backs off credential acquisition after a transient

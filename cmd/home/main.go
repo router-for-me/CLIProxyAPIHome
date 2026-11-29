@@ -435,6 +435,21 @@ func run() int {
 			}
 			return currentConfig.ProxyURL
 		},
+		AntigravityAICodeEndpointModeProvider: func() string {
+			currentConfig := rt.Config()
+			if currentConfig == nil {
+				return ""
+			}
+			return currentConfig.Antigravity.AICodeEndpointMode
+		},
+		AntigravityAICodeFlagsProvider: rt.LookupAntigravityAICodeFlags,
+		AntigravitySkipRefreshOnTOSViolationProvider: func() bool {
+			currentConfig := rt.Config()
+			if currentConfig == nil {
+				return false
+			}
+			return currentConfig.Antigravity.SkipRefreshOnTOSViolation
+		},
 	})
 	// Keep the Antigravity quota User-Agent aligned with the CPA request User-Agent.
 	cpasdkauth.StartAntigravityVersionUpdater(runCtx)

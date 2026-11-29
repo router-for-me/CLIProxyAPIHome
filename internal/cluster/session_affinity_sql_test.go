@@ -320,3 +320,203 @@ func TestSessionAffinityParentLookupTimezone(t *testing.T) {
 		t.Fatalf("timezone-dependent parent lookup=%+v err=%v", latest, errLatest)
 	}
 }
+
+func TestSessionAffinityEnforceAliasAndMixedPool(t *testing.T) {
+	testSessionAffinityEnforceAliasAndMixedPool(t, newCredentialFoundationTestRepository(t))
+}
+
+func TestPostgresSessionAffinityEnforceAliasAndMixedPool(t *testing.T) {
+	testSessionAffinityEnforceAliasAndMixedPool(t, newPostgresQuiescenceRepository(t))
+}
+
+func testSessionAffinityEnforceAliasAndMixedPool(t *testing.T, repo *Repository) {
+	t.Helper()
+	ctx := t.Context()
+
+	sessionS := strings.Repeat("1", 64)
+	aliasC := strings.Repeat("2", 64)
+
+	// 1. Model 1 commits C -> ag-a; Model 2 pre-selected ag-b for S with alias C -> must conflict.
+	commitC := coreauth.SessionAffinityCommit{
+		Key:                strings.Repeat("a", 64),
+		AuthID:             "ag-a",
+		TTL:                time.Hour,
+		SessionKey:         aliasC,
+		Provider:           "antigravity",
+		EnforceSessionAuth: true,
+	}
+	if swapped, errSwap := repo.CompareAndSwapSessionBinding(ctx, commitC); errSwap != nil || !swapped {
+		t.Fatalf("commit C -> ag-a = (%t, %v), want (true, nil)", swapped, errSwap)
+	}
+	commitSWithAliasC := coreauth.SessionAffinityCommit{
+		Key:                strings.Repeat("b", 64),
+		AuthID:             "ag-b",
+		TTL:                time.Hour,
+		SessionKey:         sessionS,
+		Provider:           "antigravity",
+		AliasSessionKeys:   []string{aliasC},
+		EnforceSessionAuth: true,
+	}
+	if swapped, errSwap := repo.CompareAndSwapSessionBinding(ctx, commitSWithAliasC); errSwap != nil || swapped {
+		t.Fatalf("conflicting S(alias C) -> ag-b = (%t, %v), want (false, nil)", swapped, errSwap)
+	}
+	if binding, errLoad := repo.LoadSessionBinding(ctx, commitSWithAliasC.Key); errLoad != nil || binding.AuthID != "" {
+		t.Fatalf("conflicting commit leaked row: binding=%+v err=%v", binding, errLoad)
+	}
+
+	// Converged retry on ag-a must succeed and index both S and alias C onto ag-a.
+	commitSWithAliasC.AuthID = "ag-a"
+	if swapped, errSwap := repo.CompareAndSwapSessionBinding(ctx, commitSWithAliasC); errSwap != nil || !swapped {
+		t.Fatalf("converged S(alias C) -> ag-a = (%t, %v), want (true, nil)", swapped, errSwap)
+	}
+
+	// 2. Mixed-pool non-Antigravity commit (Claude B, both with and without SessionKey)
+	// enforcing Antigravity session affinity must conflict against live ag-a on S or C.
+	for _, tc := range []struct {
+		name       string
+		key        string
+		sessionKey string
+		provider   string
+	}{
+		{name: "tracked-claude", key: strings.Repeat("c", 64), sessionKey: sessionS, provider: "claude"},
+		{name: "ordinary-claude", key: strings.Repeat("d", 64)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mixedConflict := coreauth.SessionAffinityCommit{
+				Key:                     tc.key,
+				AuthID:                  "claude-b",
+				TTL:                     time.Hour,
+				SessionKey:              tc.sessionKey,
+				Provider:                tc.provider,
+				EnforceSessionAuth:      true,
+				EnforceSessionProvider:  "antigravity",
+				EnforceSessionKey:       sessionS,
+				EnforceAliasSessionKeys: []string{aliasC},
+			}
+			if swapped, errSwap := repo.CompareAndSwapSessionBinding(ctx, mixedConflict); errSwap != nil || swapped {
+				t.Fatalf("mixed conflict commit = (%t, %v), want (false, nil)", swapped, errSwap)
+			}
+			if binding, errLoad := repo.LoadSessionBinding(ctx, tc.key); errLoad != nil || binding.AuthID != "" {
+				t.Fatalf("mixed conflict leaked row: binding=%+v err=%v", binding, errLoad)
+			}
+		})
+	}
+
+	// 3. Reverse direction: S -> ag-b with alias C2 first; then C2 -> ag-a must conflict.
+	sessionS2 := strings.Repeat("3", 64)
+	aliasC2 := strings.Repeat("4", 64)
+	if swapped, errSwap := repo.CompareAndSwapSessionBinding(ctx, coreauth.SessionAffinityCommit{
+		Key:                strings.Repeat("e", 64),
+		AuthID:             "ag-b",
+		TTL:                time.Hour,
+		SessionKey:         sessionS2,
+		Provider:           "antigravity",
+		AliasSessionKeys:   []string{aliasC2},
+		EnforceSessionAuth: true,
+	}); errSwap != nil || !swapped {
+		t.Fatalf("seed S2(alias C2) -> ag-b = (%t, %v)", swapped, errSwap)
+	}
+	if swapped, errSwap := repo.CompareAndSwapSessionBinding(ctx, coreauth.SessionAffinityCommit{
+		Key:                strings.Repeat("f", 64),
+		AuthID:             "ag-a",
+		TTL:                time.Hour,
+		SessionKey:         aliasC2,
+		Provider:           "antigravity",
+		EnforceSessionAuth: true,
+	}); errSwap != nil || swapped {
+		t.Fatalf("reverse alias conflict C2 -> ag-a = (%t, %v), want (false, nil)", swapped, errSwap)
+	}
+
+	// 4. Mixed-pool non-Antigravity commit succeeds cleanly when no Antigravity binding exists
+	// and does not write Antigravity alias rows.
+	sessionClean := strings.Repeat("5", 64)
+	aliasClean := strings.Repeat("6", 64)
+	if swapped, errSwap := repo.CompareAndSwapSessionBinding(ctx, coreauth.SessionAffinityCommit{
+		Key:                     strings.Repeat("9", 64),
+		AuthID:                  "claude-b",
+		TTL:                     time.Hour,
+		EnforceSessionAuth:      true,
+		EnforceSessionProvider:  "antigravity",
+		EnforceSessionKey:       sessionClean,
+		EnforceAliasSessionKeys: []string{aliasClean},
+	}); errSwap != nil || !swapped {
+		t.Fatalf("clean mixed commit = (%t, %v), want (true, nil)", swapped, errSwap)
+	}
+	if latest, errLatest := repo.LoadLatestSessionBinding(ctx, aliasClean, []string{"antigravity"}); errLatest != nil || latest.AuthID != "" {
+		t.Fatalf("mixed claude commit unexpectedly indexed antigravity alias: latest=%+v err=%v", latest, errLatest)
+	}
+}
+
+func TestPostgresSessionAffinityConcurrentEnforceConvergence(t *testing.T) {
+	repo := newPostgresQuiescenceRepository(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	// Run repeated barrier-synchronized races across primary+alias keys on PostgreSQL
+	// to verify transaction-scoped advisory locks serialize conflicting cold commits.
+	for round := range 8 {
+		sessionS := fmt.Sprintf("1%063x", round)
+		aliasC := fmt.Sprintf("2%063x", round)
+		commitC := coreauth.SessionAffinityCommit{
+			Key:                fmt.Sprintf("a%063x", round),
+			AuthID:             "ag-a",
+			TTL:                time.Hour,
+			SessionKey:         aliasC,
+			Provider:           "antigravity",
+			EnforceSessionAuth: true,
+		}
+		commitS := coreauth.SessionAffinityCommit{
+			Key:                fmt.Sprintf("b%063x", round),
+			AuthID:             "ag-b",
+			TTL:                time.Hour,
+			SessionKey:         sessionS,
+			Provider:           "antigravity",
+			AliasSessionKeys:   []string{aliasC},
+			EnforceSessionAuth: true,
+		}
+
+		start := make(chan struct{})
+		swapped := make([]bool, 2)
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			swapped[0], errs[0] = NewRepository(repo.db).CompareAndSwapSessionBinding(ctx, commitC)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			swapped[1], errs[1] = NewRepository(repo.db).CompareAndSwapSessionBinding(ctx, commitS)
+		}()
+		close(start)
+		wg.Wait()
+
+		if errs[0] != nil || errs[1] != nil {
+			t.Fatalf("round %d concurrent commit errors: err0=%v err1=%v", round, errs[0], errs[1])
+		}
+		if swapped[0] == swapped[1] {
+			t.Fatalf("round %d expected exactly one winner, got swapped=%v", round, swapped)
+		}
+
+		// The losing caller reloads the latest binding on C and retries to converge.
+		latest, errLatest := repo.LoadLatestSessionBinding(ctx, aliasC, []string{"antigravity"})
+		if errLatest != nil || latest.AuthID == "" {
+			t.Fatalf("round %d LoadLatestSessionBinding(C) = (%+v, %v)", round, latest, errLatest)
+		}
+		retryCommit := commitS
+		if !swapped[0] {
+			retryCommit = commitC
+		}
+		retryCommit.AuthID = latest.AuthID
+		if okRetry, errRetry := repo.CompareAndSwapSessionBinding(ctx, retryCommit); errRetry != nil || !okRetry {
+			t.Fatalf("round %d converged retry = (%t, %v)", round, okRetry, errRetry)
+		}
+		b1, errB1 := repo.LoadSessionBinding(ctx, commitC.Key)
+		b2, errB2 := repo.LoadSessionBinding(ctx, commitS.Key)
+		if errB1 != nil || errB2 != nil || b1.AuthID != latest.AuthID || b2.AuthID != latest.AuthID {
+			t.Fatalf("round %d bindings diverged: b1=(%+v, %v) b2=(%+v, %v) want=%q", round, b1, errB1, b2, errB2, latest.AuthID)
+		}
+	}
+}

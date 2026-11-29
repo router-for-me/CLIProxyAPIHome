@@ -142,6 +142,8 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 			mutator = stateMutator
 		}
 	}
+	wasRefreshDisabled := authRefreshDisabled(auth)
+	wasTOSSkipped := m.shouldSkipAntigravityTOSRefresh(auth)
 	// A locally clean token-versioned success has no state to clear. Drop its
 	// transition rather than enqueue a stale row or read the database per success;
 	// cluster events reconcile any newer authoritative state.
@@ -171,6 +173,10 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 			}
 			effectiveResultModel = publishedResultModelKey(reg, persisted, resultModel)
 			migratedPersistedModelState := migratePublishedModelState(persisted, effectiveResultModel)
+			wasRefreshDisabled = authRefreshDisabled(persisted)
+			if m.shouldSkipAntigravityTOSRefresh(persisted) {
+				wasTOSSkipped = true
+			}
 			before := availabilityFingerprint(persisted, effectiveResultModel)
 			baseVersion := persisted.StateVersion
 			transition = m.applyResultTransition(persisted, result, effectiveResultModel, now, effectiveDisableCooling)
@@ -215,8 +221,15 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 	}
 
 	m.RefreshSchedulerEntry(resultAuthID)
-	if authSnapshot != nil && authRefreshDisabled(authSnapshot) {
-		m.queueRefreshReschedule(authSnapshot.ID)
+	if authSnapshot != nil {
+		nowRefreshDisabled := authRefreshDisabled(authSnapshot)
+		nowTOSSkipped := m.shouldSkipAntigravityTOSRefresh(authSnapshot)
+		shouldReschedule := (!result.Success && (nowRefreshDisabled || nowTOSSkipped)) ||
+			nowRefreshDisabled != wasRefreshDisabled ||
+			(!nowRefreshDisabled && nowTOSSkipped != wasTOSSkipped)
+		if shouldReschedule {
+			m.queueRefreshReschedule(authSnapshot.ID)
+		}
 	}
 	resultStatus := statusCodeFromResult(result.Error)
 	if resultStatus == http.StatusTooManyRequests || isRequestErrorCooldownStatus(resultStatus) || isForceCooldownResultError(result.Error) {
@@ -252,6 +265,12 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 	refreshRuntimeBlocked := auth.RuntimeRefreshBlocked
 
 	if result.Success {
+		if auth.Disabled || auth.Status == StatusDisabled {
+			// A disabled credential stays disabled until explicitly re-enabled;
+			// a late in-flight success must not clear TOS metadata or revive it.
+			auth.Unavailable = true
+			return transition
+		}
 		state := ensureModelState(auth, resultModel)
 		resetModelState(state, now)
 		markModelObserved(state, result)
@@ -264,6 +283,7 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 			auth.NextRetryAfter = refreshNextRetryAfter
 			auth.RuntimeRefreshBlocked = refreshRuntimeBlocked
 		} else if !hasModelError(auth, now) {
+			clearTOSViolationMetadata(auth)
 			auth.LastError = nil
 			auth.StatusMessage = ""
 			auth.Status = StatusActive
@@ -520,7 +540,7 @@ func authQuotaWindowOpen(auth *Auth, resultModel string, now time.Time) bool {
 // authHasClearableAvailabilityState reports whether a success outcome would
 // clear availability state that other Home nodes can observe.
 func authHasClearableAvailabilityState(auth *Auth, resultModel string, now time.Time) bool {
-	if auth == nil || resultModel == "" {
+	if auth == nil || resultModel == "" || auth.Disabled || auth.Status == StatusDisabled {
 		return false
 	}
 	if state := auth.ModelStates[resultModel]; state != nil {
@@ -740,6 +760,9 @@ func (m *Manager) adoptPersistedResultState(result Result, resultModel string, p
 		local.Status = persisted.Status
 		local.StatusMessage = persisted.StatusMessage
 		local.LastError = cloneError(persisted.LastError)
+	}
+	if persisted.Disabled || persisted.Status == StatusDisabled {
+		local.Unavailable = true
 	}
 	if persistedRefreshBlocked {
 		local.Unavailable = true

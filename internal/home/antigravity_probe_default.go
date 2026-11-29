@@ -15,8 +15,8 @@ const (
 	antigravityModelBaseURLDaily     = "https://daily-cloudcode-pa.googleapis.com"
 	antigravityModelsPath            = "/v1internal:fetchAvailableModels"
 	antigravityPersistedHintsMetaKey = "antigravity_capability_hints"
-	antigravityProbeHTTP11           = false
-	antigravityHubFallbackVersion    = "2.29.0"
+	antigravityProbeHTTP11           = true
+	antigravityHubFallbackVersion    = "2.35.2"
 	antigravityHubPlatform           = "os_type=darwin; arch=arm64"
 )
 
@@ -24,6 +24,13 @@ var antigravityHubChangelists = map[string]string{
 	"2.23.0": "998057262",
 	"2.24.0": "1000335682",
 	"2.29.0": "1013060670",
+	"2.32.1": "1021296516",
+	"2.32.2": "1022991777",
+	"2.33.0": "1023160026",
+	"2.34.0": "1026637980",
+	"2.35.0": "1028447422",
+	"2.35.1": "1029194470",
+	"2.35.2": "1029311855",
 }
 
 type antigravityProbeStatus int
@@ -108,6 +115,9 @@ func sanitizeAntigravityPersistedEndpoint(endpoint string) string {
 }
 
 func buildPersistedAntigravityCapabilityHintsValue(project, endpoint string, hints antigravityModelCapabilityHints) map[string]any {
+	if hints.ModelIDs == nil {
+		return nil
+	}
 	modelIDs := make([]string, 0, len(hints.ModelIDs))
 	for id := range hints.ModelIDs {
 		if normalized := normalizeAntigravityFetchedModelID(id); normalized != "" {
@@ -144,6 +154,7 @@ func buildPersistedAntigravityCapabilityHintsValue(project, endpoint string, hin
 			value["web_search_model_ids"] = webSearchItems
 		}
 	}
+	appendPersistedAntigravityDeprecatedHints(value, hints)
 	return value
 }
 
@@ -183,37 +194,12 @@ func parsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 		}
 		webSearchModels = parsedWebSearch
 	}
-	return antigravityModelCapabilityHints{
+	hints := antigravityModelCapabilityHints{
 		ModelIDs:          modelIDs,
 		WebSearchModelIDs: webSearchModels,
-	}, true
-}
-
-func parsePersistedAntigravityModelSet(raw any) (map[string]struct{}, bool) {
-	switch items := raw.(type) {
-	case []any:
-		set := make(map[string]struct{}, len(items))
-		for _, item := range items {
-			s, ok := item.(string)
-			if !ok {
-				return nil, false
-			}
-			if normalized := normalizeAntigravityFetchedModelID(s); normalized != "" {
-				set[normalized] = struct{}{}
-			}
-		}
-		return set, true
-	case []string:
-		set := make(map[string]struct{}, len(items))
-		for _, s := range items {
-			if normalized := normalizeAntigravityFetchedModelID(s); normalized != "" {
-				set[normalized] = struct{}{}
-			}
-		}
-		return set, true
-	default:
-		return nil, false
 	}
+	populatePersistedAntigravityExtendedHints(rawMap, &hints)
+	return hints, true
 }
 
 func normalizeAntigravityFetchedModelID(modelID string) string {
