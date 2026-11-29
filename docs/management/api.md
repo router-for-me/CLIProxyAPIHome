@@ -3270,7 +3270,7 @@ Key `UsageRecordSummary` fields:
 | `root_session_id` | string/null | Root session identifier representing the entire conversation or agent tree. |
 | `event_type` | string/null | Normalized event type, parsed from payload fields or derived from the endpoint. |
 | `upstream_status_code` | integer/null | Upstream status code parsed from structured usage columns or payload fields. |
-| `source` | string/null | Usage payload source. |
+| `source` | string/null | Source reported by CPA. An empty source returns `null`. A source matching the request's `api_key` uses the same masking format as `client.api_key_masked`. |
 | `service_tier` | string/null | Usage payload service tier. |
 | `reasoning_effort` | string/null | Usage payload reasoning effort. |
 | `token_breakdown` | object | Canonical v2 mutually exclusive input/output/unclassified token buckets. Consume only when `capabilities.usage_token_breakdown_v2=true`. |
@@ -3424,6 +3424,7 @@ The response contains `items`, `total`, `limit`, `offset`, and `sort`. `items[]`
 | `provider` / `model` / `original_model` / `model_alias` / `endpoint` | mixed | Model and routing metadata. |
 | `runtime.home_ip` / `runtime.home_port` / `runtime.home_id` | mixed | Home node that persisted the usage record. `home_id` is `home_ip:home_port` when the port is available. |
 | `runtime.cpa_node_id` / `runtime.cpa_ip` / `runtime.cpa_port` / `runtime.cpa_label` | mixed | CPA ownership metadata. Home fills missing CPA node ID/IP from the trusted RESP/mTLS runtime identity when the CPA payload does not report them. |
+| `source` | string/null | Source reported by CPA, as in `/usage/records`. |
 | `credential` | object | Execution credential type, ID, auth index, provider, label, source, and redacted `api_key_preview`. |
 | `client` | object | User, client key ID/label, redacted `client_key_masked`, and caller client IP. |
 | `error` | object | Redacted error status, upstream status, reason, message, and body preview. |
