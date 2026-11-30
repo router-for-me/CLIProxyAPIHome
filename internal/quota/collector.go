@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
@@ -61,7 +62,7 @@ const (
 	antigravityAICodeFlagUseFetchLicenses      = "use-aicode-fetch-licenses"
 	antigravityAICodeFlagDarkLaunchQuotaStatus = "dark-launch-aicode-quota-status"
 	antigravityAICodeTokenSafetyWindow         = 5 * time.Minute
-	antigravityAICodeScopeCooldownPeriod       = 30 * time.Minute
+	antigravityAICodeScopeCooldownPeriod       = antigravityauth.AICodeScopeCooldown
 	antigravityAICodeCacheCapacity             = 1024
 	defaultAntigravityShadowConcurrency        = 4
 )
@@ -101,6 +102,7 @@ type Options struct {
 	AntigravityOAuthTokenURL                     string
 	AntigravityAICodeQuotaStatusURL              string
 	AntigravityAICodeLicensesURL                 string
+	AntigravityAICodeCooldown                    *antigravityauth.AICodeCooldownRegistry
 	Now                                          func() time.Time
 	HTTPClient                                   func(*coreauth.Auth, time.Duration) (*http.Client, error)
 }
@@ -108,6 +110,7 @@ type Options struct {
 type antigravityAICodeTokenEntry struct {
 	accessToken string
 	expiresAt   time.Time
+	cooldownGen uint64
 }
 
 type Collector struct {
@@ -124,6 +127,8 @@ type Collector struct {
 	aicodeMu                       sync.Mutex
 	aicodeTokenCache               map[string]antigravityAICodeTokenEntry
 	aicodeScopeCooldown            map[string]time.Time
+	aicodeCooldown                 *antigravityauth.AICodeCooldownRegistry
+	unregisterAICodeEvictHook      func()
 	shadowCtx                      context.Context
 	shadowCancel                   context.CancelFunc
 	shadowMu                       sync.Mutex
@@ -229,6 +234,7 @@ func NewCollector(repo *cluster.Repository, options Options) *Collector {
 		onDemandJobs:                   make(map[string]struct{}),
 		aicodeTokenCache:               make(map[string]antigravityAICodeTokenEntry),
 		aicodeScopeCooldown:            make(map[string]time.Time),
+		aicodeCooldown:                 options.AntigravityAICodeCooldown,
 		shadowCtx:                      shadowCtx,
 		shadowCancel:                   shadowCancel,
 		shadowInFlight:                 make(map[string]chan struct{}),
@@ -236,6 +242,11 @@ func NewCollector(repo *cluster.Repository, options Options) *Collector {
 	if repo.DialectName() == "sqlite" {
 		collector.globalSem = make(chan struct{}, options.ProviderConcurrency)
 	}
+	collector.unregisterAICodeEvictHook = collector.antigravityAICodeCooldownRegistry().RegisterEvictHook(func(grantKey string) {
+		collector.aicodeMu.Lock()
+		delete(collector.aicodeTokenCache, grantKey)
+		collector.aicodeMu.Unlock()
+	})
 	return collector
 }
 
@@ -265,11 +276,16 @@ func (c *Collector) Stop() {
 	c.shadowMu.Lock()
 	c.shadowStopped = true
 	cancel := c.shadowCancel
+	unsub := c.unregisterAICodeEvictHook
+	c.unregisterAICodeEvictHook = nil
 	active := make([]chan struct{}, 0, len(c.shadowInFlight))
 	for _, doneCh := range c.shadowInFlight {
 		active = append(active, doneCh)
 	}
 	c.shadowMu.Unlock()
+	if unsub != nil {
+		unsub()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -729,6 +745,32 @@ func (c *Collector) probeRequestWithToken(ctx context.Context, auth *coreauth.Au
 	return c.probeHTTPRequest(ctx, auth, method, targetURL, body, headers)
 }
 
+func (c *Collector) probeRequestRaw(ctx context.Context, auth *coreauth.Auth, method string, targetURL string, body []byte, headers http.Header) ([]byte, int, http.Header, *probeError) {
+	token := quotaAccessToken(auth)
+	if token == "" {
+		return nil, 0, nil, &probeError{code: "AUTH_TOKEN_UNAVAILABLE", message: "Credential access token is unavailable.", retryable: true}
+	}
+	return c.probeRequestWithTokenRaw(ctx, auth, token, method, targetURL, body, headers)
+}
+
+func (c *Collector) probeRequestWithTokenRaw(ctx context.Context, auth *coreauth.Auth, token string, method string, targetURL string, body []byte, headers http.Header) ([]byte, int, http.Header, *probeError) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil, 0, nil, &probeError{code: "AUTH_TOKEN_UNAVAILABLE", message: "Credential access token is unavailable.", retryable: true}
+	}
+	headers = headers.Clone()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	for key := range headers {
+		if strings.EqualFold(key, "Authorization") {
+			delete(headers, key)
+		}
+	}
+	headers.Set("Authorization", "Bearer "+token)
+	return c.probeHTTPRequestRaw(ctx, auth, method, targetURL, body, headers)
+}
+
 // probeHTTPRequest shares transport and safe error handling with body-authenticated collectors.
 func (c *Collector) probeHTTPRequest(ctx context.Context, auth *coreauth.Auth, method string, targetURL string, body []byte, headers http.Header) ([]byte, http.Header, *probeError) {
 	payload, _, respHeaders, failure := c.probeHTTPRequestRaw(ctx, auth, method, targetURL, body, headers)
@@ -1130,6 +1172,8 @@ func quotaHTTPProbeError(status int, requestID string) *probeError {
 	switch status {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return &probeError{code: "UPSTREAM_AUTH_REJECTED", message: "Upstream rejected the credential.", retryable: true, statusCode: status, requestID: requestID}
+	case http.StatusPaymentRequired:
+		return &probeError{code: "UPSTREAM_PAYMENT_REQUIRED", message: "Upstream requires payment or active billing.", retryable: false, statusCode: status, requestID: requestID}
 	case http.StatusTooManyRequests:
 		return &probeError{code: "UPSTREAM_RATE_LIMITED", message: "Upstream quota endpoint rate limited the probe.", retryable: true, statusCode: status, requestID: requestID}
 	case http.StatusUpgradeRequired:

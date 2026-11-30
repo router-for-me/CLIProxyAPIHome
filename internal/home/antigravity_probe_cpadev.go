@@ -2,7 +2,10 @@
 
 package home
 
-import cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+import (
+	cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	agauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
+)
 
 const (
 	antigravityModelBaseURLDaily     = cpasdkauth.AntigravityModelBaseURLDaily
@@ -50,5 +53,5 @@ func normalizeAntigravityFetchedModelID(modelID string) string {
 }
 
 func defaultAntigravityModelUserAgent(configured string) string {
-	return cpasdkauth.AntigravityRequestUserAgent(configured)
+	return agauth.RequestUserAgent(configured)
 }

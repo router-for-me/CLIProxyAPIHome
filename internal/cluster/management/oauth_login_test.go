@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -312,7 +313,7 @@ func TestAntigravityOAuthLoadCodeAssistFullEligibilityCheckAndDynamicEndpointURL
 		}
 	})
 
-	t.Run("dynamic endpoint failure falls back to fixed default endpoint", func(t *testing.T) {
+	t.Run("dynamic endpoint 404 falls back to fixed default endpoint", func(t *testing.T) {
 		previous := http.DefaultTransport
 		t.Cleanup(func() { http.DefaultTransport = previous })
 
@@ -329,9 +330,9 @@ func TestAntigravityOAuthLoadCodeAssistFullEligibilityCheckAndDynamicEndpointURL
 				}, nil
 			case "https://regional-cloudcode-pa.googleapis.com/v1internal:onboardUser":
 				return &http.Response{
-					StatusCode: http.StatusServiceUnavailable,
+					StatusCode: http.StatusNotFound,
 					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":503,"message":"unavailable"}}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":404,"message":"not found"}}`)),
 					Request:    req,
 				}, nil
 			case "https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser":
@@ -450,7 +451,7 @@ func TestAntigravityOAuthInBandRPCErrorsAndOnboardingExhaustion(t *testing.T) {
 		}
 	})
 
-	t.Run("onboardUser HTTP 200 in-band RPC 5xx falls back and 403 fails fast", func(t *testing.T) {
+	t.Run("onboardUser HTTP 200 in-band RPC UNIMPLEMENTED falls back while completed LRO INTERNAL and 403 fail fast", func(t *testing.T) {
 		previous := http.DefaultTransport
 		t.Cleanup(func() { http.DefaultTransport = previous })
 
@@ -469,7 +470,7 @@ func TestAntigravityOAuthInBandRPCErrorsAndOnboardingExhaustion(t *testing.T) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader(`{"done":true,"error":{"code":13,"status":"INTERNAL","message":"backend failure"}}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":12,"status":"UNIMPLEMENTED","message":"method not supported"}}`)),
 					Request:    req,
 				}, nil
 			case "https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser":
@@ -484,12 +485,39 @@ func TestAntigravityOAuthInBandRPCErrorsAndOnboardingExhaustion(t *testing.T) {
 			}
 		})
 
-		projectID, errFetch := (&Handler{}).fetchAntigravityProjectID(context.Background(), "tok-rpc-5xx")
+		projectID, errFetch := (&Handler{}).fetchAntigravityProjectID(context.Background(), "tok-rpc-unimpl")
 		if errFetch != nil || projectID != "rpc-fallback-proj" {
-			t.Fatalf("fetchAntigravityProjectID(onboard 5xx RPC) = (%q, %v), want (rpc-fallback-proj, nil)", projectID, errFetch)
+			t.Fatalf("fetchAntigravityProjectID(onboard UNIMPLEMENTED RPC) = (%q, %v), want (rpc-fallback-proj, nil)", projectID, errFetch)
 		}
 		if len(seenURLs) != 3 {
 			t.Fatalf("seenURLs = %v, want 3 calls", seenURLs)
+		}
+
+		// Completed LRO error (done=true, error=INTERNAL) must fail fast without firing a duplicate POST.
+		seenURLs = nil
+		http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
+			seenURLs = append(seenURLs, req.URL.String())
+			switch req.URL.String() {
+			case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"endpointUrl":"https://autopush-cloudcode-pa.sandbox.googleapis.com","allowedTiers":[{"id":"free-tier","isDefault":true}]}`)),
+					Request:    req,
+				}, nil
+			case "https://autopush-cloudcode-pa.sandbox.googleapis.com/v1internal:onboardUser":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"done":true,"error":{"code":13,"status":"INTERNAL","message":"backend failure"}}`)),
+					Request:    req,
+				}, nil
+			default:
+				return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("unexpected")), Request: req}, nil
+			}
+		})
+		if _, errInternal := (&Handler{}).fetchAntigravityProjectID(context.Background(), "tok-rpc-internal"); errInternal == nil || len(seenURLs) != 2 {
+			t.Fatalf("completed LRO INTERNAL error = %v, seenURLs=%v, want error without fallback", errInternal, seenURLs)
 		}
 
 		// 403 PERMISSION_DENIED in-band RPC error must fail fast without falling back.
@@ -524,7 +552,7 @@ func TestAntigravityOAuthInBandRPCErrorsAndOnboardingExhaustion(t *testing.T) {
 		}
 	})
 
-	t.Run("5 consecutive done=false polls fall back from dynamic endpoint and error when all endpoints exhaust", func(t *testing.T) {
+	t.Run("LRO GET polling exhaustion errors after max poll attempts without re-POSTing or falling back", func(t *testing.T) {
 		previousTransport := http.DefaultTransport
 		previousInterval := antigravityOnboardPollInterval
 		antigravityOnboardPollInterval = 0
@@ -533,73 +561,35 @@ func TestAntigravityOAuthInBandRPCErrorsAndOnboardingExhaustion(t *testing.T) {
 			antigravityOnboardPollInterval = previousInterval
 		})
 
-		var dynamicAttempts, defaultAttempts int
+		var dynamicPosts, dynamicGets, defaultPosts int
 		http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
-			switch req.URL.String() {
-			case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
+			switch {
+			case req.URL.String() == "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     make(http.Header),
 					Body:       io.NopCloser(strings.NewReader(`{"endpointUrl":"https://autopush-cloudcode-pa.sandbox.googleapis.com","allowedTiers":[{"id":"free-tier","isDefault":true}]}`)),
 					Request:    req,
 				}, nil
-			case "https://autopush-cloudcode-pa.sandbox.googleapis.com/v1internal:onboardUser":
-				dynamicAttempts++
+			case req.Method == http.MethodPost && req.URL.String() == "https://autopush-cloudcode-pa.sandbox.googleapis.com/v1internal:onboardUser":
+				dynamicPosts++
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader(`{"done":false}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"done":false,"name":"operations/op-stuck"}`)),
 					Request:    req,
 				}, nil
-			case "https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser":
-				defaultAttempts++
+			case req.Method == http.MethodGet && req.URL.String() == "https://autopush-cloudcode-pa.sandbox.googleapis.com/v1internal/operations/op-stuck":
+				dynamicGets++
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader(`{"done":true,"response":{"cloudaicompanionProject":"exhaust-fallback-proj"}}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"done":false,"name":"operations/op-stuck"}`)),
 					Request:    req,
 				}, nil
-			default:
-				return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("unexpected")), Request: req}, nil
-			}
-		})
-
-		projectID, errFetch := (&Handler{}).fetchAntigravityProjectID(context.Background(), "tok-exhaust-fb")
-		if errFetch != nil || projectID != "exhaust-fallback-proj" {
-			t.Fatalf("fetchAntigravityProjectID(dynamic exhaust fallback) = (%q, %v), want (exhaust-fallback-proj, nil)", projectID, errFetch)
-		}
-		if dynamicAttempts != 5 || defaultAttempts != 1 {
-			t.Fatalf("attempts dynamic=%d default=%d, want 5/1", dynamicAttempts, defaultAttempts)
-		}
-
-		// When all endpoints exhaust 5 done=false polls, return explicit non-nil error.
-		dynamicAttempts = 0
-		defaultAttempts = 0
-		http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
-			switch req.URL.String() {
-			case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader(`{"endpointUrl":"https://autopush-cloudcode-pa.sandbox.googleapis.com","allowedTiers":[{"id":"free-tier","isDefault":true}]}`)),
-					Request:    req,
-				}, nil
-			case "https://autopush-cloudcode-pa.sandbox.googleapis.com/v1internal:onboardUser":
-				dynamicAttempts++
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader(`{"done":false}`)),
-					Request:    req,
-				}, nil
-			case "https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser":
-				defaultAttempts++
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader(`{"done":false}`)),
-					Request:    req,
-				}, nil
+			case req.URL.String() == "https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser":
+				defaultPosts++
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"done":true}`)), Request: req}, nil
 			default:
 				return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("unexpected")), Request: req}, nil
 			}
@@ -607,13 +597,346 @@ func TestAntigravityOAuthInBandRPCErrorsAndOnboardingExhaustion(t *testing.T) {
 
 		gotProj, errExhaust := (&Handler{}).fetchAntigravityProjectID(context.Background(), "tok-exhaust-all")
 		if errExhaust == nil || gotProj != "" {
-			t.Fatalf("fetchAntigravityProjectID(all exhaust) = (%q, %v), want (\"\", non-nil error)", gotProj, errExhaust)
+			t.Fatalf("fetchAntigravityProjectID(all exhaust) = (%q, %v), want (empty, non-nil error)", gotProj, errExhaust)
 		}
-		if !strings.Contains(errExhaust.Error(), "did not complete after 5 attempts") {
-			t.Fatalf("exhaust error = %v, want attempts exhausted message", errExhaust)
+		if !strings.Contains(errExhaust.Error(), "did not complete after 30 poll attempts") {
+			t.Fatalf("exhaust error = %v, want 30 poll attempts exhausted message", errExhaust)
 		}
-		if dynamicAttempts != 5 || defaultAttempts != 5 {
-			t.Fatalf("all-exhaust attempts dynamic=%d default=%d, want 5/5", dynamicAttempts, defaultAttempts)
+		if dynamicPosts != 1 || dynamicGets != antigravityOnboardMaxPollAttempts || defaultPosts != 0 {
+			t.Fatalf("counts dynamicPosts=%d dynamicGets=%d defaultPosts=%d, want 1/%d/0", dynamicPosts, dynamicGets, defaultPosts, antigravityOnboardMaxPollAttempts)
+		}
+	})
+}
+
+func TestAntigravityOnboardUserSinglePostAndLROGetPolling(t *testing.T) {
+	if antigravityFallbackVersion != "2.36.0" {
+		t.Fatalf("antigravityFallbackVersion = %q, want 2.36.0", antigravityFallbackVersion)
+	}
+	if antigravityOnboardPollInterval != time.Second {
+		t.Fatalf("antigravityOnboardPollInterval = %v, want 1s", antigravityOnboardPollInterval)
+	}
+
+	t.Run("single POST then GET LRO polling without Content-Type until done", func(t *testing.T) {
+		previousTransport := http.DefaultTransport
+		previousInterval := antigravityOnboardPollInterval
+		antigravityOnboardPollInterval = 0
+		t.Cleanup(func() {
+			http.DefaultTransport = previousTransport
+			antigravityOnboardPollInterval = previousInterval
+		})
+
+		var postCount, getCount int
+		http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case req.Method == http.MethodPost && req.URL.String() == "https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser":
+				postCount++
+				raw, _ := io.ReadAll(req.Body)
+				if string(raw) != `{"metadata":{"ideType":"ANTIGRAVITY"},"tierId":"free-tier"}` {
+					t.Errorf("POST onboardUser body = %s, want exact minimal body", string(raw))
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"done":false,"name":"v1internal/operations/op-123"}`)),
+					Request:    req,
+				}, nil
+			case req.Method == http.MethodGet && req.URL.String() == "https://daily-cloudcode-pa.googleapis.com/v1internal/operations/op-123":
+				getCount++
+				if ct := req.Header.Get("Content-Type"); ct != "" {
+					t.Errorf("GET LRO poll unexpectedly set Content-Type=%q", ct)
+				}
+				if getCount < 3 {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`{"done":false,"name":"operations/op-123"}`)),
+						Request:    req,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"done":true,"response":{"cloudaicompanionProject":{"id":"lro-proj-99"}}}`)),
+					Request:    req,
+				}, nil
+			default:
+				t.Errorf("unexpected %s %s", req.Method, req.URL.String())
+				return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("not found")), Request: req}, nil
+			}
+		})
+
+		projectID, errOnboard := (&Handler{}).onboardAntigravityUser(context.Background(), "tok-lro", "free-tier")
+		if errOnboard != nil || projectID != "lro-proj-99" {
+			t.Fatalf("onboardAntigravityUser() = (%q, %v), want (lro-proj-99, nil)", projectID, errOnboard)
+		}
+		if postCount != 1 || getCount != 3 {
+			t.Fatalf("counts post=%d get=%d, want 1/3", postCount, getCount)
+		}
+	})
+
+	t.Run("incomplete without op.Name returns error without re-POSTing", func(t *testing.T) {
+		previousTransport := http.DefaultTransport
+		previousInterval := antigravityOnboardPollInterval
+		antigravityOnboardPollInterval = 0
+		t.Cleanup(func() {
+			http.DefaultTransport = previousTransport
+			antigravityOnboardPollInterval = previousInterval
+		})
+
+		var postCount int
+		http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
+			postCount++
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"done":false}`)),
+				Request:    req,
+			}, nil
+		})
+
+		_, errOnboard := (&Handler{}).onboardAntigravityUser(context.Background(), "tok-noname", "free-tier")
+		if errOnboard == nil {
+			t.Fatal("expected error when !done and op.Name is empty")
+		}
+		if postCount != 1 {
+			t.Fatalf("postCount = %d, want 1 (never re-POST)", postCount)
+		}
+	})
+
+	t.Run("rejects unsafe op.Name values (SSRF, traversal, query, fragment, duplicate v1internal)", func(t *testing.T) {
+		invalidNames := []string{
+			"",
+			"https://evil.example/op",
+			"operations/op?foo=bar",
+			"operations/op#frag",
+			"../secrets",
+			"operations/../secrets",
+			"v1internal/v1internal/operations/op",
+			"v1internal/",
+			"operations/op%2f..%2fbad",
+		}
+		for _, raw := range invalidNames {
+			if pollURL, errURL := buildAntigravityOnboardLROPollURL("https://daily-cloudcode-pa.googleapis.com", raw); errURL == nil || pollURL != "" {
+				t.Fatalf("buildAntigravityOnboardLROPollURL(%q) = (%q, %v), want error", raw, pollURL, errURL)
+			}
+		}
+	})
+
+	t.Run("dynamic fallback only on 404/405/501 and never on 503 or transport failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			status       int
+			transportErr bool
+			wantFallback bool
+		}{
+			{name: "404_falls_back", status: http.StatusNotFound, wantFallback: true},
+			{name: "405_falls_back", status: http.StatusMethodNotAllowed, wantFallback: true},
+			{name: "501_falls_back", status: http.StatusNotImplemented, wantFallback: true},
+			{name: "503_no_duplicate_post", status: http.StatusServiceUnavailable, wantFallback: false},
+			{name: "transport_err_no_duplicate_post", transportErr: true, wantFallback: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				previousTransport := http.DefaultTransport
+				t.Cleanup(func() { http.DefaultTransport = previousTransport })
+
+				var dailyPosts int
+				http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Host == "regional-cloudcode-pa.googleapis.com" {
+						if tc.transportErr {
+							return nil, io.ErrUnexpectedEOF
+						}
+						return &http.Response{
+							StatusCode: tc.status,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("error")),
+							Request:    req,
+						}, nil
+					}
+					dailyPosts++
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`{"done":true,"response":{"cloudaicompanionProject":"daily-fb-proj"}}`)),
+						Request:    req,
+					}, nil
+				})
+
+				proj, errOnboard := (&Handler{}).onboardAntigravityUser(context.Background(), "tok", "free-tier", "https://regional-cloudcode-pa.googleapis.com")
+				if tc.wantFallback {
+					if errOnboard != nil || proj != "daily-fb-proj" || dailyPosts != 1 {
+						t.Fatalf("got (%q, %v) dailyPosts=%d, want fallback success", proj, errOnboard, dailyPosts)
+					}
+				} else {
+					if errOnboard == nil || dailyPosts != 0 {
+						t.Fatalf("got (%q, %v) dailyPosts=%d, want error without duplicate POST", proj, errOnboard, dailyPosts)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestAntigravityLoadCodeAssistTwoPassPaidTierResolution(t *testing.T) {
+	t.Run("runs pass 2 with cloudaicompanionProject when pass 1 omits paidTier", func(t *testing.T) {
+		previousTransport := http.DefaultTransport
+		t.Cleanup(func() { http.DefaultTransport = previousTransport })
+
+		var bodies []string
+		http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(req.Body)
+			bodies = append(bodies, string(raw))
+			if len(bodies) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"proj-p1","currentTier":{"id":"free-tier"}}`)),
+					Request:    req,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"proj-p1","paidTier":{"id":"g1-pro-tier"}}`)),
+				Request:    req,
+			}, nil
+		})
+
+		projectID, paidTier, errFetch := (&Handler{}).fetchAntigravityProjectIDWithTier(context.Background(), "tok-2pass")
+		if errFetch != nil || projectID != "proj-p1" || paidTier != "g1-pro-tier" {
+			t.Fatalf("fetchAntigravityProjectIDWithTier() = (%q, %q, %v), want (proj-p1, g1-pro-tier, nil)", projectID, paidTier, errFetch)
+		}
+		if len(bodies) != 2 || !strings.Contains(bodies[1], `"cloudaicompanionProject":"proj-p1"`) {
+			t.Fatalf("loadCodeAssist bodies = %v, want pass 2 with cloudaicompanionProject", bodies)
+		}
+	})
+
+	t.Run("pass 2 explicit 401/403 returns error while transient 503 falls back to pass 1 projectID", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			pass2Code  int
+			wantErr    bool
+			wantProjID string
+		}{
+			{name: "pass2_401_errors", pass2Code: http.StatusUnauthorized, wantErr: true},
+			{name: "pass2_403_errors", pass2Code: http.StatusForbidden, wantErr: true},
+			{name: "pass2_503_falls_back", pass2Code: http.StatusServiceUnavailable, wantErr: false, wantProjID: "proj-p1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				previousTransport := http.DefaultTransport
+				t.Cleanup(func() { http.DefaultTransport = previousTransport })
+
+				call := 0
+				http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
+					call++
+					if call == 1 {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"proj-p1"}`)),
+							Request:    req,
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: tc.pass2Code,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("pass2 fail")),
+						Request:    req,
+					}, nil
+				})
+
+				proj, tier, errFetch := (&Handler{}).fetchAntigravityProjectIDWithTier(context.Background(), "tok")
+				if tc.wantErr {
+					if errFetch == nil {
+						t.Fatalf("got (%q, %q, nil), want error", proj, tier)
+					}
+				} else {
+					if errFetch != nil || proj != tc.wantProjID || tier != "" {
+						t.Fatalf("got (%q, %q, %v), want (%q, empty, nil)", proj, tier, errFetch, tc.wantProjID)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("exchangeAntigravityCallback fails without saving credential on pass-2 401/403 and warns+saves on pass-2 503", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			pass2Status int
+			wantErr     bool
+			wantSaved   int
+		}{
+			{name: "pass2_401_aborts_login", pass2Status: http.StatusUnauthorized, wantErr: true, wantSaved: 0},
+			{name: "pass2_403_aborts_login", pass2Status: http.StatusForbidden, wantErr: true, wantSaved: 0},
+			{name: "pass2_503_warns_and_saves", pass2Status: http.StatusServiceUnavailable, wantErr: false, wantSaved: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db, cleanup := openManagementLogTestDB(t)
+				defer cleanup()
+
+				repo := cluster.NewRepository(db)
+				handler := NewHandler(repo, nil, "127.0.0.1", 0)
+				previousTransport := http.DefaultTransport
+				t.Cleanup(func() { http.DefaultTransport = previousTransport })
+
+				var loadCalls atomic.Int32
+				http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
+					switch req.URL.String() {
+					case antigravityTokenEndpoint:
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(`{"access_token":"ag-tok","refresh_token":"ag-ref","expires_in":3600}`)),
+							Request:    req,
+						}, nil
+					case antigravityUserInfoEndpoint:
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(`{"email":"pass2-test@example.com"}`)),
+							Request:    req,
+						}, nil
+					case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
+						if loadCalls.Add(1) == 1 {
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     make(http.Header),
+								Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"proj-cb-1"}`)),
+								Request:    req,
+							}, nil
+						}
+						return &http.Response{
+							StatusCode: tc.pass2Status,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(`{"error":{"code":403,"status":"PERMISSION_DENIED"}}`)),
+							Request:    req,
+						}, nil
+					default:
+						return &http.Response{
+							StatusCode: http.StatusNotFound,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("not found")),
+							Request:    req,
+						}, nil
+					}
+				})
+
+				errExchange := handler.exchangeAntigravityCallback(context.Background(), "auth-code-cb", map[string]any{
+					"code_verifier": "verifier-cb-123",
+				})
+				if tc.wantErr && errExchange == nil {
+					t.Fatalf("exchangeAntigravityCallback(%s) = nil, want auth error", tc.name)
+				}
+				if !tc.wantErr && errExchange != nil {
+					t.Fatalf("exchangeAntigravityCallback(%s) error = %v, want nil", tc.name, errExchange)
+				}
+				saved, errList := repo.ListAuthIndex(context.Background())
+				if errList != nil {
+					t.Fatalf("ListAuthIndex() error = %v", errList)
+				}
+				if len(saved) != tc.wantSaved {
+					t.Fatalf("persisted credentials = %d, want %d", len(saved), tc.wantSaved)
+				}
+			})
 		}
 	})
 }

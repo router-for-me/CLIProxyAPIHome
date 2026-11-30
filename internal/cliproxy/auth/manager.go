@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -403,6 +406,287 @@ func (m *Manager) Update(ctx context.Context, auth *Auth) (*Auth, error) {
 	return updated, errUpdate
 }
 
+// MutateByID atomically reads, validates/mutates, persists, and commits the auth
+// record for id under the per-auth update lock so concurrent updates cannot
+// interleave between the guard check and persistence. The mutate callback
+// receives a clone of the current auth record and returns (changed, err);
+// returning changed=false or a non-nil error leaves storage and memory untouched.
+func (m *Manager) MutateByID(ctx context.Context, id string, mutate func(current *Auth) (bool, error)) (*Auth, bool, error) {
+	if m == nil {
+		return nil, false, fmt.Errorf("auth manager: nil manager")
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, false, fmt.Errorf("auth manager: missing auth id")
+	}
+	if mutate == nil {
+		return nil, false, fmt.Errorf("auth manager: nil mutate callback")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unlockUpdate := m.updateLocks.lock(id)
+	defer unlockUpdate()
+
+	m.mu.RLock()
+	current, ok := m.auths[id]
+	if !ok || current == nil {
+		m.mu.RUnlock()
+		return nil, false, fmt.Errorf("auth manager: auth not found")
+	}
+	candidate := current.Clone()
+	if current.Attributes != nil && len(current.Attributes) == 0 {
+		candidate.Attributes = make(map[string]string)
+	}
+	clonedMetadata, errClone := deepCloneMetadataMap(current.Metadata)
+	currentID := current.ID
+	m.mu.RUnlock()
+	if errClone != nil {
+		return nil, false, fmt.Errorf("auth manager: clone metadata: %w", errClone)
+	}
+	candidate.Metadata = clonedMetadata
+
+	changed, errMutate := mutate(candidate)
+	if errMutate != nil {
+		return nil, false, errMutate
+	}
+	if !changed {
+		m.mu.RLock()
+		var snapshot *Auth
+		if latest := m.auths[id]; latest != nil {
+			snapshot = latest.Clone()
+		}
+		m.mu.RUnlock()
+		return snapshot, false, nil
+	}
+	candidate.ID = currentID
+	return m.applyUpdateLocked(ctx, candidate)
+}
+
+var metadataCloneTimeType = reflect.TypeOf(time.Time{})
+
+type metadataCloneVisitKey struct {
+	ptr    uintptr
+	typ    reflect.Type
+	length int
+}
+
+func deepCloneMetadataMap(in map[string]any) (map[string]any, error) {
+	if in == nil {
+		return nil, nil
+	}
+	out := make(map[string]any, len(in))
+	for key, value := range in {
+		cloned, errClone := deepCloneAny(value)
+		if errClone != nil {
+			return nil, fmt.Errorf("key %q: %w", key, errClone)
+		}
+		out[key] = cloned
+	}
+	return out, nil
+}
+
+func deepCloneAny(value any) (any, error) {
+	if value == nil {
+		return nil, nil
+	}
+	switch typed := value.(type) {
+	case string, bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64, complex64, complex128,
+		time.Time, json.Number:
+		return value, nil
+	case map[string]any:
+		return deepCloneMetadataMap(typed)
+	case []any:
+		if typed == nil {
+			return []any(nil), nil
+		}
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			cloned, errClone := deepCloneAny(item)
+			if errClone != nil {
+				return nil, fmt.Errorf("index %d: %w", i, errClone)
+			}
+			out[i] = cloned
+		}
+		return out, nil
+	case map[string]string:
+		return maps.Clone(typed), nil
+	case map[string]bool:
+		return maps.Clone(typed), nil
+	case []string:
+		return slices.Clone(typed), nil
+	case []byte:
+		return slices.Clone(typed), nil
+	default:
+		cloned, errClone := deepCloneReflectValue(reflect.ValueOf(value), nil)
+		if errClone != nil {
+			return nil, errClone
+		}
+		return cloned.Interface(), nil
+	}
+}
+
+func isImmutableReflectType(t reflect.Type) bool {
+	if t == nil || t == metadataCloneTimeType {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Complex64, reflect.Complex128,
+		reflect.String:
+		return true
+	case reflect.Array:
+		return isImmutableReflectType(t.Elem())
+	case reflect.Struct:
+		for i := 0; i < t.NumField(); i++ {
+			if !isImmutableReflectType(t.Field(i).Type) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func deepCloneReflectValue(rv reflect.Value, seen map[metadataCloneVisitKey]reflect.Value) (reflect.Value, error) {
+	if !rv.IsValid() {
+		return rv, nil
+	}
+	switch rv.Kind() {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Complex64, reflect.Complex128,
+		reflect.String:
+		return rv, nil
+	case reflect.Interface:
+		if rv.IsNil() {
+			return rv, nil
+		}
+		clonedElem, errClone := deepCloneReflectValue(rv.Elem(), seen)
+		if errClone != nil {
+			return reflect.Value{}, errClone
+		}
+		out := reflect.New(rv.Type()).Elem()
+		if clonedElem.IsValid() {
+			out.Set(clonedElem)
+		}
+		return out, nil
+	case reflect.Map:
+		if rv.IsNil() {
+			return rv, nil
+		}
+		if rv.Len() == 0 {
+			return reflect.MakeMap(rv.Type()), nil
+		}
+		key := metadataCloneVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if seen == nil {
+			seen = make(map[metadataCloneVisitKey]reflect.Value)
+		} else if existing, ok := seen[key]; ok {
+			return existing, nil
+		}
+		out := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		seen[key] = out
+		iter := rv.MapRange()
+		for iter.Next() {
+			clonedKey, errKey := deepCloneReflectValue(iter.Key(), seen)
+			if errKey != nil {
+				return reflect.Value{}, errKey
+			}
+			clonedVal, errVal := deepCloneReflectValue(iter.Value(), seen)
+			if errVal != nil {
+				return reflect.Value{}, errVal
+			}
+			out.SetMapIndex(clonedKey, clonedVal)
+		}
+		return out, nil
+	case reflect.Slice:
+		if rv.IsNil() {
+			return rv, nil
+		}
+		if rv.Len() == 0 {
+			return reflect.MakeSlice(rv.Type(), 0, 0), nil
+		}
+		key := metadataCloneVisitKey{ptr: rv.Pointer(), typ: rv.Type(), length: rv.Len()}
+		if seen == nil {
+			seen = make(map[metadataCloneVisitKey]reflect.Value)
+		} else if existing, ok := seen[key]; ok {
+			return existing, nil
+		}
+		out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		seen[key] = out
+		for i := 0; i < rv.Len(); i++ {
+			clonedElem, errElem := deepCloneReflectValue(rv.Index(i), seen)
+			if errElem != nil {
+				return reflect.Value{}, errElem
+			}
+			out.Index(i).Set(clonedElem)
+		}
+		return out, nil
+	case reflect.Array:
+		out := reflect.New(rv.Type()).Elem()
+		for i := 0; i < rv.Len(); i++ {
+			clonedElem, errElem := deepCloneReflectValue(rv.Index(i), seen)
+			if errElem != nil {
+				return reflect.Value{}, errElem
+			}
+			out.Index(i).Set(clonedElem)
+		}
+		return out, nil
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return rv, nil
+		}
+		key := metadataCloneVisitKey{ptr: rv.Pointer(), typ: reflect.PointerTo(rv.Type().Elem())}
+		if seen == nil {
+			seen = make(map[metadataCloneVisitKey]reflect.Value)
+		} else if existing, ok := seen[key]; ok {
+			return existing.Convert(rv.Type()), nil
+		}
+		clonedPtr := reflect.New(rv.Type().Elem())
+		seen[key] = clonedPtr
+		clonedElem, errClone := deepCloneReflectValue(rv.Elem(), seen)
+		if errClone != nil {
+			return reflect.Value{}, errClone
+		}
+		clonedPtr.Elem().Set(clonedElem)
+		return clonedPtr.Convert(rv.Type()), nil
+	case reflect.Struct:
+		if rv.Type() == metadataCloneTimeType {
+			return rv, nil
+		}
+		out := reflect.New(rv.Type()).Elem()
+		out.Set(rv)
+		for i := 0; i < rv.NumField(); i++ {
+			field := out.Field(i)
+			if field.CanSet() {
+				clonedField, errField := deepCloneReflectValue(rv.Field(i), seen)
+				if errField != nil {
+					return reflect.Value{}, errField
+				}
+				field.Set(clonedField)
+				continue
+			}
+			fieldSpec := rv.Type().Field(i)
+			if !isImmutableReflectType(fieldSpec.Type) {
+				return reflect.Value{}, fmt.Errorf("cannot deep-clone struct %s with unexported mutable field %s (%s)", rv.Type(), fieldSpec.Name, fieldSpec.Type)
+			}
+		}
+		return out, nil
+	default:
+		// Reject reflect.Chan, reflect.Func, reflect.UnsafePointer, and any other unsupported kinds.
+		return reflect.Value{}, fmt.Errorf("cannot deep-clone unsupported type %s (%s)", rv.Type(), rv.Kind())
+	}
+}
+
 func (m *Manager) updateWithAcceptance(ctx context.Context, auth *Auth) (*Auth, bool, error) {
 	// Keep validation before state changes so failures leave existing data intact.
 	if m == nil {
@@ -416,7 +700,10 @@ func (m *Manager) updateWithAcceptance(ctx context.Context, auth *Auth) (*Auth, 
 	}
 	unlockUpdate := m.updateLocks.lock(auth.ID)
 	defer unlockUpdate()
+	return m.applyUpdateLocked(ctx, auth)
+}
 
+func (m *Manager) applyUpdateLocked(ctx context.Context, auth *Auth) (*Auth, bool, error) {
 	now := time.Now().UTC()
 
 	m.mu.Lock()
@@ -2547,12 +2834,44 @@ func copyUpstreamResponse(target *Error, errRefresh error) bool {
 // isTerminalRefreshAuthError reports whether retrying the same refresh token
 // cannot restore the credential. Generic HTTP 401 responses are not enough:
 // proxies and provider edges can return them for transient failures.
+func hasNonTerminalRefreshHTTPStatus(err error) bool {
+	if err == nil {
+		return false
+	}
+	if scErr, okSC := err.(interface{ StatusCode() int }); okSC {
+		if sc := scErr.StatusCode(); sc == http.StatusRequestTimeout || sc == http.StatusTooManyRequests {
+			return true
+		}
+	}
+	if single, okSingle := err.(interface{ Unwrap() error }); okSingle {
+		if hasNonTerminalRefreshHTTPStatus(single.Unwrap()) {
+			return true
+		}
+	}
+	if multi, okMulti := err.(interface{ Unwrap() []error }); okMulti {
+		for _, child := range multi.Unwrap() {
+			if hasNonTerminalRefreshHTTPStatus(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isTerminalRefreshAuthError(errRefresh error) bool {
 	if errRefresh == nil || errors.Is(errRefresh, context.Canceled) || errors.Is(errRefresh, context.DeadlineExceeded) {
 		return false
 	}
+	// Hub 2.36.0 protection: HTTP 408 Request Timeout and HTTP 429 Too Many Requests
+	// must never classify as terminal credential revocation regardless of body text.
+	if hasNonTerminalRefreshHTTPStatus(errRefresh) {
+		return false
+	}
 	var authErr *Error
 	if errors.As(errRefresh, &authErr) && authErr != nil {
+		if authErr.HTTPStatus == http.StatusRequestTimeout || authErr.HTTPStatus == http.StatusTooManyRequests {
+			return false
+		}
 		switch strings.ToLower(strings.TrimSpace(authErr.Code)) {
 		case refreshAuthErrorCode:
 			return strings.EqualFold(strings.TrimSpace(authErr.Message), refreshAuthErrorMsg)
@@ -2569,6 +2888,11 @@ func isTerminalRefreshAuthError(errRefresh error) bool {
 	}
 	var upstream oauthResponseDiagnostics
 	if errors.As(errRefresh, &upstream) && upstream != nil {
+		if scErr, okSC := upstream.(interface{ StatusCode() int }); okSC {
+			if sc := scErr.StatusCode(); sc == http.StatusRequestTimeout || sc == http.StatusTooManyRequests {
+				return false
+			}
+		}
 		code := strings.ToLower(strings.TrimSpace(upstream.OAuthError()))
 		if code == "" {
 			code = strings.ToLower(strings.TrimSpace(upstream.Code()))

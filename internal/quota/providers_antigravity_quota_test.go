@@ -3,6 +3,7 @@ package quota
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -17,7 +18,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
-	cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 )
@@ -255,7 +256,7 @@ func TestProbeAntigravityUsesRequestUserAgent(t *testing.T) {
 		{
 			name: "default hub user agent",
 			auth: &coreauth.Auth{Provider: "antigravity", Metadata: map[string]any{"access_token": "ag-secret", "project_id": "project-123"}},
-			want: cpasdkauth.AntigravityUserAgent(),
+			want: antigravityauth.RequestUserAgent(""),
 		},
 		{
 			name: "configured metadata user agent",
@@ -532,7 +533,7 @@ func TestCollectorAntigravityV1AlphaDownscopedTokenAndEndpoints(t *testing.T) {
 				r.Form.Get("client_secret") == "" {
 				t.Errorf("unexpected token form: %v", r.Form)
 			}
-			_, _ = w.Write([]byte(`{"access_token":"aicode-downscoped-tok","expires_in":3600}`))
+			_, _ = w.Write([]byte(`{"access_token":"aicode-downscoped-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 		case "/v1alpha:fetchQuotaStatus":
 			quotaStatusCalls.Add(1)
 			if r.Method != http.MethodGet {
@@ -651,9 +652,9 @@ func TestCollectorAntigravityV1AlphaScopeFallbackAndCooldown(t *testing.T) {
 		{
 			name:            "array-wrapped ACCESS_TOKEN_SCOPE_INSUFFICIENT on fetchQuotaStatus falls back to v1internal with cooldown",
 			tokenStatus:     http.StatusOK,
-			tokenBody:       `{"access_token":"aicode-tok","expires_in":3600}`,
+			tokenBody:       `{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`,
 			quotaStatusCode: http.StatusForbidden,
-			quotaStatusBody: `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}]`,
+			quotaStatusBody: `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}]`,
 			wantTokenCalls1: 1,
 			wantV1Alpha1:    1,
 		},
@@ -734,8 +735,8 @@ func TestCollectorAntigravityV1AlphaScopeFallbackAndCooldown(t *testing.T) {
 					tokenCalls.Load(), v1alphaCalls.Load(), legacyQuotaCalls.Load())
 			}
 
-			// After cooldown expires (31m later): probes /token again.
-			now = now.Add(31 * time.Minute)
+			// After cooldown expires (1h total = 5m + 56m): probes /token again.
+			now = now.Add(56 * time.Minute)
 			accepted, errTrigger = collector.TriggerCollection(context.Background(), map[string]struct{}{credID: {}}, nil)
 			if errTrigger != nil || accepted != 1 {
 				t.Fatalf("TriggerCollection(post cooldown) = %d, %v", accepted, errTrigger)
@@ -820,7 +821,7 @@ func TestCollectorAntigravityV1AlphaSucceedsWithoutLegacyProjectID(t *testing.T)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
-			_, _ = w.Write([]byte(`{"access_token":"aicode-tok-noproj","expires_in":3600}`))
+			_, _ = w.Write([]byte(`{"access_token":"aicode-tok-noproj","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 		case "/v1alpha:fetchQuotaStatus":
 			gotQuotaProject = r.Header.Get("X-Goog-User-Project")
 			_, _ = w.Write([]byte(`{
@@ -1004,7 +1005,7 @@ func TestCollectorAntigravitySkipsTOSViolationCredentialsZeroTokenRequests(t *te
 				case "/token":
 					tokenCalls.Add(1)
 					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600}`))
+					_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 				case "/v1alpha:fetchQuotaStatus":
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = w.Write([]byte(`{"quotaSummary":{"groups":[{"displayName":"Gemini models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.8}]}]}}`))
@@ -1130,7 +1131,7 @@ func TestCollectorAntigravityAICodeTokenUsesIsolatedHTTP11NoALPNTransport(t *tes
 		})
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"access_token":"aicode-h1-token","expires_in":3600}`))
+		_, _ = w.Write([]byte(`{"access_token":"aicode-h1-token","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 	}))
 	srv.EnableHTTP2 = true
 	srv.Config.ConnState = func(conn net.Conn, state http.ConnState) {
@@ -1318,7 +1319,7 @@ func TestAntigravityQuotaAutoModeFollowsMendelFlagsAndLicenseGating(t *testing.T
 			switch r.URL.Path {
 			case "/token":
 				tokenCalls.Add(1)
-				_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600}`))
+				_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 			case "/v1alpha:fetchQuotaStatus", "/v1alpha:fetchLicenses":
 				v1AlphaCalls.Add(1)
 				w.WriteHeader(http.StatusInternalServerError)
@@ -1398,7 +1399,7 @@ func TestAntigravityQuotaAutoModeFollowsMendelFlagsAndLicenseGating(t *testing.T
 					switch r.URL.Path {
 					case "/token":
 						tokenCalls.Add(1)
-						_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600}`))
+						_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 					case "/v1alpha:fetchQuotaStatus", "/v1alpha:fetchLicenses":
 						v1AlphaCalls.Add(1)
 						w.WriteHeader(http.StatusInternalServerError)
@@ -1450,7 +1451,7 @@ func TestAntigravityQuotaAutoModeFollowsMendelFlagsAndLicenseGating(t *testing.T
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/token":
-				_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600}`))
+				_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 			case "/v1alpha:fetchQuotaStatus":
 				quotaCalls.Add(1)
 				_, _ = w.Write([]byte(v1AlphaQuotaBody))
@@ -1519,7 +1520,7 @@ func TestAntigravityQuotaAutoModeFollowsMendelFlagsAndLicenseGating(t *testing.T
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/token":
-				_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600}`))
+				_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 			case "/v1alpha:fetchQuotaStatus":
 				quotaCalls.Add(1)
 				_, _ = w.Write([]byte(v1AlphaQuotaBody))
@@ -1588,7 +1589,7 @@ func TestAntigravityQuotaAutoModeFollowsMendelFlagsAndLicenseGating(t *testing.T
 					seenURLs = append(seenURLs, r.URL.String())
 					switch r.URL.String() {
 					case antigravityOAuthTokenURL:
-						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"preprod-tok","expires_in":3600}`)), Request: r}, nil
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"preprod-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)), Request: r}, nil
 					case "https://preprod-aicode.sandbox.googleapis.com/v1alpha:fetchQuotaStatus":
 						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(v1AlphaQuotaBody)), Request: r}, nil
 					case "https://preprod-aicode.sandbox.googleapis.com/v1alpha:fetchLicenses":
@@ -1628,7 +1629,7 @@ func TestAntigravityQuotaAutoModeFollowsMendelFlagsAndLicenseGating(t *testing.T
 					explicitSeen = append(explicitSeen, r.URL.String())
 					switch r.URL.String() {
 					case antigravityOAuthTokenURL:
-						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"custom-tok","expires_in":3600}`)), Request: r}, nil
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"custom-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)), Request: r}, nil
 					case "https://custom-aicode.example.com/v1alpha:fetchQuotaStatus":
 						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(v1AlphaQuotaBody)), Request: r}, nil
 					case "https://custom-aicode.example.com/v1alpha:fetchLicenses":
@@ -1657,12 +1658,12 @@ func TestAntigravityQuotaAutoModeFollowsMendelFlagsAndLicenseGating(t *testing.T
 			switch r.URL.Path {
 			case "/token":
 				tokenCalls.Add(1)
-				_, _ = w.Write([]byte(`{"access_token":"shadow-tok","expires_in":3600}`))
+				_, _ = w.Write([]byte(`{"access_token":"shadow-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 			case "/v1alpha:fetchQuotaStatus":
 				shadowQuotaCalls.Add(1)
 				if shadowReturnScopeErr.Load() {
 					w.WriteHeader(http.StatusOK)
-					_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`))
+					_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`))
 					return
 				}
 				_, _ = w.Write([]byte(v1AlphaQuotaBody))
@@ -1832,12 +1833,13 @@ func TestAntigravityQuotaV1AlphaBusinessParentAndFullEligibilityCheck(t *testing
 			"type":          "antigravity",
 			"refresh_token": "rt-biz",
 			"quota_project": "projects/my-proj",
+			"auth_mode":     "business_licensed_enterprise",
 		})
 		sharedClient := &http.Client{
 			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				switch {
 				case r.URL.String() == antigravityOAuthTokenURL:
-					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"biz-tok","expires_in":3600}`)), Request: r}, nil
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"biz-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)), Request: r}, nil
 				case r.URL.Host == "businessaicode.googleapis.com" && r.URL.Path == "/v1alpha:fetchQuotaStatus":
 					seenUserProject = r.Header.Get("X-Goog-User-Project")
 					seenParent = r.URL.Query().Get("parent")
@@ -1890,7 +1892,7 @@ func TestAntigravityQuotaV1AlphaBusinessParentAndFullEligibilityCheck(t *testing
 					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(bizBody)), Request: r}, nil
 				}
 				if r.URL.String() == antigravityOAuthTokenURL {
-					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"biz-tok","expires_in":3600}`)), Request: r}, nil
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"biz-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)), Request: r}, nil
 				}
 				hdr := make(http.Header)
 				hdr.Set("Location", "https://evil.example/steal")
@@ -1959,13 +1961,13 @@ func TestAntigravityQuotaV1AlphaBusinessParentAndFullEligibilityCheck(t *testing
 				return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 					switch r.URL.Path {
 					case "/token":
-						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"tok","expires_in":3600}`)), Request: r}, nil
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)), Request: r}, nil
 					case "/v1alpha:fetchQuotaStatus":
 						gotHeader = r.Header.Get("X-Goog-User-Project")
 						gotParent = r.URL.Query().Get("parent")
 						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"groups":[{"buckets":[{"bucketId":"biz-1","window":"5h","remainingFraction":0.5}]}],"overageInfo":{"enabled":false}}`)), Request: r}, nil
 					case "/v1alpha:fetchLicenses":
-						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"licenses":[]}`)), Request: r}, nil
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"licenses":[{"userTier":"g1-pro-tier"}]}`)), Request: r}, nil
 					default:
 						return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("not found")), Request: r}, nil
 					}
@@ -2004,11 +2006,11 @@ func TestAntigravityQuotaV1AlphaBusinessParentAndFullEligibilityCheck(t *testing
 		}{
 			{
 				name: "object in-band ACCESS_TOKEN_SCOPE_INSUFFICIENT",
-				body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+				body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
 			},
 			{
 				name: "array-wrapped in-band ACCESS_TOKEN_SCOPE_INSUFFICIENT",
-				body: `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}]`,
+				body: `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}]`,
 			},
 		}
 		for _, tc := range scopeCases {
@@ -2018,7 +2020,7 @@ func TestAntigravityQuotaV1AlphaBusinessParentAndFullEligibilityCheck(t *testing
 					switch r.URL.Path {
 					case "/token":
 						tokenCalls.Add(1)
-						_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":3600}`))
+						_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 					case "/v1alpha:fetchQuotaStatus":
 						v1AlphaCalls.Add(1)
 						w.WriteHeader(http.StatusOK)
@@ -2075,7 +2077,7 @@ func TestAntigravityQuotaV1AlphaBusinessParentAndFullEligibilityCheck(t *testing
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/token":
-					_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":3600}`))
+					_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 				case "/v1alpha:fetchQuotaStatus":
 					w.WriteHeader(http.StatusOK)
 					_, _ = w.Write([]byte(`[{"error":{"code":8,"status":"RESOURCE_EXHAUSTED","message":"quota exceeded"}}]`))
@@ -2170,7 +2172,7 @@ func TestAntigravityQuotaRejectsInsecureCredentialBaseURL(t *testing.T) {
 				}
 				switch r.URL.String() {
 				case antigravityOAuthTokenURL:
-					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"tok-https","expires_in":3600}`)), Request: r}, nil
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"tok-https","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)), Request: r}, nil
 				case "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus":
 					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(v1AlphaQuotaBody)), Request: r}, nil
 				case "https://aicode.googleapis.com/v1alpha:fetchLicenses":
@@ -2257,7 +2259,7 @@ func TestAntigravityQuotaDarkLaunchShadowRunsAsyncWithDedup(t *testing.T) {
 				case "/v1internal:loadCodeAssist":
 					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(loadCodeAssistBody)), Request: r}, nil
 				case "/token":
-					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"shadow-tok","expires_in":3600}`)), Request: r}, nil
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"shadow-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)), Request: r}, nil
 				case "/v1alpha:fetchQuotaStatus":
 					shadowCalls.Add(1)
 					shadowStarted <- struct{}{}
@@ -2340,7 +2342,7 @@ func TestAntigravityQuotaDarkLaunchShadowRunsAsyncWithDedup(t *testing.T) {
 				case "/v1internal:loadCodeAssist":
 					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(loadCodeAssistBody)), Request: r}, nil
 				case "/token":
-					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"shadow-tok","expires_in":3600}`)), Request: r}, nil
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"shadow-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)), Request: r}, nil
 				case "/v1alpha:fetchQuotaStatus":
 					stopShadowStarted <- struct{}{}
 					<-r.Context().Done()
@@ -2420,7 +2422,7 @@ func TestAntigravityQuotaV1AlphaGETsUseHTTP11NoALPNNoRedirectWithoutMutatingShar
 
 		switch r.URL.Path {
 		case "/token":
-			_, _ = w.Write([]byte(`{"access_token":"tls-tok","expires_in":3600}`))
+			_, _ = w.Write([]byte(`{"access_token":"tls-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 		case "/v1alpha:fetchQuotaStatus":
 			if redirectQuota.Load() {
 				http.Redirect(w, r, "/redirect-target", http.StatusFound)
@@ -2560,7 +2562,7 @@ func TestAntigravityQuotaAutoModeStandaloneFetchLicensesAndFallback(t *testing.T
 			switch r.URL.Path {
 			case "/token":
 				tokenCalls.Add(1)
-				_, _ = w.Write([]byte(`{"access_token":"lic-only-tok","expires_in":3600}`))
+				_, _ = w.Write([]byte(`{"access_token":"lic-only-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 			case "/v1alpha:fetchQuotaStatus":
 				v1AlphaQuotaCalls.Add(1)
 				w.WriteHeader(http.StatusInternalServerError)
@@ -2620,11 +2622,11 @@ func TestAntigravityQuotaAutoModeStandaloneFetchLicensesAndFallback(t *testing.T
 			switch r.URL.Path {
 			case "/token":
 				tokenCalls.Add(1)
-				_, _ = w.Write([]byte(`{"access_token":"lic-scope-tok","expires_in":3600}`))
+				_, _ = w.Write([]byte(`{"access_token":"lic-scope-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 			case "/v1alpha:fetchLicenses":
 				v1AlphaLicensesCalls.Add(1)
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`))
+				_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`))
 			case "/v1internal:retrieveUserQuotaSummary":
 				_, _ = w.Write([]byte(v1InternalQuotaBody))
 			case "/v1internal:loadCodeAssist":
@@ -3100,7 +3102,7 @@ func TestAntigravityQuotaDarkLaunchShadowConcurrencyCapNonBlocking(t *testing.T)
 				case "/v1internal:loadCodeAssist":
 					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(loadCodeAssistBody)), Request: r}, nil
 				case "/token":
-					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"shadow-tok","expires_in":3600}`)), Request: r}, nil
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"shadow-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)), Request: r}, nil
 				case "/v1alpha:fetchQuotaStatus":
 					cur := activeShadows.Add(1)
 					defer activeShadows.Add(-1)
@@ -3241,7 +3243,7 @@ func TestAntigravityQuotaDarkLaunchShadowConcurrentWaitAndStopRaceSafety(t *test
 			return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				switch r.URL.Path {
 				case "/token":
-					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"race-tok","expires_in":3600}`)), Request: r}, nil
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"race-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)), Request: r}, nil
 				case "/v1alpha:fetchQuotaStatus":
 					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(v1AlphaQuotaBody)), Request: r}, nil
 				default:
@@ -3313,7 +3315,7 @@ func TestAntigravityQuotaDarkLaunchShadowConcurrentWaitAndStopRaceSafety(t *test
 			return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				switch r.URL.Path {
 				case "/token":
-					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"stop-tok","expires_in":3600}`)), Request: r}, nil
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"stop-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)), Request: r}, nil
 				case "/v1alpha:fetchQuotaStatus":
 					blockedCalls.Add(1)
 					select {
@@ -3578,7 +3580,7 @@ func TestAntigravityQuotaShadowGETHasNoDeadlineAndCancelsOnStop(t *testing.T) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"access_token":"shadow-no-deadline-tok","expires_in":3600}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"shadow-no-deadline-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
 					Request:    r,
 				}, nil
 			case "/v1alpha:fetchQuotaStatus":
@@ -3668,4 +3670,1969 @@ func TestAntigravityQuotaShadowGETHasNoDeadlineAndCancelsOnStop(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for Stop() to drain in-flight shadow GET")
 	}
+}
+
+func TestCollectorAntigravityStrictSingleScopeAndExact1hCooldown(t *testing.T) {
+	if antigravityAICodeScopeCooldownPeriod != time.Hour {
+		t.Fatalf("antigravityAICodeScopeCooldownPeriod = %v, want 1h (3600s)", antigravityAICodeScopeCooldownPeriod)
+	}
+	const legacyQuotaBody = `{
+		"groups": [
+			{"displayName":"Gemini models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.8}]},
+			{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.6}]}
+		]
+	}`
+	const legacyCodeAssistBody = `{"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}`
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "missing_scope", body: `{"access_token":"aicode-tok","expires_in":3600}`},
+		{name: "multi_scope", body: `{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cloud-platform"}`},
+		{name: "wrong_scope", body: `{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}`},
+		{name: "zero_expires_in", body: `{"access_token":"aicode-tok","expires_in":0,"scope":"https://www.googleapis.com/auth/aicode"}`},
+		{name: "empty_access_token", body: `{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("USE_AICODE", "")
+			t.Setenv("AICODE_ENDPOINT_URL", "")
+			now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+
+			var tokenCalls, legacyQuotaCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/token":
+					tokenCalls.Add(1)
+					_, _ = w.Write([]byte(tc.body))
+				case "/v1internal:retrieveUserQuotaSummary":
+					legacyQuotaCalls.Add(1)
+					_, _ = w.Write([]byte(legacyQuotaBody))
+				case "/v1internal:loadCodeAssist":
+					_, _ = w.Write([]byte(legacyCodeAssistBody))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			collector := NewCollector(newCollectorTestRepository(t), Options{
+				Owner:                           "home-a",
+				Now:                             func() time.Time { return now },
+				AntigravityAICodeEndpointMode:   "v1alpha",
+				AntigravityOAuthTokenURL:        server.URL + "/token",
+				AntigravityAICodeQuotaStatusURL: server.URL + "/v1alpha:fetchQuotaStatus",
+				AntigravityAICodeLicensesURL:    server.URL + "/v1alpha:fetchLicenses",
+				AntigravityURLs:                 []string{server.URL + "/v1internal:retrieveUserQuotaSummary"},
+				AntigravityCodeAssistURL:        server.URL + "/v1internal:loadCodeAssist",
+			})
+			auth := &coreauth.Auth{
+				ID:       "ag-strict-quota-" + tc.name,
+				Provider: "antigravity",
+				Metadata: map[string]any{
+					"access_token":  "legacy-tok",
+					"refresh_token": "rt-" + tc.name,
+					"project_id":    "proj-1",
+				},
+			}
+			cacheKey := antigravityAICodeCacheKey(auth)
+			collector.storeAntigravityAICodeToken(cacheKey, "stale-tok", now.Add(time.Minute), now)
+
+			res, fail := collector.probeAntigravity(context.Background(), auth)
+			if fail != nil || len(res.windows) != 2 {
+				t.Fatalf("probeAntigravity() = (%+v, %+v), want clean v1internal fallback", res, fail)
+			}
+			if _, stillCached := collector.cachedAntigravityAICodeToken(cacheKey, now); stillCached {
+				t.Fatal("expected cached AICode token evicted on strict scope gate failure")
+			}
+			if tokenCalls.Load() != 1 || legacyQuotaCalls.Load() != 1 {
+				t.Fatalf("calls = token:%d legacy:%d, want 1/1", tokenCalls.Load(), legacyQuotaCalls.Load())
+			}
+
+			// At 59m59s: still in 1h cooldown -> must bypass /token.
+			now = now.Add(59*time.Minute + 59*time.Second)
+			res2, fail2 := collector.probeAntigravity(context.Background(), auth)
+			if fail2 != nil || len(res2.windows) != 2 || tokenCalls.Load() != 1 {
+				t.Fatalf("at 59m59s: res=%+v fail=%+v tokenCalls=%d, want bypassed /token", res2, fail2, tokenCalls.Load())
+			}
+
+			// At 60m00s: cooldown expired -> retries /token.
+			now = now.Add(time.Second)
+			res3, fail3 := collector.probeAntigravity(context.Background(), auth)
+			if fail3 != nil || len(res3.windows) != 2 || tokenCalls.Load() != 2 {
+				t.Fatalf("at 60m00s: res=%+v fail=%+v tokenCalls=%d, want retried /token", res3, fail3, tokenCalls.Load())
+			}
+		})
+	}
+}
+
+func TestCollectorAntigravityV1AlphaFourTierErrorsAndHub2360Classifications(t *testing.T) {
+	const legacyQuotaBody = `{
+		"groups": [
+			{"displayName":"Gemini models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.8}]},
+			{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.7}]}
+		]
+	}`
+	const legacyCodeAssistBody = `{"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}`
+
+	t.Run("LOCATION_NOT_ELIGIBLE and strict zero-ErrorInfo 403 PERMISSION_DENIED fall back cleanly without cooldown or ban", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{
+				name: "location_not_eligible",
+				body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}`,
+			},
+			{
+				name: "zero_errorinfo_403_permission_denied",
+				body: `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied"}}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("USE_AICODE", "")
+				t.Setenv("AICODE_ENDPOINT_URL", "")
+				now := time.Date(2026, 11, 29, 11, 0, 0, 0, time.UTC)
+
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/token":
+						_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
+					case "/v1alpha:fetchQuotaStatus":
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = w.Write([]byte(tc.body))
+					case "/v1internal:retrieveUserQuotaSummary":
+						_, _ = w.Write([]byte(legacyQuotaBody))
+					case "/v1internal:loadCodeAssist":
+						_, _ = w.Write([]byte(legacyCodeAssistBody))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer server.Close()
+
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					Owner:                           "home-a",
+					Now:                             func() time.Time { return now },
+					AntigravityAICodeEndpointMode:   "v1alpha",
+					AntigravityOAuthTokenURL:        server.URL + "/token",
+					AntigravityAICodeQuotaStatusURL: server.URL + "/v1alpha:fetchQuotaStatus",
+					AntigravityAICodeLicensesURL:    server.URL + "/v1alpha:fetchLicenses",
+					AntigravityURLs:                 []string{server.URL + "/v1internal:retrieveUserQuotaSummary"},
+					AntigravityCodeAssistURL:        server.URL + "/v1internal:loadCodeAssist",
+				})
+				auth := &coreauth.Auth{
+					ID:       "ag-fallback-" + tc.name,
+					Provider: "antigravity",
+					Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-" + tc.name, "project_id": "proj-1"},
+				}
+				res, fail := collector.probeAntigravity(context.Background(), auth)
+				if fail != nil || len(res.windows) != 2 || res.plan == nil || res.plan.Name != "Pro" {
+					t.Fatalf("probeAntigravity(%s) = (%+v, %+v), want clean v1internal fallback", tc.name, res, fail)
+				}
+				if collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+					t.Fatalf("%s must not enter scope cooldown", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("strict denials and Hub 2.36.0 billing/policy errors never fall back and classify cleanly", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			httpStatus    int
+			body          string
+			wantCode      string
+			wantRetryable bool
+			wantMsgSubstr string
+		}{
+			{
+				name:          "account_not_eligible_for_free_tier",
+				httpStatus:    http.StatusForbidden,
+				body:          `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER"}]}}`,
+				wantCode:      "ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER",
+				wantRetryable: false,
+			},
+			{
+				name:          "prepaid_balance_exhausted",
+				httpStatus:    http.StatusForbidden,
+				body:          `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PREPAID_BALANCE_EXHAUSTED"}]}}`,
+				wantCode:      "PREPAID_BALANCE_EXHAUSTED",
+				wantRetryable: false,
+			},
+			{
+				name:          "http_402_payment_required",
+				httpStatus:    http.StatusPaymentRequired,
+				body:          `{"error":{"code":402,"status":"FAILED_PRECONDITION","message":"payment required"}}`,
+				wantCode:      "UPSTREAM_PAYMENT_REQUIRED",
+				wantRetryable: false,
+			},
+			{
+				name:          "ai_policy_required_with_pa_id",
+				httpStatus:    http.StatusForbidden,
+				body:          `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":"pa-policy-42"}}]}}`,
+				wantCode:      "AI_POLICY_REQUIRED",
+				wantRetryable: false,
+				wantMsgSubstr: "pa-policy-42",
+			},
+			{
+				name:          "tos_violation_beats_location_and_scope_message",
+				httpStatus:    http.StatusForbidden,
+				body:          `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`,
+				wantCode:      "UPSTREAM_AUTH_REJECTED",
+				wantRetryable: true,
+			},
+			{
+				name:          "bare_403_without_status_does_not_fallback",
+				httpStatus:    http.StatusForbidden,
+				body:          `{"error":{"code":403}}`,
+				wantCode:      "UPSTREAM_AUTH_REJECTED",
+				wantRetryable: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("USE_AICODE", "")
+				t.Setenv("AICODE_ENDPOINT_URL", "")
+				now := time.Date(2026, 11, 29, 11, 30, 0, 0, time.UTC)
+
+				var legacyCalls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/token":
+						_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
+					case "/v1alpha:fetchQuotaStatus":
+						w.WriteHeader(tc.httpStatus)
+						_, _ = w.Write([]byte(tc.body))
+					case "/v1internal:retrieveUserQuotaSummary":
+						legacyCalls.Add(1)
+						_, _ = w.Write([]byte(legacyQuotaBody))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer server.Close()
+
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					Owner:                           "home-a",
+					Now:                             func() time.Time { return now },
+					AntigravityAICodeEndpointMode:   "v1alpha",
+					AntigravityOAuthTokenURL:        server.URL + "/token",
+					AntigravityAICodeQuotaStatusURL: server.URL + "/v1alpha:fetchQuotaStatus",
+					AntigravityAICodeLicensesURL:    server.URL + "/v1alpha:fetchLicenses",
+					AntigravityURLs:                 []string{server.URL + "/v1internal:retrieveUserQuotaSummary"},
+				})
+				auth := &coreauth.Auth{
+					ID:       "ag-strict-" + tc.name,
+					Provider: "antigravity",
+					Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-strict-" + tc.name, "project_id": "proj-1"},
+				}
+				_, fail := collector.probeAntigravity(context.Background(), auth)
+				if fail == nil || fail.code != tc.wantCode || fail.retryable != tc.wantRetryable {
+					t.Fatalf("probeAntigravity(%s) fail = %+v, want code=%q retryable=%v", tc.name, fail, tc.wantCode, tc.wantRetryable)
+				}
+				if tc.wantMsgSubstr != "" && !strings.Contains(fail.message, tc.wantMsgSubstr) {
+					t.Fatalf("fail.message = %q, want substring %q", fail.message, tc.wantMsgSubstr)
+				}
+				if legacyCalls.Load() != 0 {
+					t.Fatalf("strict denial fell back to v1internal (%d calls), want 0", legacyCalls.Load())
+				}
+				if collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+					t.Fatalf("strict denial entered scope cooldown unexpectedly")
+				}
+			})
+		}
+	})
+}
+
+func TestCollectorAntigravityV1AlphaRequiredQuotaSummaryAndLicensesUserTier(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+	// fetchQuotaStatus rejects {"groups":[{}]} and {} when quotaSummary is absent and there are no business buckets.
+	for _, body := range []string{`{"groups":[{}]}`, `{}`, `{"groups":[{"buckets":[]}]}`} {
+		if _, errParse := parseAntigravityV1AlphaQuotaStatusForEndpoint([]byte(body), now, false); errParse == nil {
+			t.Fatalf("parseAntigravityV1AlphaQuotaStatusForEndpoint(%s) = nil error, want missing quotaSummary error", body)
+		}
+	}
+
+	// fetchLicenses rejects missing/null/empty licenses and missing/empty/boolean-false userTier
+	// via errAntigravityInvalidLicensesUserTier so callers fall back cleanly to loadCodeAssist.
+	for _, body := range []string{`{}`, `{"licenses":null}`, `{"licenses":[]}`, `{"licenses":[{}]}`, `{"licenses":[{"userTier":false}]}`, `{"licenses":[{"userTier":""}]}`} {
+		if _, errPlan := parseAntigravityAICodeLicensesPlan([]byte(body)); !errors.Is(errPlan, errAntigravityInvalidLicensesUserTier) {
+			t.Fatalf("parseAntigravityAICodeLicensesPlan(%s) error = %v, want errAntigravityInvalidLicensesUserTier", body, errPlan)
+		}
+	}
+	// Non-array malformed licenses value still returns a parse error (not clean fallback sentinel).
+	if _, errBad := parseAntigravityAICodeLicensesPlan([]byte(`{"licenses":"bad"}`)); errBad == nil || errors.Is(errBad, errAntigravityInvalidLicensesUserTier) {
+		t.Fatalf("parseAntigravityAICodeLicensesPlan(non-array) = %v, want non-fallback parse error", errBad)
+	}
+
+	// End-to-end: fetchQuotaStatus returning {"groups":[{}]} falls back cleanly to v1internal.
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	const legacyQuotaBody = `{
+		"groups": [
+			{"displayName":"Gemini models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9}]},
+			{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.8}]}
+		]
+	}`
+	const legacyAssistBody = `{"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}`
+
+	var legacyQuotaCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_, _ = w.Write([]byte(`{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
+		case "/v1alpha:fetchQuotaStatus":
+			_, _ = w.Write([]byte(`{"groups":[{}]}`))
+		case "/v1internal:retrieveUserQuotaSummary":
+			legacyQuotaCalls.Add(1)
+			_, _ = w.Write([]byte(legacyQuotaBody))
+		case "/v1internal:loadCodeAssist":
+			_, _ = w.Write([]byte(legacyAssistBody))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	collector := NewCollector(newCollectorTestRepository(t), Options{
+		Owner:                           "home-a",
+		Now:                             func() time.Time { return now },
+		AntigravityAICodeEndpointMode:   "v1alpha",
+		AntigravityOAuthTokenURL:        srv.URL + "/token",
+		AntigravityAICodeQuotaStatusURL: srv.URL + "/v1alpha:fetchQuotaStatus",
+		AntigravityAICodeLicensesURL:    srv.URL + "/v1alpha:fetchLicenses",
+		AntigravityURLs:                 []string{srv.URL + "/v1internal:retrieveUserQuotaSummary"},
+		AntigravityCodeAssistURL:        srv.URL + "/v1internal:loadCodeAssist",
+	})
+	res, fail := collector.probeAntigravity(context.Background(), &coreauth.Auth{
+		ID:       "ag-missing-summary",
+		Provider: "antigravity",
+		Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-ms", "project_id": "proj-1"},
+	})
+	if fail != nil || len(res.windows) != 2 || legacyQuotaCalls.Load() != 1 {
+		t.Fatalf("missing quotaSummary fallback = (%+v, %+v) legacyCalls=%d, want clean v1internal fallback", res, fail, legacyQuotaCalls.Load())
+	}
+}
+
+func TestCollectorAntigravityLoadCodeAssistTwoPassPaidTierAndUserProjectOmission(t *testing.T) {
+	const v1InternalQuotaBody = `{
+		"groups": [
+			{"displayName":"Gemini models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.8}]},
+			{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.7}]}
+		]
+	}`
+
+	t.Run("pass 1 without paidTier triggers pass 2 with cloudaicompanionProject and resolves paidTier", func(t *testing.T) {
+		var passBodies []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1internal:retrieveUserQuotaSummary":
+				_, _ = w.Write([]byte(v1InternalQuotaBody))
+			case "/v1internal:loadCodeAssist":
+				raw, _ := io.ReadAll(r.Body)
+				body := string(raw)
+				passBodies = append(passBodies, body)
+				if len(passBodies) == 1 {
+					_, _ = w.Write([]byte(`{"cloudaicompanionProject":"proj-two-pass","currentTier":{"id":"free-tier","name":"Free"}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"cloudaicompanionProject":"proj-two-pass","currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-ultra-tier","name":"Google AI Ultra"}}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		collector := NewCollector(newCollectorTestRepository(t), Options{
+			Owner:                         "home-a",
+			Now:                           func() time.Time { return time.Date(2026, 11, 29, 13, 0, 0, 0, time.UTC) },
+			AntigravityAICodeEndpointMode: "v1internal",
+			AntigravityURLs:               []string{srv.URL + "/v1internal:retrieveUserQuotaSummary"},
+			AntigravityCodeAssistURL:      srv.URL + "/v1internal:loadCodeAssist",
+		})
+		res, fail := collector.probeAntigravity(context.Background(), &coreauth.Auth{
+			ID:       "ag-2pass-paid",
+			Provider: "antigravity",
+			Metadata: map[string]any{"access_token": "tok-1", "project_id": "proj-two-pass"},
+		})
+		if fail != nil || res.plan == nil || res.plan.Name != "Ultra" || !res.plan.Premium {
+			t.Fatalf("2-pass loadCodeAssist = (%+v, %+v), want Ultra plan", res, fail)
+		}
+		if len(passBodies) != 2 || !strings.Contains(passBodies[1], `"cloudaicompanionProject":"proj-two-pass"`) {
+			t.Fatalf("passBodies = %v, want 2 passes with cloudaicompanionProject on pass 2", passBodies)
+		}
+	})
+
+	t.Run("X-Goog-User-Project omitted for PAYGO, enterprise cloudcode-pa, and non-AICode Google hosts", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			authMode string
+			url      string
+			wantOmit bool
+		}{
+			{name: "paygo_omits", authMode: "business_agent_platform_paygo", url: "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus", wantOmit: true},
+			{name: "enterprise_keeps_businessaicode", authMode: "business_licensed_enterprise", url: "https://businessaicode.googleapis.com/v1alpha:fetchQuotaStatus", wantOmit: false},
+			{name: "enterprise_omits_cloudcode_pa", authMode: "business_licensed_enterprise", url: "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary", wantOmit: true},
+			{name: "consumer_omits_businessaicode", authMode: "", url: "https://businessaicode.googleapis.com/v1alpha:fetchQuotaStatus", wantOmit: true},
+			{name: "consumer_omits_rep", authMode: "", url: "https://us-central1.rep.googleapis.com/v1alpha:fetchQuotaStatus", wantOmit: true},
+			{name: "consumer_keeps_aicode", authMode: "", url: "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus", wantOmit: false},
+		} {
+			if got := shouldOmitAntigravityUserProjectHeader(tc.authMode, tc.url); got != tc.wantOmit {
+				t.Fatalf("%s: shouldOmitAntigravityUserProjectHeader(%q, %q) = %v, want %v", tc.name, tc.authMode, tc.url, got, tc.wantOmit)
+			}
+		}
+	})
+}
+
+func TestAntigravityReviewFindingsQuotaRegressions(t *testing.T) {
+	t.Run("Finding 1: pinned in-flight guard discards late token and cooldown uses exact failure time", func(t *testing.T) {
+		var mu sync.Mutex
+		now := time.Date(2026, 11, 29, 15, 0, 0, 0, time.UTC)
+		getNow := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			mu.Lock()
+			now = now.Add(d)
+			mu.Unlock()
+		}
+
+		// Part A: concurrent cooldown armed mid-flight discards late token.
+		started := make(chan struct{})
+		release := make(chan struct{})
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"late-q-tok","expires_in":3600,"scope":%q}`, antigravityAICodeScope)
+		}))
+		defer tokenSrv.Close()
+
+		collector := NewCollector(newCollectorTestRepository(t), Options{
+			Now:                      getNow,
+			AntigravityOAuthTokenURL: tokenSrv.URL,
+		})
+		auth := &coreauth.Auth{
+			ID:       "ag-q-inflight",
+			Provider: "antigravity",
+			Metadata: map[string]any{"refresh_token": "rt-q-inflight"},
+		}
+		key := antigravityAICodeCacheKey(auth)
+
+		type tokOut struct {
+			tok          string
+			err          *probeError
+			scopeMissing bool
+		}
+		doneCh := make(chan tokOut, 1)
+		go func() {
+			tok, errTok, scopeMissing := collector.ensureAntigravityAICodeAccessToken(context.Background(), auth)
+			doneCh <- tokOut{tok: tok, err: errTok, scopeMissing: scopeMissing}
+		}()
+
+		<-started
+		// Simulate another component (e.g. internal/home) arming shared cooldown mid-flight.
+		antigravityauth.DefaultAICodeCooldown().MarkScopeMissing(key, getNow().Add(5*time.Second))
+		close(release)
+
+		res := <-doneCh
+		if !res.scopeMissing || res.tok != "" || res.err != nil {
+			t.Fatalf("in-flight ensureAntigravityAICodeAccessToken = (%q, %+v, %v), want scopeMissing=true with empty token", res.tok, res.err, res.scopeMissing)
+		}
+		if _, cached := collector.cachedAntigravityAICodeToken(key, getNow().Add(6*time.Second)); cached {
+			t.Fatal("late token must NOT be cached after mid-flight cooldown")
+		}
+
+		// Part B: cooldown expiration uses failure time (NOT request start time).
+		slowFailSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Advance simulated clock by 10m during slow /token exchange.
+			advance(10 * time.Minute)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_scope"}`))
+		}))
+		defer slowFailSrv.Close()
+
+		collector2 := NewCollector(newCollectorTestRepository(t), Options{
+			Now:                      getNow,
+			AntigravityOAuthTokenURL: slowFailSrv.URL,
+		})
+		auth2 := &coreauth.Auth{
+			ID:       "ag-q-failtime",
+			Provider: "antigravity",
+			Metadata: map[string]any{"refresh_token": "rt-q-failtime"},
+		}
+		startAt := getNow()
+		_, _, scopeMissing := collector2.ensureAntigravityAICodeAccessToken(context.Background(), auth2)
+		if !scopeMissing {
+			t.Fatal("expected scopeMissing on invalid_scope")
+		}
+		key2 := antigravityAICodeCacheKey(auth2)
+		// At startAt + 1h + 5m (55m after failureTime), cooldown MUST still be active.
+		if !collector2.isAntigravityAICodeInScopeCooldown(key2, startAt.Add(time.Hour+5*time.Minute)) {
+			t.Fatal("cooldown expired early: used request start time instead of failure time")
+		}
+		// At startAt + 1h + 10m (exact failureTime + 1h), cooldown expires.
+		if collector2.isAntigravityAICodeInScopeCooldown(key2, startAt.Add(time.Hour+10*time.Minute)) {
+			t.Fatal("cooldown should have expired at failureTime + 1h")
+		}
+	})
+
+	t.Run("Finding 4: HTTP 429 carrying hard-billing or strict denial reason NEVER degrades to UPSTREAM_RATE_LIMITED", func(t *testing.T) {
+		for _, reason := range []string{
+			"USER_SPEND_CAP_EXCEEDED",
+			"PROJECT_SPEND_CAP_EXHAUSTED",
+			"INSUFFICIENT_G1_CREDITS_BALANCE",
+			"INSUFFICIENT_CREDITS",
+			"CREDITS_EXHAUSTED",
+			"FREE_TIER_LIMIT_EXCEEDED",
+			"FREE_TIER_LIMIT_EXHAUSTED",
+			"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED",
+			"BILLING_ACCOUNT_SPEND_CAP_EXCEEDED",
+			"BILLING_ACCOUNT_SPEND_CAP_EXHAUSTED",
+			"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
+			"GEMINI_ENTERPRISE_USER_QUOTA_EXCEEDED",
+			"PREPAID_BALANCE_EXHAUSTED",
+			"TOS_VIOLATION",
+			"ACCOUNT_SUSPENDED",
+			"USER_DISABLED",
+			"PROJECT_DISABLED",
+		} {
+			body := fmt.Sprintf(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":%q}]}}`, reason)
+			action, errProbe, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusTooManyRequests, []byte(body), http.Header{}, quotaHTTPProbeError(http.StatusTooManyRequests, "req-429"))
+			if action != antigravityV1AlphaActionError || errProbe == nil {
+				t.Fatalf("reason=%s: got action=%v err=%+v, want ActionError", reason, action, errProbe)
+			}
+			if errProbe.code == "UPSTREAM_RATE_LIMITED" || errProbe.retryable {
+				t.Fatalf("reason=%s on HTTP 429 degraded to retryable rate limit: %+v", reason, errProbe)
+			}
+		}
+	})
+
+	t.Run("Finding 5: strict 06 §19.3 rejects HTTP 200 in-band PERMISSION_DENIED and accepts HTTP 403 with DebugInfo reason", func(t *testing.T) {
+		inBandBody := []byte(`{"error":{"code":7,"status":"PERMISSION_DENIED","message":"denied"}}`)
+		rpcInBand, okInBand := parseAntigravityGoogleRPCError(inBandBody)
+		if !okInBand {
+			t.Fatal("expected in-band RPC error to parse")
+		}
+		if action, _, _ := classifyAntigravityV1AlphaRPCFailure(rpcInBand, http.Header{}); action == antigravityV1AlphaActionCleanFallback {
+			t.Fatal("HTTP 200 in-band PERMISSION_DENIED must NOT trigger zero-ErrorInfo 403 clean fallback")
+		}
+
+		debugBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.DebugInfo","reason":"backend_acl"}]}}`)
+		rpcDebug, okDebug := parseAntigravityGoogleRPCError(debugBody)
+		if !okDebug || rpcDebug.hasErrorInfo {
+			t.Fatalf("DebugInfo wrongly marked hasErrorInfo=true: %+v", rpcDebug)
+		}
+		if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, debugBody, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action != antigravityV1AlphaActionCleanFallback {
+			t.Fatalf("HTTP 403 with DebugInfo classified as %v, want CleanFallback", action)
+		}
+
+		// String {"error":"PERMISSION_DENIED"} lacks an explicit JSON object error.status string field
+		// and MUST NOT trigger clean §19.3 fallback.
+		strErrBody := []byte(`{"error":"PERMISSION_DENIED"}`)
+		rpcStr, okStr := parseAntigravityGoogleRPCError(strErrBody)
+		if !okStr || rpcStr.hasExplicitStatusField {
+			t.Fatalf("string error body parsed as (%+v, %v), want ok=true hasExplicitStatusField=false", rpcStr, okStr)
+		}
+		if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, strErrBody, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action == antigravityV1AlphaActionCleanFallback {
+			t.Fatal(`HTTP 403 with string {"error":"PERMISSION_DENIED"} must NOT trigger clean §19.3 fallback`)
+		}
+
+		nonStrStatusBody := []byte(`{"error":{"code":403,"status":123}}`)
+		rpcNonStr, okNonStr := parseAntigravityGoogleRPCError(nonStrStatusBody)
+		if !okNonStr || rpcNonStr.hasExplicitStatusField {
+			t.Fatalf("non-string status parsed as (%+v, %v), want hasExplicitStatusField=false", rpcNonStr, okNonStr)
+		}
+		if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, nonStrStatusBody, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action == antigravityV1AlphaActionCleanFallback {
+			t.Fatal("HTTP 403 with non-string error.status must NOT trigger clean §19.3 fallback")
+		}
+
+		// Round-3 Finding 4: §19.3 zero-ErrorInfo HTTP 403 fallback requires exact raw
+		// string "PERMISSION_DENIED" with no whitespace trimming and no case folding.
+		for _, rawStatus := range []string{" permission_denied ", "permission_denied", " PERMISSION_DENIED "} {
+			body := []byte(fmt.Sprintf(`{"error":{"code":403,"status":%q,"message":"denied"}}`, rawStatus))
+			rpcErr, okRPC := parseAntigravityGoogleRPCError(body)
+			if !okRPC || rpcErr.rawStatusField != rawStatus {
+				t.Fatalf("rawStatus=%q parsed as (%+v, %v), want ok=true rawStatusField=%q", rawStatus, rpcErr, okRPC, rawStatus)
+			}
+			if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, body, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action == antigravityV1AlphaActionCleanFallback {
+				t.Fatalf("HTTP 403 with non-exact status %q must NOT trigger clean §19.3 fallback", rawStatus)
+			}
+		}
+	})
+
+	t.Run("Finding 6: quota pass-2 LoadCodeAssist 401/403 propagates error and never overwrites known paidTier", func(t *testing.T) {
+		for _, pass2Status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+			t.Run(fmt.Sprintf("pass2_%d", pass2Status), func(t *testing.T) {
+				var pass atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1internal:retrieveUserQuotaSummary":
+						_, _ = w.Write([]byte(`{"groups":[{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9}]},{"buckets":[{"bucketId":"3p-weekly","remainingFraction":0.8}]}]}`))
+					case "/v1internal:loadCodeAssist":
+						if pass.Add(1) == 1 {
+							_, _ = w.Write([]byte(`{"cloudaicompanionProject":"proj-p2-err","currentTier":{"id":"free-tier","name":"Free"}}`))
+							return
+						}
+						w.WriteHeader(pass2Status)
+						_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied"}}`))
+					}
+				}))
+				defer srv.Close()
+
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					AntigravityAICodeEndpointMode: "v1internal",
+					AntigravityURLs:               []string{srv.URL + "/v1internal:retrieveUserQuotaSummary"},
+					AntigravityCodeAssistURL:      srv.URL + "/v1internal:loadCodeAssist",
+				})
+				res, fail := collector.probeAntigravity(context.Background(), &coreauth.Auth{
+					ID:       fmt.Sprintf("ag-p2-%d", pass2Status),
+					Provider: "antigravity",
+					Metadata: map[string]any{"access_token": "tok-p2", "project_id": "proj-p2-err"},
+				})
+				if fail != nil {
+					t.Fatalf("unexpected fatal probe error: %+v", fail)
+				}
+				if !res.partial || res.collectionError == nil || res.collectionError.Code != "UPSTREAM_AUTH_REJECTED" {
+					t.Fatalf("expected partial UPSTREAM_AUTH_REJECTED on pass-2 %d, got partial=%v err=%+v", pass2Status, res.partial, res.collectionError)
+				}
+				if res.replacePlan || res.plan != nil {
+					t.Fatalf("pass-2 %d must NOT replace known paidTier with pass-1 free tier: replacePlan=%v plan=%+v", pass2Status, res.replacePlan, res.plan)
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 7: v1internal non-2xx preserves AI_POLICY_REQUIRED(pa_id), 402, PREPAID_BALANCE_EXHAUSTED, ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER and stops endpoint loop", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			status     int
+			body       string
+			wantCode   string
+			wantSubstr string
+		}{
+			{
+				name:       "403_ai_policy_required_with_pa_id",
+				status:     http.StatusForbidden,
+				body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":"PA-V1INT-42"}}]}}`,
+				wantCode:   "AI_POLICY_REQUIRED",
+				wantSubstr: "pa_id=PA-V1INT-42",
+			},
+			{
+				name:     "402_payment_required",
+				status:   http.StatusPaymentRequired,
+				body:     `{"error":{"code":402,"message":"payment required"}}`,
+				wantCode: "UPSTREAM_PAYMENT_REQUIRED",
+			},
+			{
+				name:     "403_prepaid_balance_exhausted",
+				status:   http.StatusForbidden,
+				body:     `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PREPAID_BALANCE_EXHAUSTED"}]}}`,
+				wantCode: "PREPAID_BALANCE_EXHAUSTED",
+			},
+			{
+				name:     "403_free_tier_ineligible",
+				status:   http.StatusForbidden,
+				body:     `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER"}]}}`,
+				wantCode: "ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var ep1Calls, ep2Calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/ep1" {
+						ep1Calls.Add(1)
+						w.WriteHeader(tc.status)
+						_, _ = w.Write([]byte(tc.body))
+						return
+					}
+					ep2Calls.Add(1)
+					_, _ = w.Write([]byte(`{"groups":[{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9}]},{"buckets":[{"bucketId":"3p-weekly","remainingFraction":0.8}]}]}`))
+				}))
+				defer srv.Close()
+
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					AntigravityAICodeEndpointMode: "v1internal",
+					AntigravityURLs:               []string{srv.URL + "/ep1", srv.URL + "/ep2"},
+				})
+				_, fail := collector.probeAntigravity(context.Background(), &coreauth.Auth{
+					ID:       "ag-v1int-" + tc.name,
+					Provider: "antigravity",
+					Metadata: map[string]any{"access_token": "tok-v1int", "project_id": "proj-1"},
+				})
+				if fail == nil || fail.code != tc.wantCode || fail.retryable {
+					t.Fatalf("failure = %+v, want non-retryable code %s", fail, tc.wantCode)
+				}
+				if tc.wantSubstr != "" && !strings.Contains(fail.message, tc.wantSubstr) {
+					t.Fatalf("failure.message = %q, want substring %q", fail.message, tc.wantSubstr)
+				}
+				if ep1Calls.Load() != 1 || ep2Calls.Load() != 0 {
+					t.Fatalf("ep1Calls=%d ep2Calls=%d, want (1, 0) to stop endpoint loop immediately", ep1Calls.Load(), ep2Calls.Load())
+				}
+			})
+		}
+
+		// Round-2 Finding 2A: HTTP 503 carrying TOS_VIOLATION MUST stop immediately on endpoint 1
+		// with 0 calls to endpoint 2 (never degraded to retryable UPSTREAM_UNAVAILABLE).
+		t.Run("503_tos_violation_stops_immediately_zero_calls_to_ep2", func(t *testing.T) {
+			var ep1Calls, ep2Calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ep1" {
+					ep1Calls.Add(1)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`))
+					return
+				}
+				ep2Calls.Add(1)
+				_, _ = w.Write([]byte(`{"groups":[{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9}]},{"buckets":[{"bucketId":"3p-weekly","remainingFraction":0.8}]}]}`))
+			}))
+			defer srv.Close()
+
+			collector := NewCollector(newCollectorTestRepository(t), Options{
+				AntigravityAICodeEndpointMode: "v1internal",
+				AntigravityURLs:               []string{srv.URL + "/ep1", srv.URL + "/ep2"},
+			})
+			t.Cleanup(collector.Stop)
+			_, fail := collector.probeAntigravity(context.Background(), &coreauth.Auth{
+				ID:       "ag-v1int-503-tos",
+				Provider: "antigravity",
+				Metadata: map[string]any{"access_token": "tok-v1int", "project_id": "proj-1"},
+			})
+			if fail == nil || fail.code != "UPSTREAM_AUTH_REJECTED" || fail.retryable {
+				t.Fatalf("failure = %+v, want non-retryable UPSTREAM_AUTH_REJECTED", fail)
+			}
+			if ep1Calls.Load() != 1 || ep2Calls.Load() != 0 {
+				t.Fatalf("ep1Calls=%d ep2Calls=%d, want (1, 0) to stop endpoint loop immediately", ep1Calls.Load(), ep2Calls.Load())
+			}
+		})
+
+		// Round-2 Finding 2B: ordinary HTTP 404 on endpoint 1 MUST NOT stop the endpoint loop
+		// and MUST fall back cleanly to endpoint 2 and succeed.
+		t.Run("ordinary_404_on_ep1_falls_back_cleanly_to_ep2", func(t *testing.T) {
+			var ep1Calls, ep2Calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/ep1":
+					ep1Calls.Add(1)
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":{"code":404,"status":"NOT_FOUND","message":"not found"}}`))
+				case "/ep2":
+					ep2Calls.Add(1)
+					_, _ = w.Write([]byte(`{"groups":[{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9}]},{"buckets":[{"bucketId":"3p-weekly","remainingFraction":0.8}]}]}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			collector := NewCollector(newCollectorTestRepository(t), Options{
+				AntigravityAICodeEndpointMode: "v1internal",
+				AntigravityURLs:               []string{srv.URL + "/ep1", srv.URL + "/ep2"},
+			})
+			t.Cleanup(collector.Stop)
+			res, fail := collector.probeAntigravity(context.Background(), &coreauth.Auth{
+				ID:       "ag-v1int-404-fallback",
+				Provider: "antigravity",
+				Metadata: map[string]any{"access_token": "tok-v1int", "project_id": "proj-1"},
+			})
+			if fail != nil || len(res.windows) != 2 {
+				t.Fatalf("ordinary 404 fallback = (%+v, %+v), want 2 windows with nil error", res, fail)
+			}
+			if ep1Calls.Load() != 1 || ep2Calls.Load() != 1 {
+				t.Fatalf("ep1Calls=%d ep2Calls=%d, want (1, 1) for clean fallback", ep1Calls.Load(), ep2Calls.Load())
+			}
+		})
+	})
+
+	t.Run("Finding 4 (Round 2): quota cached AICode token rejects stale cooldown generation independently of eviction hook", func(t *testing.T) {
+		reg := antigravityauth.NewAICodeCooldownRegistry(16)
+		now := time.Date(2026, 11, 30, 11, 0, 0, 0, time.UTC)
+		collector := NewCollector(newCollectorTestRepository(t), Options{
+			Now:                       func() time.Time { return now },
+			AntigravityAICodeCooldown: reg,
+		})
+		t.Cleanup(collector.Stop)
+
+		key := antigravityauth.AICodeGrantKey("ag-q-gen", "rt-q-gen", "")
+		gen0 := reg.Generation(key)
+		collector.storeAntigravityAICodeTokenWithGeneration(key, "tok-2h-pre", now.Add(2*time.Hour), now, gen0)
+
+		// Arm cooldown (bumps generation AND triggers eviction hook).
+		reg.MarkScopeMissing(key, now)
+		// Re-insert the stale-generation entry directly to verify cache-read generation check too.
+		collector.storeAntigravityAICodeTokenWithGeneration(key, "tok-2h-pre", now.Add(2*time.Hour), now, gen0)
+
+		// After 61m (past 1h cooldown, before 2h token expiry), stale generation MUST be rejected.
+		if tok, ok := collector.cachedAntigravityAICodeToken(key, now.Add(61*time.Minute)); ok || tok != "" {
+			t.Fatalf("cachedAntigravityAICodeToken returned pre-cooldown token %q after generation mismatch", tok)
+		}
+	})
+
+	t.Run("Finding 9: fetchLicenses missing/invalid userTier falls back cleanly to loadCodeAssist", func(t *testing.T) {
+		for _, badBody := range []string{`{}`, `{"licenses":null}`, `{"licenses":[]}`, `{"licenses":[{"userTier":false}]}`} {
+			var loadCodeAssistCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/token":
+					_, _ = fmt.Fprintf(w, `{"access_token":"aicode-tok","expires_in":3600,"scope":%q}`, antigravityAICodeScope)
+				case antigravityAICodeQuotaStatusPath:
+					_, _ = w.Write([]byte(`{"quotaSummary":{"groups":[{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9}]},{"buckets":[{"bucketId":"3p-weekly","remainingFraction":0.8}]}]}}`))
+				case antigravityAICodeLicensesPath:
+					_, _ = w.Write([]byte(badBody))
+				case "/v1internal:loadCodeAssist":
+					loadCodeAssistCalls.Add(1)
+					_, _ = w.Write([]byte(`{"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}`))
+				}
+			}))
+			defer srv.Close()
+
+			collector := NewCollector(newCollectorTestRepository(t), Options{
+				AntigravityAICodeEndpointMode:   "v1alpha",
+				AntigravityOAuthTokenURL:        srv.URL + "/token",
+				AntigravityAICodeQuotaStatusURL: srv.URL + antigravityAICodeQuotaStatusPath,
+				AntigravityAICodeLicensesURL:    srv.URL + antigravityAICodeLicensesPath,
+				AntigravityCodeAssistURL:        srv.URL + "/v1internal:loadCodeAssist",
+			})
+			res, fail := collector.probeAntigravity(context.Background(), &coreauth.Auth{
+				ID:       "ag-lic-fallback",
+				Provider: "antigravity",
+				Metadata: map[string]any{"access_token": "tok-1", "refresh_token": "rt-lic-fb-clean", "project_id": "proj-1"},
+			})
+			if fail != nil || res.partial || res.collectionError != nil {
+				t.Fatalf("badBody=%s: expected clean fallback without partial error, got res=%+v fail=%+v", badBody, res, fail)
+			}
+			if res.plan == nil || res.plan.Name != "Pro" || loadCodeAssistCalls.Load() != 1 {
+				t.Fatalf("badBody=%s: plan=%+v loadCodeAssistCalls=%d, want Pro via loadCodeAssist", badBody, res.plan, loadCodeAssistCalls.Load())
+			}
+		}
+	})
+
+	t.Run("Finding 11 & 12: trailing DNS dot X-Goog-User-Project and Hub 2.36.0 CL 1031268331 default UA", func(t *testing.T) {
+		if !shouldOmitAntigravityUserProjectHeader("", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
+			t.Fatal("consumer must omit X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
+		}
+		if shouldOmitAntigravityUserProjectHeader("business_licensed_enterprise", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
+			t.Fatal("enterprise must keep X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
+		}
+		ua := antigravityauth.RequestUserAgent("")
+		if !strings.Contains(ua, "antigravity/hub/2.36.0") || !strings.Contains(ua, "cl=1031268331") {
+			t.Fatalf("default UA = %q, want Hub 2.36.0 + cl=1031268331", ua)
+		}
+	})
+}
+
+func TestCollectorAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
+	const legacyQuotaBody = `{
+		"groups": [
+			{"displayName":"Gemini models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.8}]},
+			{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.7}]}
+		]
+	}`
+	const legacyCodeAssistBody = `{"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}`
+
+	t.Run("HTTP 403 with non-scope ErrorInfo and scope message text does not trigger scope cooldown", func(t *testing.T) {
+		otherReasonBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Request had insufficient scopes: ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"OTHER_REASON"}]}}`)
+		rpcOther, hasOther := parseAntigravityGoogleRPCError(otherReasonBody)
+		if !hasOther || !rpcOther.hasErrorInfo || rpcOther.isScopeInsufficient {
+			t.Fatalf("parseAntigravityGoogleRPCError(OTHER_REASON) = (%+v, %v), want hasErrorInfo=true isScopeInsufficient=false", rpcOther, hasOther)
+		}
+		if isAntigravityAICodeScopeError(http.StatusForbidden, otherReasonBody) {
+			t.Fatal("isAntigravityAICodeScopeError(403, OTHER_REASON + scope message) = true, want false")
+		}
+		if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, otherReasonBody, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action != antigravityV1AlphaActionError {
+			t.Fatalf("classifyAntigravityV1AlphaProbeFailure(OTHER_REASON + scope message) = %v, want ActionError (no cooldown)", action)
+		}
+
+		locReasonBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}`)
+		rpcLoc, hasLoc := parseAntigravityGoogleRPCError(locReasonBody)
+		if !hasLoc || !rpcLoc.hasErrorInfo || rpcLoc.isScopeInsufficient || !rpcLoc.hasLocationNotElig {
+			t.Fatalf("parseAntigravityGoogleRPCError(LOCATION_NOT_ELIGIBLE) = (%+v, %v), want hasErrorInfo=true isScopeInsufficient=false hasLocationNotElig=true", rpcLoc, hasLoc)
+		}
+		if action, _, detectedLoc := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, locReasonBody, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action != antigravityV1AlphaActionCleanFallback || detectedLoc != "CN" {
+			t.Fatalf("classifyAntigravityV1AlphaProbeFailure(LOCATION_NOT_ELIGIBLE + scope message) = (%v, %q), want (CleanFallback, CN)", action, detectedLoc)
+		}
+
+		// Positive controls: zero-ErrorInfo scope message and explicit scope ErrorInfo still trigger scope cooldown.
+		zeroErrorInfoScopeBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`)
+		if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, zeroErrorInfoScopeBody, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action != antigravityV1AlphaActionScopeCooldown {
+			t.Fatalf("classifyAntigravityV1AlphaProbeFailure(zero-ErrorInfo scope message) = %v, want ScopeCooldown", action)
+		}
+		mixedScopeErrorInfoBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"OTHER_REASON"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`)
+		if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, mixedScopeErrorInfoBody, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action != antigravityV1AlphaActionScopeCooldown {
+			t.Fatalf("classifyAntigravityV1AlphaProbeFailure(OTHER_REASON + ACCESS_TOKEN_SCOPE_INSUFFICIENT) = %v, want ScopeCooldown", action)
+		}
+
+		// End-to-end collector probe: HTTP 403 OTHER_REASON + scope message must NOT set 1h scope cooldown.
+		t.Setenv("USE_AICODE", "")
+		t.Setenv("AICODE_ENDPOINT_URL", "")
+		now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+		var legacyCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/token":
+				_, _ = fmt.Fprintf(w, `{"access_token":"aicode-tok","expires_in":3600,"scope":%q}`, antigravityAICodeScope)
+			case "/v1alpha:fetchQuotaStatus":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write(otherReasonBody)
+			case "/v1internal:retrieveUserQuotaSummary":
+				legacyCalls.Add(1)
+				_, _ = w.Write([]byte(legacyQuotaBody))
+			case "/v1internal:loadCodeAssist":
+				_, _ = w.Write([]byte(legacyCodeAssistBody))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		reg := antigravityauth.NewAICodeCooldownRegistry(16)
+		collector := NewCollector(newCollectorTestRepository(t), Options{
+			Owner:                           "home-a",
+			Now:                             func() time.Time { return now },
+			AntigravityAICodeCooldown:       reg,
+			AntigravityAICodeEndpointMode:   "v1alpha",
+			AntigravityOAuthTokenURL:        srv.URL + "/token",
+			AntigravityAICodeQuotaStatusURL: srv.URL + "/v1alpha:fetchQuotaStatus",
+			AntigravityAICodeLicensesURL:    srv.URL + "/v1alpha:fetchLicenses",
+			AntigravityURLs:                 []string{srv.URL + "/v1internal:retrieveUserQuotaSummary"},
+			AntigravityCodeAssistURL:        srv.URL + "/v1internal:loadCodeAssist",
+		})
+		t.Cleanup(collector.Stop)
+
+		auth := &coreauth.Auth{
+			ID:       "ag-other-reason-scope-msg",
+			Provider: "antigravity",
+			Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-other-reason-scope-msg", "project_id": "proj-1"},
+		}
+		_, fail := collector.probeAntigravity(context.Background(), auth)
+		if fail == nil {
+			t.Fatal("probeAntigravity(403 OTHER_REASON + scope message) succeeded unexpectedly, want error without fallback")
+		}
+		if legacyCalls.Load() != 0 {
+			t.Fatalf("legacyCalls = %d, want 0", legacyCalls.Load())
+		}
+		if collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+			t.Fatal("HTTP 403 with non-scope ErrorInfo (OTHER_REASON) unexpectedly triggered 1h scope cooldown")
+		}
+	})
+
+	t.Run("token exchange scope cooldown triggers only on HTTP 400/403 and never on HTTP 500/5xx", func(t *testing.T) {
+		now := time.Date(2026, 11, 30, 12, 30, 0, 0, time.UTC)
+
+		nonCooldownCases := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{
+				name:   "http_500_invalid_scope",
+				status: http.StatusInternalServerError,
+				body:   `{"error":"invalid_scope","error_description":"transient server error"}`,
+			},
+			{
+				name:   "http_500_scope_insufficient_string",
+				status: http.StatusInternalServerError,
+				body:   `{"error":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}`,
+			},
+			{
+				name:   "http_500_rpc_scope_insufficient_errorinfo",
+				status: http.StatusInternalServerError,
+				body:   `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+			},
+			{
+				name:   "http_503_invalid_scope",
+				status: http.StatusServiceUnavailable,
+				body:   `{"error":"invalid_scope"}`,
+			},
+			{
+				name:   "http_200_inband_500_scope_message",
+				status: http.StatusOK,
+				body:   `{"error":{"code":500,"status":"INTERNAL","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+			},
+			{
+				name:   "http_200_empty_error_object",
+				status: http.StatusOK,
+				body:   `{"error":{}}`,
+			},
+			{
+				name:   "http_200_empty_error_object_and_empty_access_token",
+				status: http.StatusOK,
+				body:   `{"error":{},"access_token":""}`,
+			},
+			{
+				name:   "http_200_empty_string_error_without_access_token",
+				status: http.StatusOK,
+				body:   `{"error":""}`,
+			},
+			{
+				name:   "http_200_non_null_numeric_error_without_access_token",
+				status: http.StatusOK,
+				body:   `{"error":502}`,
+			},
+		}
+
+		for _, tc := range nonCooldownCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+
+				reg := antigravityauth.NewAICodeCooldownRegistry(16)
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					Now:                       func() time.Time { return now },
+					AntigravityAICodeCooldown: reg,
+					AntigravityOAuthTokenURL:  srv.URL + "/token",
+				})
+				t.Cleanup(collector.Stop)
+
+				auth := &coreauth.Auth{
+					ID:       "ag-tok-5xx-" + tc.name,
+					Provider: "antigravity",
+					Metadata: map[string]any{"refresh_token": "rt-" + tc.name},
+				}
+				tok, errTok, scopeMissing := collector.ensureAntigravityAICodeAccessToken(context.Background(), auth)
+				if tok != "" || errTok == nil || scopeMissing {
+					t.Fatalf("ensureAntigravityAICodeAccessToken(%s) = (%q, %+v, %v), want transient error with scopeMissing=false", tc.name, tok, errTok, scopeMissing)
+				}
+				if collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+					t.Fatalf("%s unexpectedly armed 1h scope cooldown", tc.name)
+				}
+				// Second call must hit /token again rather than being blocked by cooldown.
+				_, _, scopeMissing2 := collector.ensureAntigravityAICodeAccessToken(context.Background(), auth)
+				if scopeMissing2 || calls.Load() != 2 {
+					t.Fatalf("second call after %s: scopeMissing=%v calls=%d, want false/2", tc.name, scopeMissing2, calls.Load())
+				}
+			})
+		}
+
+		cooldownCases := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{
+				name:   "http_400_invalid_scope",
+				status: http.StatusBadRequest,
+				body:   `{"error":"invalid_scope"}`,
+			},
+			{
+				name:   "http_403_scope_insufficient",
+				status: http.StatusForbidden,
+				body:   `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+			},
+		}
+
+		for _, tc := range cooldownCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+
+				reg := antigravityauth.NewAICodeCooldownRegistry(16)
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					Now:                       func() time.Time { return now },
+					AntigravityAICodeCooldown: reg,
+					AntigravityOAuthTokenURL:  srv.URL + "/token",
+				})
+				t.Cleanup(collector.Stop)
+
+				auth := &coreauth.Auth{
+					ID:       "ag-tok-4xx-" + tc.name,
+					Provider: "antigravity",
+					Metadata: map[string]any{"refresh_token": "rt-" + tc.name},
+				}
+				tok, errTok, scopeMissing := collector.ensureAntigravityAICodeAccessToken(context.Background(), auth)
+				if tok != "" || errTok != nil || !scopeMissing {
+					t.Fatalf("ensureAntigravityAICodeAccessToken(%s) = (%q, %+v, %v), want scopeMissing=true", tc.name, tok, errTok, scopeMissing)
+				}
+				if !collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+					t.Fatalf("%s did not arm 1h scope cooldown", tc.name)
+				}
+				if calls.Load() != 1 {
+					t.Fatalf("calls = %d, want 1", calls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("HTTP 403 exact PERMISSION_DENIED with typeless detail or DebugInfo scope text falls back cleanly without cooldown", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{
+				name: "typeless_invalid_scope_detail",
+				body: `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied by backend","details":[{"reason":"INVALID_SCOPE"}]}}`,
+			},
+			{
+				name: "typeless_access_token_scope_insufficient_detail",
+				body: `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied by backend","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+			},
+			{
+				name: "debug_info_detail_with_scope_insufficient_text",
+				body: `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied by backend","details":[{"@type":"type.googleapis.com/google.rpc.DebugInfo","detail":"backend trace: ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(tc.body)
+				rpcErr, okRPC := parseAntigravityGoogleRPCError(raw)
+				if !okRPC || rpcErr.hasErrorInfo || rpcErr.isScopeInsufficient {
+					t.Fatalf("parseAntigravityGoogleRPCError(%s) = (%+v, %v), want ok=true hasErrorInfo=false isScopeInsufficient=false", tc.name, rpcErr, okRPC)
+				}
+				if isAntigravityAICodeScopeError(http.StatusForbidden, raw) {
+					t.Fatalf("isAntigravityAICodeScopeError(403, %s) = true, want false", tc.name)
+				}
+				if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, raw, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action != antigravityV1AlphaActionCleanFallback {
+					t.Fatalf("classifyAntigravityV1AlphaProbeFailure(403, %s) = %v, want CleanFallback", tc.name, action)
+				}
+
+				// End-to-end collector probe: clean §19.3 fallback to v1internal without setting 1h scope cooldown.
+				t.Setenv("USE_AICODE", "")
+				t.Setenv("AICODE_ENDPOINT_URL", "")
+				now := time.Date(2026, 11, 30, 14, 30, 0, 0, time.UTC)
+
+				var v1AlphaCalls, legacyQuotaCalls, legacyAssistCalls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/token":
+						_, _ = fmt.Fprintf(w, `{"access_token":"aicode-tok","expires_in":3600,"scope":%q}`, antigravityAICodeScope)
+					case "/v1alpha:fetchQuotaStatus":
+						v1AlphaCalls.Add(1)
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = w.Write(raw)
+					case "/v1internal:retrieveUserQuotaSummary":
+						legacyQuotaCalls.Add(1)
+						_, _ = w.Write([]byte(legacyQuotaBody))
+					case "/v1internal:loadCodeAssist":
+						legacyAssistCalls.Add(1)
+						_, _ = w.Write([]byte(legacyCodeAssistBody))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				reg := antigravityauth.NewAICodeCooldownRegistry(16)
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					Owner:                           "home-a",
+					Now:                             func() time.Time { return now },
+					AntigravityAICodeCooldown:       reg,
+					AntigravityAICodeEndpointMode:   "v1alpha",
+					AntigravityOAuthTokenURL:        srv.URL + "/token",
+					AntigravityAICodeQuotaStatusURL: srv.URL + "/v1alpha:fetchQuotaStatus",
+					AntigravityAICodeLicensesURL:    srv.URL + "/v1alpha:fetchLicenses",
+					AntigravityURLs:                 []string{srv.URL + "/v1internal:retrieveUserQuotaSummary"},
+					AntigravityCodeAssistURL:        srv.URL + "/v1internal:loadCodeAssist",
+				})
+				t.Cleanup(collector.Stop)
+
+				auth := &coreauth.Auth{
+					ID:       "ag-quota-clean-" + tc.name,
+					Provider: "antigravity",
+					Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-quota-" + tc.name, "project_id": "proj-1"},
+				}
+				res, fail := collector.probeAntigravity(context.Background(), auth)
+				if fail != nil {
+					t.Fatalf("probeAntigravity(%s) failed unexpectedly: %+v", tc.name, fail)
+				}
+				if len(res.windows) != 2 || res.plan == nil || res.plan.Name != "Pro" {
+					t.Fatalf("probeAntigravity(%s) fallback result = %+v, want 2 windows and Pro plan", tc.name, res)
+				}
+				if v1AlphaCalls.Load() != 1 || legacyQuotaCalls.Load() != 1 || legacyAssistCalls.Load() != 1 {
+					t.Fatalf("calls(%s) = v1alpha:%d legacyQuota:%d legacyAssist:%d, want 1/1/1", tc.name, v1AlphaCalls.Load(), legacyQuotaCalls.Load(), legacyAssistCalls.Load())
+				}
+				if collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+					t.Fatalf("%s unexpectedly armed 1h scope cooldown", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("fetchQuotaStatus, fetchLicenses, and shadow probe gate scope cooldown strictly on HTTP 400 and 403", func(t *testing.T) {
+		nonCooldownCases := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{
+				name:   "http_500_internal_scope_message",
+				status: http.StatusInternalServerError,
+				body:   `{"error":{"code":500,"status":"INTERNAL","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+			},
+			{
+				name:   "http_500_internal_scope_errorinfo",
+				status: http.StatusInternalServerError,
+				body:   `{"error":{"code":500,"status":"INTERNAL","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+			},
+			{
+				name:   "http_503_unavailable_scope_message",
+				status: http.StatusServiceUnavailable,
+				body:   `{"error":{"code":503,"status":"UNAVAILABLE","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+			},
+			{
+				name:   "http_200_inband_500_internal_scope_message",
+				status: http.StatusOK,
+				body:   `{"error":{"code":500,"status":"INTERNAL","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+			},
+			{
+				name:   "http_200_inband_grpc13_internal_scope_errorinfo",
+				status: http.StatusOK,
+				body:   `{"error":{"code":13,"status":"INTERNAL","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
+			},
+		}
+
+		for _, tc := range nonCooldownCases {
+			t.Run("fetchQuotaStatus_"+tc.name, func(t *testing.T) {
+				raw := []byte(tc.body)
+				if tc.status == http.StatusOK {
+					rpcErr, okRPC := parseAntigravityGoogleRPCError(raw)
+					if !okRPC {
+						t.Fatalf("parseAntigravityGoogleRPCError(%s) = false, want true", tc.name)
+					}
+					action, errProbe, _ := classifyAntigravityV1AlphaRPCFailure(rpcErr, http.Header{})
+					if action != antigravityV1AlphaActionError || errProbe == nil || errProbe.statusCode != http.StatusInternalServerError {
+						t.Fatalf("classifyAntigravityV1AlphaRPCFailure(%s) = (%v, %+v), want ActionError 500", tc.name, action, errProbe)
+					}
+				} else {
+					action, errProbe, _ := classifyAntigravityV1AlphaProbeFailure(tc.status, raw, http.Header{}, quotaHTTPProbeError(tc.status, ""))
+					if action != antigravityV1AlphaActionError || errProbe == nil {
+						t.Fatalf("classifyAntigravityV1AlphaProbeFailure(%s) = (%v, %+v), want ActionError", tc.name, action, errProbe)
+					}
+				}
+
+				t.Setenv("USE_AICODE", "")
+				t.Setenv("AICODE_ENDPOINT_URL", "")
+				now := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
+
+				var quotaCalls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/token":
+						_, _ = fmt.Fprintf(w, `{"access_token":"aicode-tok","expires_in":3600,"scope":%q}`, antigravityAICodeScope)
+					case "/v1alpha:fetchQuotaStatus":
+						quotaCalls.Add(1)
+						w.WriteHeader(tc.status)
+						_, _ = w.Write(raw)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				reg := antigravityauth.NewAICodeCooldownRegistry(16)
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					Owner:                           "home-a",
+					Now:                             func() time.Time { return now },
+					AntigravityAICodeCooldown:       reg,
+					AntigravityAICodeEndpointMode:   "v1alpha",
+					AntigravityOAuthTokenURL:        srv.URL + "/token",
+					AntigravityAICodeQuotaStatusURL: srv.URL + "/v1alpha:fetchQuotaStatus",
+					AntigravityAICodeLicensesURL:    srv.URL + "/v1alpha:fetchLicenses",
+					AntigravityURLs:                 []string{srv.URL + "/v1internal:retrieveUserQuotaSummary"},
+					AntigravityCodeAssistURL:        srv.URL + "/v1internal:loadCodeAssist",
+				})
+				t.Cleanup(collector.Stop)
+
+				auth := &coreauth.Auth{
+					ID:       "ag-quota-500-" + tc.name,
+					Provider: "antigravity",
+					Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-quota-500-" + tc.name, "project_id": "proj-1"},
+				}
+				_, fail := collector.probeAntigravity(context.Background(), auth)
+				if fail == nil || !fail.retryable {
+					t.Fatalf("probeAntigravity(%s) fail = %+v, want retryable transient error", tc.name, fail)
+				}
+				if collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+					t.Fatalf("%s unexpectedly armed 1h scope cooldown", tc.name)
+				}
+				if quotaCalls.Load() != 1 {
+					t.Fatalf("quotaCalls = %d, want 1", quotaCalls.Load())
+				}
+			})
+		}
+
+		// Dark-launch shadow fetchQuotaStatus must also ignore HTTP 200 in-band 500 INTERNAL scope message.
+		t.Run("shadow_inband_500_internal_scope_message_no_cooldown", func(t *testing.T) {
+			t.Setenv("USE_AICODE", "")
+			t.Setenv("AICODE_ENDPOINT_URL", "")
+			now := time.Date(2026, 11, 30, 16, 15, 0, 0, time.UTC)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/token":
+					_, _ = fmt.Fprintf(w, `{"access_token":"shadow-tok","expires_in":3600,"scope":%q}`, antigravityAICodeScope)
+				case "/v1alpha:fetchQuotaStatus":
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"error":{"code":500,"status":"INTERNAL","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`))
+				case "/v1internal:retrieveUserQuotaSummary":
+					_, _ = w.Write([]byte(legacyQuotaBody))
+				case "/v1internal:loadCodeAssist":
+					_, _ = w.Write([]byte(legacyCodeAssistBody))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			reg := antigravityauth.NewAICodeCooldownRegistry(16)
+			collector := NewCollector(newCollectorTestRepository(t), Options{
+				Owner:                           "home-a",
+				Now:                             func() time.Time { return now },
+				AntigravityAICodeCooldown:       reg,
+				AntigravityAICodeEndpointMode:   "auto",
+				AntigravityOAuthTokenURL:        srv.URL + "/token",
+				AntigravityAICodeQuotaStatusURL: srv.URL + "/v1alpha:fetchQuotaStatus",
+				AntigravityURLs:                 []string{srv.URL + "/v1internal:retrieveUserQuotaSummary"},
+				AntigravityCodeAssistURL:        srv.URL + "/v1internal:loadCodeAssist",
+				AntigravityAICodeFlagsProvider: func(context.Context, *coreauth.Auth) (map[string]bool, bool) {
+					return map[string]bool{"dark-launch-aicode-quota-status": true}, true
+				},
+			})
+			t.Cleanup(collector.Stop)
+
+			auth := &coreauth.Auth{
+				ID:       "ag-shadow-inband-500",
+				Provider: "antigravity",
+				Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-shadow-500", "project_id": "proj-1"},
+			}
+			if _, fail := collector.probeAntigravity(context.Background(), auth); fail != nil {
+				t.Fatalf("probeAntigravity() failed: %+v", fail)
+			}
+			collector.WaitShadow()
+			if collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+				t.Fatal("shadow in-band 500 INTERNAL scope message unexpectedly armed 1h scope cooldown")
+			}
+		})
+
+		// Positive control: HTTP 200 in-band gRPC 7 PERMISSION_DENIED with ACCESS_TOKEN_SCOPE_INSUFFICIENT still arms cooldown.
+		rpc403, okRPC403 := parseAntigravityGoogleRPCError([]byte(`{"error":{"code":7,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`))
+		if !okRPC403 {
+			t.Fatal("expected in-band gRPC 7 scope error to parse")
+		}
+		if action, _, _ := classifyAntigravityV1AlphaRPCFailure(rpc403, http.Header{}); action != antigravityV1AlphaActionScopeCooldown {
+			t.Fatalf("classifyAntigravityV1AlphaRPCFailure(gRPC 7 scope) = %v, want ScopeCooldown", action)
+		}
+	})
+
+	t.Run("fetchQuotaStatus 401 ACCESS_TOKEN_EXPIRED evicts cached token and re-mints on next probe", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{
+				name:   "http_401_access_token_expired",
+				status: http.StatusUnauthorized,
+				body:   `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`,
+			},
+			{
+				name:   "http_200_inband_401_access_token_expired",
+				status: http.StatusOK,
+				body:   `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("USE_AICODE", "")
+				t.Setenv("AICODE_ENDPOINT_URL", "")
+				now := time.Date(2026, 11, 30, 16, 30, 0, 0, time.UTC)
+
+				var tokenCalls, quotaCalls atomic.Int32
+				const v1AlphaQuotaBody = `{"quotaSummary":{"groups":[{"displayName":"Gemini models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.85}]}]}}`
+				const licensesBody = `{"licenses":[{"userTier":"g1-ultra-tier","tierDisplayName":"Google AI Ultra"}]}`
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/token":
+						n := tokenCalls.Add(1)
+						_, _ = fmt.Fprintf(w, `{"access_token":"tok-%d","expires_in":3600,"scope":%q}`, n, antigravityAICodeScope)
+					case "/v1alpha:fetchQuotaStatus":
+						quotaCalls.Add(1)
+						if r.Header.Get("Authorization") == "Bearer tok-1" {
+							w.WriteHeader(tc.status)
+							_, _ = w.Write([]byte(tc.body))
+							return
+						}
+						_, _ = w.Write([]byte(v1AlphaQuotaBody))
+					case "/v1alpha:fetchLicenses":
+						_, _ = w.Write([]byte(licensesBody))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				reg := antigravityauth.NewAICodeCooldownRegistry(16)
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					Owner:                           "home-a",
+					Now:                             func() time.Time { return now },
+					AntigravityAICodeCooldown:       reg,
+					AntigravityAICodeEndpointMode:   "v1alpha",
+					AntigravityOAuthTokenURL:        srv.URL + "/token",
+					AntigravityAICodeQuotaStatusURL: srv.URL + "/v1alpha:fetchQuotaStatus",
+					AntigravityAICodeLicensesURL:    srv.URL + "/v1alpha:fetchLicenses",
+				})
+				t.Cleanup(collector.Stop)
+
+				auth := &coreauth.Auth{
+					ID:       "ag-quota-401-" + tc.name,
+					Provider: "antigravity",
+					Metadata: map[string]any{"refresh_token": "rt-quota-401-" + tc.name},
+				}
+				_, fail1 := collector.probeAntigravity(context.Background(), auth)
+				if fail1 == nil || fail1.statusCode != http.StatusUnauthorized || !fail1.retryable {
+					t.Fatalf("first probe(%s) fail = %+v, want retryable 401", tc.name, fail1)
+				}
+				if collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+					t.Fatalf("%s unexpectedly armed 1h scope cooldown", tc.name)
+				}
+				if cachedTok, okCached := collector.cachedAntigravityAICodeToken(antigravityAICodeCacheKey(auth), now); okCached || cachedTok != "" {
+					t.Fatalf("expired token was not evicted from quota cache: (%q, %v)", cachedTok, okCached)
+				}
+
+				res2, fail2 := collector.probeAntigravity(context.Background(), auth)
+				if fail2 != nil || len(res2.windows) != 2 || res2.plan == nil || res2.plan.Name != "Ultra" {
+					t.Fatalf("second probe(%s) = (%+v, %+v), want success after re-mint", tc.name, res2, fail2)
+				}
+				if tokenCalls.Load() != 2 || quotaCalls.Load() != 2 {
+					t.Fatalf("calls(%s) = token:%d quota:%d, want 2/2", tc.name, tokenCalls.Load(), quotaCalls.Load())
+				}
+			})
+		}
+	})
+}
+
+func TestCollectorAntigravityAICodeUnauthorizedTokenEvictionGuard(t *testing.T) {
+	const (
+		v1AlphaQuotaBody     = `{"quotaSummary":{"groups":[{"displayName":"Gemini models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.85}]}]}}`
+		licensesBody         = `{"licenses":[{"userTier":"g1-ultra-tier","tierDisplayName":"Google AI Ultra"}]}`
+		legacyQuotaBody      = `{"groups":[{"displayName":"Gemini models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.8}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.7}]}]}`
+		legacyCodeAssistBody = `{"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}`
+		expiredOnlyBody      = `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`
+		expiredAndSuspended  = `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCOUNT_SUSPENDED"}]}}`
+	)
+
+	t.Run("helper classification matches CLIProxyAPI and home model probe", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+			want   bool
+		}{
+			{
+				name:   "http_401_only_access_token_expired",
+				status: http.StatusUnauthorized,
+				body:   expiredOnlyBody,
+				want:   true,
+			},
+			{
+				name:   "http_200_inband_401_only_access_token_expired",
+				status: http.StatusOK,
+				body:   expiredOnlyBody,
+				want:   true,
+			},
+			{
+				name:   "http_200_inband_grpc16_only_access_token_expired",
+				status: http.StatusOK,
+				body:   `{"error":{"code":16,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`,
+				want:   true,
+			},
+			{
+				name:   "http_401_access_token_expired_with_non_strict_reason",
+				status: http.StatusUnauthorized,
+				body:   `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"OTHER_NON_STRICT"}]}}`,
+				want:   true,
+			},
+			{
+				name:   "http_401_plain_non_json_body",
+				status: http.StatusUnauthorized,
+				body:   `Unauthorized`,
+				want:   true,
+			},
+			{
+				name:   "http_401_access_token_expired_and_account_suspended",
+				status: http.StatusUnauthorized,
+				body:   expiredAndSuspended,
+				want:   false,
+			},
+			{
+				name:   "http_401_account_suspended_and_access_token_expired_reversed",
+				status: http.StatusUnauthorized,
+				body:   `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCOUNT_SUSPENDED"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`,
+				want:   false,
+			},
+			{
+				name:   "http_401_tos_violation_and_access_token_expired",
+				status: http.StatusUnauthorized,
+				body:   `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`,
+				want:   false,
+			},
+			{
+				name:   "http_401_access_token_expired_and_hard_billing_credits_exhausted",
+				status: http.StatusUnauthorized,
+				body:   `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"CREDITS_EXHAUSTED"}]}}`,
+				want:   false,
+			},
+			{
+				name:   "http_200_inband_401_access_token_expired_and_account_suspended",
+				status: http.StatusOK,
+				body:   expiredAndSuspended,
+				want:   false,
+			},
+			{
+				name:   "http_401_only_account_suspended",
+				status: http.StatusUnauthorized,
+				body:   `{"error":{"code":401,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCOUNT_SUSPENDED"}]}}`,
+				want:   false,
+			},
+			{
+				name:   "http_403_access_token_expired_never_evicts",
+				status: http.StatusForbidden,
+				body:   expiredOnlyBody,
+				want:   false,
+			},
+			{
+				name:   "http_401_with_rpc_code_402_never_evicts",
+				status: http.StatusUnauthorized,
+				body:   `{"error":{"code":402,"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`,
+				want:   false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(tc.body)
+				rpcErr, _ := parseAntigravityGoogleRPCError(raw)
+				if got := shouldEvictAntigravityAICodeTokenOnUnauthorized(tc.status, rpcErr); got != tc.want {
+					t.Fatalf("shouldEvictAntigravityAICodeTokenOnUnauthorized(%d, %s) = %v, want %v", tc.status, tc.name, got, tc.want)
+				}
+				if gotHTTP := shouldEvictAntigravityAICodeTokenOnHTTPFailure(tc.status, raw); gotHTTP != tc.want {
+					t.Fatalf("shouldEvictAntigravityAICodeTokenOnHTTPFailure(%d, %s) = %v, want %v", tc.status, tc.name, gotHTTP, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("fetchQuotaStatus 401 with ACCESS_TOKEN_EXPIRED and ACCOUNT_SUSPENDED keeps cached token and returns strict denial", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+		}{
+			{name: "http_401", status: http.StatusUnauthorized},
+			{name: "http_200_inband_401", status: http.StatusOK},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("USE_AICODE", "")
+				t.Setenv("AICODE_ENDPOINT_URL", "")
+				now := time.Date(2026, 11, 30, 17, 0, 0, 0, time.UTC)
+
+				var tokenCalls, quotaCalls, legacyCalls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/token":
+						n := tokenCalls.Add(1)
+						_, _ = fmt.Fprintf(w, `{"access_token":"tok-%d","expires_in":3600,"scope":%q}`, n, antigravityAICodeScope)
+					case "/v1alpha:fetchQuotaStatus":
+						quotaCalls.Add(1)
+						w.WriteHeader(tc.status)
+						_, _ = w.Write([]byte(expiredAndSuspended))
+					case "/v1internal:retrieveUserQuotaSummary":
+						legacyCalls.Add(1)
+						_, _ = w.Write([]byte(legacyQuotaBody))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				reg := antigravityauth.NewAICodeCooldownRegistry(16)
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					Owner:                           "home-a",
+					Now:                             func() time.Time { return now },
+					AntigravityAICodeCooldown:       reg,
+					AntigravityAICodeEndpointMode:   "v1alpha",
+					AntigravityOAuthTokenURL:        srv.URL + "/token",
+					AntigravityAICodeQuotaStatusURL: srv.URL + "/v1alpha:fetchQuotaStatus",
+					AntigravityAICodeLicensesURL:    srv.URL + "/v1alpha:fetchLicenses",
+					AntigravityURLs:                 []string{srv.URL + "/v1internal:retrieveUserQuotaSummary"},
+				})
+				t.Cleanup(collector.Stop)
+
+				auth := &coreauth.Auth{
+					ID:       "ag-quota-strict-401-" + tc.name,
+					Provider: "antigravity",
+					Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-quota-strict-401-" + tc.name, "project_id": "proj-1"},
+				}
+				_, fail1 := collector.probeAntigravity(context.Background(), auth)
+				if fail1 == nil || fail1.code != "UPSTREAM_AUTH_REJECTED" || fail1.statusCode != http.StatusUnauthorized {
+					t.Fatalf("first probe(%s) fail = %+v, want strict denial UPSTREAM_AUTH_REJECTED 401", tc.name, fail1)
+				}
+				if legacyCalls.Load() != 0 {
+					t.Fatalf("strict denial(%s) fell back to v1internal (%d calls), want 0", tc.name, legacyCalls.Load())
+				}
+				if collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+					t.Fatalf("%s unexpectedly armed 1h scope cooldown", tc.name)
+				}
+				cachedTok, okCached := collector.cachedAntigravityAICodeToken(antigravityAICodeCacheKey(auth), now)
+				if !okCached || cachedTok != "tok-1" {
+					t.Fatalf("cached token after strict denial(%s) = (%q, %v), want (\"tok-1\", true)", tc.name, cachedTok, okCached)
+				}
+
+				_, fail2 := collector.probeAntigravity(context.Background(), auth)
+				if fail2 == nil || fail2.code != "UPSTREAM_AUTH_REJECTED" || fail2.statusCode != http.StatusUnauthorized {
+					t.Fatalf("second probe(%s) fail = %+v, want strict denial UPSTREAM_AUTH_REJECTED 401", tc.name, fail2)
+				}
+				if tokenCalls.Load() != 1 || quotaCalls.Load() != 2 {
+					t.Fatalf("calls(%s) = token:%d quota:%d, want 1/2 (no re-mint on strict denial)", tc.name, tokenCalls.Load(), quotaCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("fetchLicenses in v1alpha path honors strict denial vs pure ACCESS_TOKEN_EXPIRED eviction", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			status      int
+			body        string
+			expectEvict bool
+		}{
+			{
+				name:        "http_401_expired_and_suspended_keeps_token",
+				status:      http.StatusUnauthorized,
+				body:        expiredAndSuspended,
+				expectEvict: false,
+			},
+			{
+				name:        "http_200_inband_401_expired_and_suspended_keeps_token",
+				status:      http.StatusOK,
+				body:        expiredAndSuspended,
+				expectEvict: false,
+			},
+			{
+				name:        "http_401_only_expired_evicts_and_remints",
+				status:      http.StatusUnauthorized,
+				body:        expiredOnlyBody,
+				expectEvict: true,
+			},
+			{
+				name:        "http_200_inband_401_only_expired_evicts_and_remints",
+				status:      http.StatusOK,
+				body:        expiredOnlyBody,
+				expectEvict: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("USE_AICODE", "")
+				t.Setenv("AICODE_ENDPOINT_URL", "")
+				now := time.Date(2026, 11, 30, 17, 10, 0, 0, time.UTC)
+
+				var tokenCalls, licCalls, assistCalls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/token":
+						n := tokenCalls.Add(1)
+						_, _ = fmt.Fprintf(w, `{"access_token":"tok-%d","expires_in":3600,"scope":%q}`, n, antigravityAICodeScope)
+					case "/v1alpha:fetchQuotaStatus":
+						_, _ = w.Write([]byte(v1AlphaQuotaBody))
+					case "/v1alpha:fetchLicenses":
+						licCalls.Add(1)
+						if r.Header.Get("Authorization") == "Bearer tok-1" {
+							w.WriteHeader(tc.status)
+							_, _ = w.Write([]byte(tc.body))
+							return
+						}
+						_, _ = w.Write([]byte(licensesBody))
+					case "/v1internal:loadCodeAssist":
+						assistCalls.Add(1)
+						_, _ = w.Write([]byte(legacyCodeAssistBody))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				reg := antigravityauth.NewAICodeCooldownRegistry(16)
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					Owner:                           "home-a",
+					Now:                             func() time.Time { return now },
+					AntigravityAICodeCooldown:       reg,
+					AntigravityAICodeEndpointMode:   "v1alpha",
+					AntigravityOAuthTokenURL:        srv.URL + "/token",
+					AntigravityAICodeQuotaStatusURL: srv.URL + "/v1alpha:fetchQuotaStatus",
+					AntigravityAICodeLicensesURL:    srv.URL + "/v1alpha:fetchLicenses",
+					AntigravityCodeAssistURL:        srv.URL + "/v1internal:loadCodeAssist",
+				})
+				t.Cleanup(collector.Stop)
+
+				auth := &coreauth.Auth{
+					ID:       "ag-lic-v1alpha-401-" + tc.name,
+					Provider: "antigravity",
+					Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-lic-v1alpha-401-" + tc.name, "project_id": "proj-1"},
+				}
+				res1, fail1 := collector.probeAntigravity(context.Background(), auth)
+				if fail1 != nil {
+					t.Fatalf("first probe(%s) unexpected top-level error: %+v", tc.name, fail1)
+				}
+				if !res1.partial || res1.replacePlan || res1.collectionError == nil || res1.collectionError.Code != "UPSTREAM_AUTH_REJECTED" || res1.collectionError.UpstreamStatusCode == nil || *res1.collectionError.UpstreamStatusCode != http.StatusUnauthorized {
+					t.Fatalf("first probe(%s) result = %+v, want partial UPSTREAM_AUTH_REJECTED 401", tc.name, res1)
+				}
+				if assistCalls.Load() != 0 {
+					t.Fatalf("fetchLicenses(%s) unexpectedly fell back to loadCodeAssist (%d calls)", tc.name, assistCalls.Load())
+				}
+				if collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+					t.Fatalf("%s unexpectedly armed 1h scope cooldown", tc.name)
+				}
+
+				cachedTok, okCached := collector.cachedAntigravityAICodeToken(antigravityAICodeCacheKey(auth), now)
+				if tc.expectEvict {
+					if okCached || cachedTok != "" {
+						t.Fatalf("cached token(%s) = (%q, %v), want evicted", tc.name, cachedTok, okCached)
+					}
+					res2, fail2 := collector.probeAntigravity(context.Background(), auth)
+					if fail2 != nil || res2.partial || res2.plan == nil || res2.plan.Name != "Ultra" {
+						t.Fatalf("second probe(%s) = (%+v, %+v), want Ultra plan after re-mint", tc.name, res2, fail2)
+					}
+					if tokenCalls.Load() != 2 || licCalls.Load() != 2 {
+						t.Fatalf("calls(%s) = token:%d lic:%d, want 2/2", tc.name, tokenCalls.Load(), licCalls.Load())
+					}
+				} else {
+					if !okCached || cachedTok != "tok-1" {
+						t.Fatalf("cached token(%s) = (%q, %v), want (\"tok-1\", true)", tc.name, cachedTok, okCached)
+					}
+					if tokenCalls.Load() != 1 || licCalls.Load() != 1 {
+						t.Fatalf("calls(%s) = token:%d lic:%d, want 1/1", tc.name, tokenCalls.Load(), licCalls.Load())
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("populateAntigravityAICodeLicensesPlan honors strict denial vs pure ACCESS_TOKEN_EXPIRED eviction", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			status      int
+			body        string
+			expectEvict bool
+		}{
+			{
+				name:        "http_401_expired_and_suspended_keeps_token",
+				status:      http.StatusUnauthorized,
+				body:        expiredAndSuspended,
+				expectEvict: false,
+			},
+			{
+				name:        "http_200_inband_401_expired_and_suspended_keeps_token",
+				status:      http.StatusOK,
+				body:        expiredAndSuspended,
+				expectEvict: false,
+			},
+			{
+				name:        "http_401_only_expired_evicts_and_remints",
+				status:      http.StatusUnauthorized,
+				body:        expiredOnlyBody,
+				expectEvict: true,
+			},
+			{
+				name:        "http_200_inband_401_only_expired_evicts_and_remints",
+				status:      http.StatusOK,
+				body:        expiredOnlyBody,
+				expectEvict: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("USE_AICODE", "")
+				t.Setenv("AICODE_ENDPOINT_URL", "")
+				now := time.Date(2026, 11, 30, 17, 20, 0, 0, time.UTC)
+
+				var tokenCalls, licCalls, assistCalls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/token":
+						n := tokenCalls.Add(1)
+						_, _ = fmt.Fprintf(w, `{"access_token":"tok-%d","expires_in":3600,"scope":%q}`, n, antigravityAICodeScope)
+					case "/v1internal:retrieveUserQuotaSummary":
+						_, _ = w.Write([]byte(legacyQuotaBody))
+					case "/v1alpha:fetchLicenses":
+						licCalls.Add(1)
+						if r.Header.Get("Authorization") == "Bearer tok-1" {
+							w.WriteHeader(tc.status)
+							_, _ = w.Write([]byte(tc.body))
+							return
+						}
+						_, _ = w.Write([]byte(licensesBody))
+					case "/v1internal:loadCodeAssist":
+						assistCalls.Add(1)
+						_, _ = w.Write([]byte(legacyCodeAssistBody))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				reg := antigravityauth.NewAICodeCooldownRegistry(16)
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					Owner:                         "home-a",
+					Now:                           func() time.Time { return now },
+					AntigravityAICodeCooldown:     reg,
+					AntigravityAICodeEndpointMode: "auto",
+					AntigravityOAuthTokenURL:      srv.URL + "/token",
+					AntigravityAICodeLicensesURL:  srv.URL + "/v1alpha:fetchLicenses",
+					AntigravityURLs:               []string{srv.URL + "/v1internal:retrieveUserQuotaSummary"},
+					AntigravityCodeAssistURL:      srv.URL + "/v1internal:loadCodeAssist",
+					AntigravityAICodeFlagsProvider: func(context.Context, *coreauth.Auth) (map[string]bool, bool) {
+						return map[string]bool{antigravityAICodeFlagUseFetchLicenses: true}, true
+					},
+				})
+				t.Cleanup(collector.Stop)
+
+				auth := &coreauth.Auth{
+					ID:       "ag-lic-plan-401-" + tc.name,
+					Provider: "antigravity",
+					Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-lic-plan-401-" + tc.name, "project_id": "proj-1"},
+				}
+				res1, fail1 := collector.probeAntigravity(context.Background(), auth)
+				if fail1 != nil {
+					t.Fatalf("first probe(%s) unexpected top-level error: %+v", tc.name, fail1)
+				}
+				if !res1.partial || res1.replacePlan || res1.collectionError == nil || res1.collectionError.Code != "UPSTREAM_AUTH_REJECTED" || res1.collectionError.UpstreamStatusCode == nil || *res1.collectionError.UpstreamStatusCode != http.StatusUnauthorized {
+					t.Fatalf("first probe(%s) result = %+v, want partial UPSTREAM_AUTH_REJECTED 401", tc.name, res1)
+				}
+				if assistCalls.Load() != 0 {
+					t.Fatalf("populateAntigravityAICodeLicensesPlan(%s) unexpectedly fell back to loadCodeAssist (%d calls)", tc.name, assistCalls.Load())
+				}
+				if collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+					t.Fatalf("%s unexpectedly armed 1h scope cooldown", tc.name)
+				}
+
+				cachedTok, okCached := collector.cachedAntigravityAICodeToken(antigravityAICodeCacheKey(auth), now)
+				if tc.expectEvict {
+					if okCached || cachedTok != "" {
+						t.Fatalf("cached token(%s) = (%q, %v), want evicted", tc.name, cachedTok, okCached)
+					}
+					res2, fail2 := collector.probeAntigravity(context.Background(), auth)
+					if fail2 != nil || res2.partial || res2.plan == nil || res2.plan.Name != "Ultra" {
+						t.Fatalf("second probe(%s) = (%+v, %+v), want Ultra plan after re-mint", tc.name, res2, fail2)
+					}
+					if tokenCalls.Load() != 2 || licCalls.Load() != 2 {
+						t.Fatalf("calls(%s) = token:%d lic:%d, want 2/2", tc.name, tokenCalls.Load(), licCalls.Load())
+					}
+				} else {
+					if !okCached || cachedTok != "tok-1" {
+						t.Fatalf("cached token(%s) = (%q, %v), want (\"tok-1\", true)", tc.name, cachedTok, okCached)
+					}
+					if tokenCalls.Load() != 1 || licCalls.Load() != 1 {
+						t.Fatalf("calls(%s) = token:%d lic:%d, want 1/1", tc.name, tokenCalls.Load(), licCalls.Load())
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("dark-launch shadow fetchQuotaStatus honors strict denial vs pure ACCESS_TOKEN_EXPIRED eviction", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			status      int
+			body        string
+			expectEvict bool
+		}{
+			{
+				name:        "http_401_expired_and_suspended_keeps_token",
+				status:      http.StatusUnauthorized,
+				body:        expiredAndSuspended,
+				expectEvict: false,
+			},
+			{
+				name:        "http_200_inband_401_expired_and_suspended_keeps_token",
+				status:      http.StatusOK,
+				body:        expiredAndSuspended,
+				expectEvict: false,
+			},
+			{
+				name:        "http_401_only_expired_evicts_token",
+				status:      http.StatusUnauthorized,
+				body:        expiredOnlyBody,
+				expectEvict: true,
+			},
+			{
+				name:        "http_200_inband_401_only_expired_evicts_token",
+				status:      http.StatusOK,
+				body:        expiredOnlyBody,
+				expectEvict: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("USE_AICODE", "")
+				t.Setenv("AICODE_ENDPOINT_URL", "")
+				now := time.Date(2026, 11, 30, 17, 30, 0, 0, time.UTC)
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/token":
+						_, _ = fmt.Fprintf(w, `{"access_token":"shadow-tok","expires_in":3600,"scope":%q}`, antigravityAICodeScope)
+					case "/v1alpha:fetchQuotaStatus":
+						w.WriteHeader(tc.status)
+						_, _ = w.Write([]byte(tc.body))
+					case "/v1internal:retrieveUserQuotaSummary":
+						_, _ = w.Write([]byte(legacyQuotaBody))
+					case "/v1internal:loadCodeAssist":
+						_, _ = w.Write([]byte(legacyCodeAssistBody))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				reg := antigravityauth.NewAICodeCooldownRegistry(16)
+				collector := NewCollector(newCollectorTestRepository(t), Options{
+					Owner:                           "home-a",
+					Now:                             func() time.Time { return now },
+					AntigravityAICodeCooldown:       reg,
+					AntigravityAICodeEndpointMode:   "auto",
+					AntigravityOAuthTokenURL:        srv.URL + "/token",
+					AntigravityAICodeQuotaStatusURL: srv.URL + "/v1alpha:fetchQuotaStatus",
+					AntigravityURLs:                 []string{srv.URL + "/v1internal:retrieveUserQuotaSummary"},
+					AntigravityCodeAssistURL:        srv.URL + "/v1internal:loadCodeAssist",
+					AntigravityAICodeFlagsProvider: func(context.Context, *coreauth.Auth) (map[string]bool, bool) {
+						return map[string]bool{antigravityAICodeFlagDarkLaunchQuotaStatus: true}, true
+					},
+				})
+				t.Cleanup(collector.Stop)
+
+				auth := &coreauth.Auth{
+					ID:       "ag-shadow-401-" + tc.name,
+					Provider: "antigravity",
+					Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-shadow-401-" + tc.name, "project_id": "proj-1"},
+				}
+				if _, fail := collector.probeAntigravity(context.Background(), auth); fail != nil {
+					t.Fatalf("probeAntigravity(%s) failed: %+v", tc.name, fail)
+				}
+				collector.WaitShadow()
+				if collector.isAntigravityAICodeInScopeCooldown(antigravityAICodeCacheKey(auth), now) {
+					t.Fatalf("shadow(%s) unexpectedly armed 1h scope cooldown", tc.name)
+				}
+				cachedTok, okCached := collector.cachedAntigravityAICodeToken(antigravityAICodeCacheKey(auth), now)
+				if tc.expectEvict {
+					if okCached || cachedTok != "" {
+						t.Fatalf("shadow(%s) cached token = (%q, %v), want evicted", tc.name, cachedTok, okCached)
+					}
+				} else {
+					if !okCached || cachedTok != "shadow-tok" {
+						t.Fatalf("shadow(%s) cached token = (%q, %v), want (\"shadow-tok\", true)", tc.name, cachedTok, okCached)
+					}
+				}
+			})
+		}
+	})
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 type antigravityEnumTestAdapter struct {
 	*fakeAntigravityClusterAdapter
 	kvStore
+	kvMu         sync.Mutex
 	key          string
 	raw          []byte
 	writes       int
@@ -35,8 +37,10 @@ type antigravityEnumTestAdapter struct {
 }
 
 func (a *antigravityEnumTestAdapter) KVGet(_ context.Context, key string) ([]byte, bool, error) {
+	a.kvMu.Lock()
+	defer a.kvMu.Unlock()
 	a.readAttempts++
-	return a.raw, key == a.key, nil
+	return bytes.Clone(a.raw), key == a.key, nil
 }
 
 func (a *antigravityEnumTestAdapter) KVIncrBy(_ context.Context, _ string, delta int64) (int64, error) {
@@ -47,6 +51,8 @@ func (a *antigravityEnumTestAdapter) KVIncrBy(_ context.Context, _ string, delta
 }
 
 func (a *antigravityEnumTestAdapter) KVExpire(_ context.Context, key string, ttl time.Duration) (bool, error) {
+	a.kvMu.Lock()
+	defer a.kvMu.Unlock()
 	if key != a.key || ttl != antigravityModelEnumTTL {
 		return false, nil
 	}
@@ -55,6 +61,8 @@ func (a *antigravityEnumTestAdapter) KVExpire(_ context.Context, key string, ttl
 }
 
 func (a *antigravityEnumTestAdapter) KVCompareAndSwap(_ context.Context, key string, previous []byte, found bool, raw []byte, ttl time.Duration) (bool, error) {
+	a.kvMu.Lock()
+	defer a.kvMu.Unlock()
 	if a.failWrite {
 		return false, fmt.Errorf("snapshot write unavailable")
 	}
@@ -68,7 +76,7 @@ func (a *antigravityEnumTestAdapter) KVCompareAndSwap(_ context.Context, key str
 	if ttl != antigravityModelEnumTTL {
 		return false, fmt.Errorf("unexpected enum snapshot TTL: %v", ttl)
 	}
-	a.key, a.raw = key, raw
+	a.key, a.raw = key, bytes.Clone(raw)
 	a.writes++
 	return true, nil
 }

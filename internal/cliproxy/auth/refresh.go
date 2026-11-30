@@ -249,7 +249,9 @@ func builtInRefreshError(provider, stage string, errRefresh error) error {
 }
 
 // antigravityOAuthRefreshError classifies terminal OAuth failures while
-// preserving the upstream response diagnostics.
+// preserving the upstream response diagnostics. Transient HTTP 408 (Request Timeout)
+// and HTTP 429 (Too Many Requests) responses are never classified as terminal
+// invalid_grant/unauthorized errors regardless of response body.
 func antigravityOAuthRefreshError(statusCode int, body []byte) error {
 	upstream := oautherror.NewResponseError(statusCode, body)
 	code := strings.TrimSpace(upstream.OAuthError())
@@ -257,14 +259,15 @@ func antigravityOAuthRefreshError(statusCode int, body []byte) error {
 		code = strings.TrimSpace(upstream.Code())
 	}
 	cause := error(upstream)
-	if strings.EqualFold(code, "invalid_grant") || isTerminalOAuthRefreshDescription(strings.Join([]string{upstream.ErrorDescription(), upstream.Message(), upstream.Detail()}, " ")) {
+	if statusCode != http.StatusRequestTimeout && statusCode != http.StatusTooManyRequests &&
+		(strings.EqualFold(code, "invalid_grant") || isTerminalOAuthRefreshDescription(strings.Join([]string{upstream.ErrorDescription(), upstream.Message(), upstream.Detail()}, " "))) {
 		cause = fmt.Errorf("%w: %w", newUnauthorizedRefreshError(), upstream)
 	}
 	return builtInRefreshError("antigravity", "upstream_response", cause)
 }
 
 // newAntigravityOAuthRefreshHTTPClient creates an isolated per-refresh HTTP/1.1
-// no-ALPN client for oauth2.googleapis.com/token, matching native Hub 2.35.2.
+// no-ALPN client for oauth2.googleapis.com/token, matching native Hub 2.36.0.
 // Custom non-*http.Transport RoundTrippers (including test stubs) are preserved.
 func newAntigravityOAuthRefreshHTTPClient(rt http.RoundTripper) (*http.Client, func()) {
 	client := &http.Client{Timeout: 30 * time.Second}

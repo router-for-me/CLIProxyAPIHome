@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -209,5 +210,179 @@ func TestAntigravityModelEnumPublicationIncludesDeprecatedAndOrchestrator(t *tes
 	}
 	if got := ojson.GetBytes(adapter.raw, `deprecatedEnums.gemini-3\.8-flash`).String(); got != "MODEL_PLACEHOLDER_M401" {
 		t.Fatalf("KV deprecatedEnums = %q, want MODEL_PLACEHOLDER_M401 (raw=%s)", got, adapter.raw)
+	}
+}
+
+func TestAntigravityHub2360VersionAndChangelist(t *testing.T) {
+	if antigravityHubFallbackVersion != "2.36.0" {
+		t.Fatalf("antigravityHubFallbackVersion = %q, want 2.36.0", antigravityHubFallbackVersion)
+	}
+	if got := antigravityHubChangelists["2.36.0"]; got != "1031268331" {
+		t.Fatalf("antigravityHubChangelists[2.36.0] = %q, want 1031268331", got)
+	}
+	if got := antigravityHubChangelists["2.35.2"]; got != "1029311855" {
+		t.Fatalf("antigravityHubChangelists[2.35.2] = %q, want historical 1029311855 preserved", got)
+	}
+	ua := AntigravityRequestUserAgent("")
+	if !strings.Contains(ua, "antigravity/hub/2.36.0") || !strings.Contains(ua, "cl=1031268331") {
+		t.Fatalf("AntigravityRequestUserAgent(empty) = %q, want Hub 2.36.0 with cl=1031268331", ua)
+	}
+}
+
+func TestAntigravityModelDetailsField48AndThinkingLevelMax(t *testing.T) {
+	body := []byte(`{
+		"models": {
+			"claude-opus-5-5-max": {
+				"model": "MODEL_CLAUDE_OPUS_5_5_MAX",
+				"supportsMidConversationDeveloperInstructions": true,
+				"thinkingLevel": 6
+			},
+			"gemini-4-neon-max": {
+				"model": "MODEL_GEMINI_4_NEON_HIGH",
+				"supports_mid_conversation_developer_instructions": true,
+				"thinking_level": "THINKING_LEVEL_MAX"
+			},
+			"gemini-4-neon-xhigh": {
+				"model": "MODEL_GEMINI_4_NEON_XHIGH",
+				"thinkingLevel": 7
+			},
+			"gemini-3-flash": {
+				"model": "MODEL_GEMINI_3_FLASH",
+				"supportsMidConversationDeveloperInstructions": false,
+				"thinkingLevel": "HIGH"
+			}
+		}
+	}`)
+
+	hints, ok := parseAntigravityModelCapabilityHints(body)
+	if !ok {
+		t.Fatal("parseAntigravityModelCapabilityHints() ok = false, want true")
+	}
+	if _, exists := hints.MidConversationDeveloperInstructionsModelIDs["claude-opus-5-5-max"]; !exists {
+		t.Fatalf("MidConversationDeveloperInstructionsModelIDs missing camelCase model: %+v", hints.MidConversationDeveloperInstructionsModelIDs)
+	}
+	if _, exists := hints.MidConversationDeveloperInstructionsModelIDs["gemini-4-neon-max"]; !exists {
+		t.Fatalf("MidConversationDeveloperInstructionsModelIDs missing snake_case model: %+v", hints.MidConversationDeveloperInstructionsModelIDs)
+	}
+	if _, exists := hints.MidConversationDeveloperInstructionsModelIDs["gemini-3-flash"]; exists {
+		t.Fatalf("MidConversationDeveloperInstructionsModelIDs should not include false model: %+v", hints.MidConversationDeveloperInstructionsModelIDs)
+	}
+	if got := hints.ModelThinkingLevels["claude-opus-5-5-max"]; got != "max" {
+		t.Fatalf("ModelThinkingLevels[claude-opus-5-5-max] = %q, want max (THINKING_LEVEL_MAX=6)", got)
+	}
+	if got := hints.ModelThinkingLevels["gemini-4-neon-max"]; got != "max" {
+		t.Fatalf("ModelThinkingLevels[gemini-4-neon-max] = %q, want max (THINKING_LEVEL_MAX)", got)
+	}
+	if got := hints.ModelThinkingLevels["gemini-4-neon-xhigh"]; got != "xhigh" {
+		t.Fatalf("ModelThinkingLevels[gemini-4-neon-xhigh] = %q, want xhigh (enum 7)", got)
+	}
+	if got := hints.ModelThinkingLevels["gemini-3-flash"]; got != "high" {
+		t.Fatalf("ModelThinkingLevels[gemini-3-flash] = %q, want high", got)
+	}
+
+	// Verify clone independence.
+	cloned := hints.clone()
+	cloned.MidConversationDeveloperInstructionsModelIDs["mutated"] = struct{}{}
+	cloned.ModelThinkingLevels["claude-opus-5-5-max"] = "low"
+	if _, leaked := hints.MidConversationDeveloperInstructionsModelIDs["mutated"]; leaked {
+		t.Fatal("clone() aliased MidConversationDeveloperInstructionsModelIDs")
+	}
+	if hints.ModelThinkingLevels["claude-opus-5-5-max"] != "max" {
+		t.Fatal("clone() aliased ModelThinkingLevels")
+	}
+
+	// Verify persistence round-trip preserves field 48 and thinking levels.
+	persisted := buildPersistedAntigravityCapabilityHintsValue("proj-1", "https://daily-cloudcode-pa.googleapis.com", hints)
+	restored, okRestore := parsePersistedAntigravityCapabilityHints(map[string]any{
+		antigravityPersistedHintsMetaKey: persisted,
+	}, "proj-1", "https://daily-cloudcode-pa.googleapis.com")
+	if !okRestore {
+		t.Fatal("parsePersistedAntigravityCapabilityHints() ok = false")
+	}
+	if _, exists := restored.MidConversationDeveloperInstructionsModelIDs["claude-opus-5-5-max"]; !exists {
+		t.Fatalf("restored MidConversationDeveloperInstructionsModelIDs missing claude-opus-5-5-max: %+v", restored.MidConversationDeveloperInstructionsModelIDs)
+	}
+	if got := restored.ModelThinkingLevels["claude-opus-5-5-max"]; got != "max" {
+		t.Fatalf("restored ModelThinkingLevels[claude-opus-5-5-max] = %q, want max", got)
+	}
+
+	// Verify v1alpha fetchConfig also parses field 48 (camelCase and snake_case) and merges it into hints.
+	cfg, okCfg := parseAntigravityAICodeConfig([]byte(`{
+		"availableModels": [
+			{"modelId": "claude-opus-5-5-max", "supportsMidConversationDeveloperInstructions": true},
+			{"model_id": "gemini-4-neon-max", "supports_mid_conversation_developer_instructions": true}
+		]
+	}`))
+	if !okCfg || cfg == nil || len(cfg.AvailableModels) != 2 {
+		t.Fatalf("parseAntigravityAICodeConfig(field 48) = (%+v, %v), want 2 models", cfg, okCfg)
+	}
+	if !cfg.AvailableModels[0].SupportsMidConversationDeveloperInstructions || !cfg.AvailableModels[1].SupportsMidConversationDeveloperInstructions {
+		t.Fatalf("AvailableModels field 48 not parsed: %+v", cfg.AvailableModels)
+	}
+	merged := mergeAntigravityAICodeConfigIntoHints(antigravityModelCapabilityHints{}, cfg, nil, true)
+	if _, okM1 := merged.MidConversationDeveloperInstructionsModelIDs["claude-opus-5-5-max"]; !okM1 {
+		t.Fatalf("merged MidConversationDeveloperInstructionsModelIDs missing claude-opus-5-5-max: %+v", merged.MidConversationDeveloperInstructionsModelIDs)
+	}
+	if _, okM2 := merged.MidConversationDeveloperInstructionsModelIDs["gemini-4-neon-max"]; !okM2 {
+		t.Fatalf("merged MidConversationDeveloperInstructionsModelIDs missing gemini-4-neon-max: %+v", merged.MidConversationDeveloperInstructionsModelIDs)
+	}
+
+	// Finding 8: Verify ModelDetails field 48 & modelThinkingLevels persist into the actual published KV snapshot
+	// and round-trip cleanly, while keeping independent AICode thinking enum 6 -> XHIGH unchanged.
+	resetAntigravityCapabilityCache()
+	t.Cleanup(resetAntigravityCapabilityCache)
+	t.Setenv("USE_AICODE", "0")
+
+	kvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(kvSrv.Close)
+
+	id := "ag-kv-field48-max"
+	full := &coreauth.Auth{
+		ID:       id,
+		Provider: "antigravity",
+		Status:   coreauth.StatusActive,
+		Metadata: map[string]any{
+			"access_token": "tok-kv-f48",
+			"project_id":   "proj-kv-f48",
+			"base_url":     kvSrv.URL,
+		},
+	}
+	adapter := &antigravityEnumTestAdapter{
+		fakeAntigravityClusterAdapter: &fakeAntigravityClusterAdapter{
+			minimal: map[string]*coreauth.Auth{id: full.Clone()},
+			full:    map[string]*coreauth.Auth{id: full.Clone()},
+		},
+		kvStore: &runtimeKVTestAdapter{},
+	}
+	rt, errRT := NewRuntime(&config.Config{})
+	if errRT != nil {
+		t.Fatal(errRT)
+	}
+	rt.SetClusterAdapter(adapter)
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+
+	rt.applyCoreAuthAddOrUpdate(coreauth.WithSkipPersist(t.Context()), full.Clone())
+	rt.WaitAntigravityProbes()
+
+	if len(adapter.raw) == 0 {
+		t.Fatal("expected published KV snapshot")
+	}
+	kvMidConv, kvLevels := parseAntigravityKVModelCapabilityExtensions(ojson.ParseBytes(adapter.raw))
+	if _, ok := kvMidConv["claude-opus-5-5-max"]; !ok {
+		t.Fatalf("KV snapshot missing field 48 claude-opus-5-5-max: raw=%s parsed=%+v", adapter.raw, kvMidConv)
+	}
+	if _, ok := kvMidConv["gemini-4-neon-max"]; !ok {
+		t.Fatalf("KV snapshot missing field 48 gemini-4-neon-max: raw=%s parsed=%+v", adapter.raw, kvMidConv)
+	}
+	if got := kvLevels["claude-opus-5-5-max"]; got != "max" {
+		t.Fatalf("KV snapshot modelThinkingLevels[claude-opus-5-5-max] = %q, want max (raw=%s)", got, adapter.raw)
+	}
+	if got := kvLevels["gemini-4-neon-xhigh"]; got != "xhigh" {
+		t.Fatalf("KV snapshot modelThinkingLevels[gemini-4-neon-xhigh] = %q, want xhigh (raw=%s)", got, adapter.raw)
+	}
+	if got := canonicalizeAntigravityAICodeThinkingLevelEnum(6); got != "XHIGH" {
+		t.Fatalf("canonicalizeAntigravityAICodeThinkingLevelEnum(6) = %q, want XHIGH", got)
 	}
 }

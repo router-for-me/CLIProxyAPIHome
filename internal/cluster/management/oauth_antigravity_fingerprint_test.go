@@ -30,8 +30,8 @@ func TestAntigravityLoadCodeAssistUsesSDKFingerprint(t *testing.T) {
 		if want := home.AntigravityRequestUserAgent(""); gotUA != want {
 			t.Errorf("User-Agent = %q, want Home Hub fingerprint %q", gotUA, want)
 		}
-		if !strings.Contains(gotUA, "antigravity/hub/2.35.2") || !strings.Contains(gotUA, "cl=1029311855") {
-			t.Errorf("User-Agent = %q, want Hub 2.35.2 floor with cl=1029311855", gotUA)
+		if !strings.Contains(gotUA, "antigravity/hub/2.36.0") || !strings.Contains(gotUA, "cl=1031268331") {
+			t.Errorf("User-Agent = %q, want Hub 2.36.0 floor with cl=1031268331", gotUA)
 		}
 		for _, name := range []string{"Accept", "X-Goog-Api-Client"} {
 			if got := req.Header.Get(name); got != "" {
@@ -51,7 +51,7 @@ func TestAntigravityLoadCodeAssistUsesSDKFingerprint(t *testing.T) {
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     make(http.Header),
-			Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"diagnostic-project"}`)),
+			Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"diagnostic-project","paidTier":{"id":"g1-pro-tier"}}`)),
 			Request:    req,
 		}, nil
 	})
@@ -79,10 +79,10 @@ func TestAntigravityOnboardUserUsesPureGoHubFingerprintAndCamelCaseProtoJSON(t *
 		if gotUA != wantUA {
 			t.Errorf("User-Agent = %q, want %q", gotUA, wantUA)
 		}
-		if !strings.Contains(gotUA, "antigravity/hub/2.35.2") || !strings.Contains(gotUA, "cl=1029311855") {
-			t.Errorf("User-Agent = %q, want Hub 2.35.2 floor with cl=1029311855", gotUA)
+		if !strings.Contains(gotUA, "antigravity/hub/2.36.0") || !strings.Contains(gotUA, "cl=1031268331") {
+			t.Errorf("User-Agent = %q, want Hub 2.36.0 floor with cl=1031268331", gotUA)
 		}
-		if strings.Contains(gotUA, "google-api-nodejs-client/") {
+		if strings.Contains(gotUA, "google-api-nodejs-client/") || strings.Contains(gotUA, "gl-node") {
 			t.Errorf("User-Agent still carries legacy nodejs suffix: %q", gotUA)
 		}
 		for _, name := range []string{"Accept", "X-Goog-Api-Client"} {
@@ -95,7 +95,7 @@ func TestAntigravityOnboardUserUsesPureGoHubFingerprintAndCamelCaseProtoJSON(t *
 			t.Fatal(errRead)
 		}
 		body := string(bodyBytes)
-		for _, want := range []string{`"tierId":"free-tier"`, `"ideType":"ANTIGRAVITY"`, `"ideName":"antigravity"`, `"ideVersion":"2.35.2"`} {
+		for _, want := range []string{`"tierId":"free-tier"`, `"ideType":"ANTIGRAVITY"`} {
 			if !strings.Contains(body, want) {
 				t.Errorf("onboardUser body missing %s: %s", want, body)
 			}

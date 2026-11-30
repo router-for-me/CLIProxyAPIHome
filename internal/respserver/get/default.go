@@ -125,11 +125,13 @@ func handleDefaultAICodeToken(ctx context.Context, env dispatch.Env, jsonArg str
 
 	grantScope := strings.TrimSpace(gjson.Get(jsonArg, "grant_scope").String())
 	observedAccessTokenSHA256 := strings.TrimSpace(gjson.Get(jsonArg, "access_token_sha256").String())
-	result, errMint := env.Runtime.MintAntigravityAICodeToken(ctx, authIndex, grantScope, observedAccessTokenSHA256)
+	forceRefresh := gjson.Get(jsonArg, "force_refresh").Bool()
+	rejectedAICodeTokenSHA256 := strings.TrimSpace(gjson.Get(jsonArg, "rejected_aicode_token_sha256").String())
+	result, errMint := env.Runtime.MintAntigravityAICodeTokenWithForceRefresh(ctx, authIndex, grantScope, observedAccessTokenSHA256, forceRefresh, rejectedAICodeTokenSHA256)
 	if errMint != nil {
 		return dispatch.BulkString([]byte(buildAICodeTokenErrorJSON(errMint)))
 	}
-	if strings.TrimSpace(result.AccessToken) == "" || result.ExpiresIn <= 0 ||
+	if strings.TrimSpace(result.AccessToken) == "" || result.ExpiresIn <= 0 || strings.TrimSpace(result.Scope) == "" ||
 		(strings.TrimSpace(result.VerifiedGrantScope) == "" && strings.TrimSpace(result.VerifiedAccessTokenSHA256) == "") {
 		return dispatch.BulkString([]byte(buildTypedErrorJSON("refresh_temporarily_unavailable", "aicode token mint temporarily unavailable", "", nil)))
 	}
@@ -137,11 +139,13 @@ func handleDefaultAICodeToken(ctx context.Context, env dispatch.Env, jsonArg str
 	payload := struct {
 		AccessToken               string `json:"access_token"`
 		ExpiresIn                 int    `json:"expires_in"`
+		Scope                     string `json:"scope"`
 		VerifiedGrantScope        string `json:"verified_grant_scope,omitempty"`
 		VerifiedAccessTokenSHA256 string `json:"verified_access_token_sha256,omitempty"`
 	}{
 		AccessToken:               result.AccessToken,
 		ExpiresIn:                 result.ExpiresIn,
+		Scope:                     result.Scope,
 		VerifiedGrantScope:        result.VerifiedGrantScope,
 		VerifiedAccessTokenSHA256: result.VerifiedAccessTokenSHA256,
 	}

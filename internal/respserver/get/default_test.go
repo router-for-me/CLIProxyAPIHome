@@ -3,6 +3,7 @@ package get
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -298,7 +299,7 @@ func TestHandleDefaultGETAICodeTokenHandoff(t *testing.T) {
 			_, _ = fmt.Fprint(w, `{"error":"temporarily_unavailable"}`)
 		default:
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprint(w, `{"access_token":"short-lived-aicode-tok","expires_in":3600}`)
+			_, _ = fmt.Fprint(w, `{"access_token":"short-lived-aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
 		}
 	}))
 	t.Cleanup(tokenSrv.Close)
@@ -580,10 +581,10 @@ func TestHandleDefaultGETAICodeTokenGrantIdentityBindingAndSensitiveReply(t *tes
 		switch r.FormValue("refresh_token") {
 		case "secret-refresh-a":
 			mintedForA.Add(1)
-			_, _ = fmt.Fprint(w, `{"access_token":"aicode-tok-account-a","expires_in":3600}`)
+			_, _ = fmt.Fprint(w, `{"access_token":"aicode-tok-account-a","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
 		case "secret-refresh-b":
 			mintedForB.Add(1)
-			_, _ = fmt.Fprint(w, `{"access_token":"aicode-tok-account-b","expires_in":3600}`)
+			_, _ = fmt.Fprint(w, `{"access_token":"aicode-tok-account-b","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
 		default:
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = fmt.Fprint(w, `{"error":"invalid_grant"}`)
@@ -751,5 +752,120 @@ func TestHandleDefaultGETAICodeTokenGrantIdentityBindingAndSensitiveReply(t *tes
 	}
 	if gjson.GetBytes(replyHashB.BulkString, "verified_grant_scope").Exists() {
 		t.Fatalf("replyHashB unexpectedly included verified_grant_scope: %s", string(replyHashB.BulkString))
+	}
+}
+
+func TestHandleDefaultAICodeTokenScopeAndForceRefreshParity(t *testing.T) {
+	home.ResetAntigravityAICodeProbeCachesForTest()
+	t.Cleanup(home.ResetAntigravityAICodeProbeCachesForTest)
+
+	const aicodeScope = "https://www.googleapis.com/auth/aicode"
+	var tokenCalls atomic.Int32
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := tokenCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"aicode-tok-T%d","expires_in":3600,"scope":%q}`, n, aicodeScope)
+	}))
+	t.Cleanup(tokenSrv.Close)
+
+	v1internalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"models":{"gemini-3-flash":{"model":"MODEL_GEMINI_3_FLASH"}}}`)
+	}))
+	t.Cleanup(v1internalSrv.Close)
+
+	restoreEndpoint := home.SetAntigravityAICodeTokenEndpointForTest(tokenSrv.URL)
+	t.Cleanup(restoreEndpoint)
+
+	now := time.Date(2026, 11, 29, 15, 0, 0, 0, time.UTC)
+	restoreNow := home.SetAntigravityNowFuncForTest(func() time.Time { return now })
+	t.Cleanup(restoreNow)
+
+	ctx := context.Background()
+	rt, repo, _ := newGetTestRuntimeWithRepo(t)
+
+	agAuth := &coreauth.Auth{
+		ID:       "ag-resp-force-refresh",
+		Index:    "ag-resp-force-refresh",
+		Provider: "antigravity",
+		Status:   coreauth.StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "broad-oauth-token",
+			"refresh_token": "secret-refresh-token-force",
+			"project_id":    "proj-force",
+			"base_url":      v1internalSrv.URL,
+		},
+	}
+	if _, errUpsert := repo.UpsertAuth(ctx, agAuth, "create"); errUpsert != nil {
+		t.Fatalf("UpsertAuth() error = %v", errUpsert)
+	}
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(agAuth.ID) })
+
+	dispatched, errSan := home.SanitizeAuthForDownstream(agAuth, rt.Config())
+	if errSan != nil {
+		t.Fatalf("SanitizeAuthForDownstream() error = %v", errSan)
+	}
+	grantScope, _ := dispatched.Metadata[coreauth.AntigravitySignatureGrantScopeMetadataKey].(string)
+	authIndex := dispatched.EnsureIndex()
+	sha256Hex := func(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+
+	// 1. Pre-warm Home AICode token cache with T1 and verify "scope" is emitted.
+	req1 := fmt.Sprintf(`{"type":"aicode-token","auth_index":%q,"grant_scope":%q}`, authIndex, grantScope)
+	reply1 := handleDefault(ctx, dispatch.Env{Runtime: rt}, []string{"GET", req1})
+	if reply1.Kind != dispatch.ReplyKindBulkString || !reply1.Sensitive {
+		t.Fatalf("reply1 = (kind=%v, sensitive=%v), want (BulkString, true)", reply1.Kind, reply1.Sensitive)
+	}
+	if gotTok := gjson.GetBytes(reply1.BulkString, "access_token").String(); gotTok != "aicode-tok-T1" {
+		t.Fatalf("reply1 access_token = %q, want aicode-tok-T1; body=%s", gotTok, string(reply1.BulkString))
+	}
+	if gotScope := gjson.GetBytes(reply1.BulkString, "scope").String(); gotScope != aicodeScope {
+		t.Fatalf("reply1 scope = %q, want %q; body=%s", gotScope, aicodeScope, string(reply1.BulkString))
+	}
+	if tokenCalls.Load() != 1 {
+		t.Fatalf("tokenCalls = %d, want 1", tokenCalls.Load())
+	}
+
+	// 2. force_refresh=true + rejected_aicode_token_sha256=sha256(T1) evicts T1, re-mints T2, and returns scope.
+	req2 := fmt.Sprintf(`{"type":"aicode-token","auth_index":%q,"grant_scope":%q,"force_refresh":true,"rejected_aicode_token_sha256":%q}`, authIndex, grantScope, sha256Hex("aicode-tok-T1"))
+	reply2 := handleDefault(ctx, dispatch.Env{Runtime: rt}, []string{"GET", req2})
+	if reply2.Kind != dispatch.ReplyKindBulkString || !reply2.Sensitive {
+		t.Fatalf("reply2 = (kind=%v, sensitive=%v), want (BulkString, true)", reply2.Kind, reply2.Sensitive)
+	}
+	if gotTok := gjson.GetBytes(reply2.BulkString, "access_token").String(); gotTok != "aicode-tok-T2" {
+		t.Fatalf("reply2 access_token = %q, want aicode-tok-T2; body=%s", gotTok, string(reply2.BulkString))
+	}
+	if gotScope := gjson.GetBytes(reply2.BulkString, "scope").String(); gotScope != aicodeScope {
+		t.Fatalf("reply2 scope = %q, want %q; body=%s", gotScope, aicodeScope, string(reply2.BulkString))
+	}
+	if tokenCalls.Load() != 2 {
+		t.Fatalf("tokenCalls = %d, want 2", tokenCalls.Load())
+	}
+
+	// 3. Mismatched stale fingerprint sha256(T1) keeps fresh T2 cached without re-minting.
+	reply3 := handleDefault(ctx, dispatch.Env{Runtime: rt}, []string{"GET", req2})
+	if reply3.Kind != dispatch.ReplyKindBulkString || !reply3.Sensitive {
+		t.Fatalf("reply3 = (kind=%v, sensitive=%v), want (BulkString, true)", reply3.Kind, reply3.Sensitive)
+	}
+	if gotTok := gjson.GetBytes(reply3.BulkString, "access_token").String(); gotTok != "aicode-tok-T2" {
+		t.Fatalf("reply3 access_token = %q, want cached aicode-tok-T2; body=%s", gotTok, string(reply3.BulkString))
+	}
+	if gotScope := gjson.GetBytes(reply3.BulkString, "scope").String(); gotScope != aicodeScope {
+		t.Fatalf("reply3 scope = %q, want %q; body=%s", gotScope, aicodeScope, string(reply3.BulkString))
+	}
+	if tokenCalls.Load() != 2 {
+		t.Fatalf("mismatched fingerprint unexpectedly re-minted: tokenCalls = %d, want 2", tokenCalls.Load())
+	}
+
+	// 4. force_refresh=true with empty or malformed rejected_aicode_token_sha256 MUST NOT evict valid cached T2.
+	for _, badReq := range []string{
+		fmt.Sprintf(`{"type":"aicode-token","auth_index":%q,"grant_scope":%q,"force_refresh":true}`, authIndex, grantScope),
+		fmt.Sprintf(`{"type":"aicode-token","auth_index":%q,"grant_scope":%q,"force_refresh":true,"rejected_aicode_token_sha256":"not-hex"}`, authIndex, grantScope),
+	} {
+		replyBad := handleDefault(ctx, dispatch.Env{Runtime: rt}, []string{"GET", badReq})
+		if replyBad.Kind != dispatch.ReplyKindBulkString || !replyBad.Sensitive {
+			t.Fatalf("replyBad = (kind=%v, sensitive=%v), want (BulkString, true)", replyBad.Kind, replyBad.Sensitive)
+		}
+		if gotTok := gjson.GetBytes(replyBad.BulkString, "access_token").String(); gotTok != "aicode-tok-T2" || tokenCalls.Load() != 2 {
+			t.Fatalf("invalid fingerprint force_refresh = (%s, calls=%d), want cached aicode-tok-T2 with 2 calls", string(replyBad.BulkString), tokenCalls.Load())
+		}
 	}
 }
