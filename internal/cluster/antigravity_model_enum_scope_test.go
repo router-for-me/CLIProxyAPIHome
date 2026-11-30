@@ -32,8 +32,9 @@ func TestAntigravityModelEnumScopeFencesRestoredCredential(t *testing.T) {
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
 	auth := &coreauth.Auth{ID: id, Index: id, Provider: "antigravity", Status: coreauth.StatusActive,
-		CreatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		Metadata:  map[string]any{"access_token": "access", "refresh_token": "refresh", "project_id": "project", "base_url": srv.URL}}
+		CreatedAt:  time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Attributes: map[string]string{"base_url": srv.URL},
+		Metadata:   map[string]any{"access_token": "access", "refresh_token": "refresh", "project_id": "project"}}
 	if _, errInsert := repo.UpsertAuth(ctx, auth, "create"); errInsert != nil {
 		t.Fatal(errInsert)
 	}
@@ -112,7 +113,8 @@ func TestAntigravityModelEnumsWithProjectAliasesInDatabase(t *testing.T) {
 			id := "project-alias-" + alias
 			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
 			credential := &coreauth.Auth{ID: id, Index: id, Provider: "antigravity", Status: coreauth.StatusActive,
-				Metadata: map[string]any{"access_token": "access", "refresh_token": "refresh", alias: "my-project", "base_url": srv.URL}}
+				Attributes: map[string]string{"base_url": srv.URL},
+				Metadata:   map[string]any{"access_token": "access", "refresh_token": "refresh", alias: "my-project"}}
 			if _, errInsert := repo.UpsertAuth(ctx, credential, "create"); errInsert != nil {
 				t.Fatal(errInsert)
 			}
@@ -167,15 +169,15 @@ func TestAntigravityTokenlessClusterProjectionGrantSwapRevokesStaleModelsOnProbe
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
 
 	grant1 := &coreauth.Auth{
-		ID:       id,
-		Index:    id,
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         id,
+		Index:      id,
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": srv.URL},
 		Metadata: map[string]any{
 			"access_token":  "access-grant-1",
 			"refresh_token": "refresh-grant-1",
 			"project_id":    "proj-cluster-swap",
-			"base_url":      srv.URL,
 		},
 	}
 	if _, errInsert := repo.UpsertAuth(ctx, grant1, "create"); errInsert != nil {
@@ -288,15 +290,15 @@ func TestAntigravityColdStartAndDisableReenablePreserveGrantMismatchOnProbeFailu
 	})
 
 	seedAuth := &coreauth.Auth{
-		ID:       seedID,
-		Index:    seedID,
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         seedID,
+		Index:      seedID,
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": srv.URL},
 		Metadata: map[string]any{
 			"access_token":  "access-cold-seed-1",
 			"refresh_token": "refresh-cold-seed-1",
 			"project_id":    "proj-cluster-cold",
-			"base_url":      srv.URL,
 		},
 	}
 	if _, errInsert := repo.UpsertAuth(ctx, seedAuth, "create"); errInsert != nil {
@@ -324,15 +326,15 @@ func TestAntigravityColdStartAndDisableReenablePreserveGrantMismatchOnProbeFailu
 	// Insert a brand-new auth ID (never seen in any in-memory cache -> true cold start)
 	// whose DB record has Grant 2 credentials alongside stale Grant 1 persisted hints.
 	coldGrant2 := &coreauth.Auth{
-		ID:       coldID,
-		Index:    coldID,
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         coldID,
+		Index:      coldID,
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": srv.URL},
 		Metadata: map[string]any{
 			"access_token":                 "access-cold-grant-2",
 			"refresh_token":                "refresh-cold-grant-2",
 			"project_id":                   "proj-cluster-cold",
-			"base_url":                     srv.URL,
 			"antigravity_capability_hints": persistedGrant1Hints,
 		},
 	}

@@ -72,90 +72,43 @@ func TestParseAntigravityDeprecatedModelReroutesAndPersistenceRoundTrip(t *testi
 	}
 }
 
-func TestSynthesizeAntigravityOrchestratorModelsAndDeprecatedAliases(t *testing.T) {
-	t.Run("synthesizes orchestrator models and publishes deprecated aliases when targets exist", func(t *testing.T) {
-		body := []byte(`{
-			"models": {
-				"gemini-4-carbon-high": {"model": "MODEL_PLACEHOLDER_M400"},
-				"gemini-4-hydrogen-high": {"model": "MODEL_PLACEHOLDER_M401"}
-			},
-			"webSearchModelIds": ["gemini-4-carbon-high"],
-			"deprecatedModelIds": {
-				"gemini-3.8-flash": {"newModelId": "gemini-4-hydrogen-high", "newModelEnum": "MODEL_PLACEHOLDER_M401"},
-				"gemini-missing-target": {"newModelId": "nonexistent-model"}
-			}
-		}`)
-		hints, ok := parseAntigravityModelCapabilityHints(body)
-		if !ok {
-			t.Fatal("parseAntigravityModelCapabilityHints() ok = false")
+func TestAntigravityOrchestratorRequiresBusinessAndExactCatalogID(t *testing.T) {
+	hints, ok := parseAntigravityModelCapabilityHints([]byte(`{
+		"models": {
+			"gemini-4-carbon-high": {"model":"MODEL_PLACEHOLDER_M400"},
+			"gemini-4-hydrogen-high": {"model":"MODEL_PLACEHOLDER_M401","description":"Catalog target"},
+			"gemini-pro-orchestrator": {"model":"MODEL_PLACEHOLDER_M667", "description":"Authorized business model"}
+		},
+		"deprecatedModelIds": {
+			"gemini-3.8-flash": {"newModelId":"gemini-4-hydrogen-high"},
+			"gemini-missing-target": {"newModelId":"nonexistent-model"}
 		}
-		for _, wantModel := range []struct {
-			id   string
-			enum string
-		}{
-			{id: antigravityOrchestratorProModelID, enum: antigravityOrchestratorProModelEnum},
-			{id: antigravityOrchestratorProG1ModelID, enum: antigravityOrchestratorProModelEnum},
-			{id: antigravityOrchestratorWorkerModelID, enum: antigravityOrchestratorWorkerModelEnum},
-		} {
-			if _, exists := hints.ModelIDs[wantModel.id]; !exists {
-				t.Fatalf("hints.ModelIDs missing synthesized orchestrator model %q: %v", wantModel.id, hints.ModelIDs)
-			}
-			if gotEnum := hints.modelEnums[wantModel.id]; gotEnum != wantModel.enum {
-				t.Fatalf("hints.modelEnums[%q] = %q, want %q", wantModel.id, gotEnum, wantModel.enum)
-			}
+	}`))
+	if !ok {
+		t.Fatal("invalid fixture catalog")
+	}
+	rt := &Runtime{cfg: &config.Config{}}
+	auth := &coreauth.Auth{ID: "ag-catalog", Provider: "antigravity", Status: coreauth.StatusActive}
+	for _, mode := range []string{"", "business_agent_platform_paygo", "business_licensed_enterprise"} {
+		auth.Metadata = map[string]any{"auth_mode": mode}
+		byID := make(map[string]*ModelInfo)
+		for _, model := range rt.antigravityModelsForHints(auth, hints) {
+			byID[model.ID] = model
 		}
-		if _, hasWS := hints.WebSearchModelIDs[antigravityOrchestratorProModelID]; !hasWS {
-			t.Fatalf("orchestrator pro did not inherit web search capability from base model: %v", hints.WebSearchModelIDs)
+		orchestrator := byID[antigravityOrchestratorProModelID]
+		if (orchestrator != nil) != (mode != "") || (orchestrator != nil && orchestrator.Description != "Authorized business model") {
+			t.Errorf("mode %q: unexpected orchestrator descriptor: %+v", mode, orchestrator)
 		}
-
-		rt := &Runtime{cfg: &config.Config{}}
-		auth := &coreauth.Auth{ID: "ag-synth", Provider: "antigravity", Status: coreauth.StatusActive}
-		models, _ := rt.antigravityModelsAndCandidatesForHintsWithConfig(auth, hints, &config.Config{})
-		byID := make(map[string]*ModelInfo, len(models))
-		for _, m := range models {
-			byID[m.ID] = m
+		if byID[antigravityOrchestratorProG1ModelID] != nil || byID[antigravityOrchestratorWorkerModelID] != nil || byID["gemini-missing-target"] != nil {
+			t.Errorf("mode %q: model absent from the catalog was synthesized", mode)
 		}
-		for _, id := range []string{
-			antigravityOrchestratorProModelID,
-			antigravityOrchestratorProG1ModelID,
-			antigravityOrchestratorWorkerModelID,
-			"gemini-3.8-flash",
-		} {
-			if byID[id] == nil {
-				t.Fatalf("published models missing %q", id)
-			}
+		if alias := byID["gemini-3.8-flash"]; alias == nil || alias.SourceModelID != "gemini-4-hydrogen-high" {
+			t.Errorf("mode %q: authorized deprecated alias = %+v", mode, alias)
 		}
-		if byID["gemini-missing-target"] != nil {
-			t.Fatal("deprecated alias whose target is absent should not be published")
-		}
-		if byID["gemini-3.8-flash"].SourceModelID != "gemini-4-hydrogen-high" {
-			t.Fatalf("deprecated alias SourceModelID = %q, want gemini-4-hydrogen-high", byID["gemini-3.8-flash"].SourceModelID)
-		}
-		proCaps := byID[antigravityOrchestratorProModelID].NativeCapabilities
-		if proCaps == nil || proCaps.WebSearch == nil || !*proCaps.WebSearch {
-			t.Fatalf("orchestrator pro NativeCapabilities.WebSearch = %+v, want true", proCaps)
-		}
-	})
-
-	t.Run("does not synthesize orchestrator models when base models are absent", func(t *testing.T) {
-		body := []byte(`{"models":{"claude-sonnet-4-5":{"model":"MODEL_CLAUDE"}}}`)
-		hints, ok := parseAntigravityModelCapabilityHints(body)
-		if !ok {
-			t.Fatal("parseAntigravityModelCapabilityHints() ok = false")
-		}
-		for _, synthID := range []string{
-			antigravityOrchestratorProModelID,
-			antigravityOrchestratorProG1ModelID,
-			antigravityOrchestratorWorkerModelID,
-		} {
-			if _, exists := hints.ModelIDs[synthID]; exists {
-				t.Fatalf("synthesized %q without base model", synthID)
-			}
-		}
-	})
+	}
 }
 
-func TestAntigravityModelEnumPublicationIncludesDeprecatedAndOrchestrator(t *testing.T) {
+func TestAntigravityModelEnumPublicationIncludesAuthorizedCatalogCapabilities(t *testing.T) {
 	resetAntigravityCapabilityCache()
 	t.Cleanup(resetAntigravityCapabilityCache)
 
@@ -163,8 +116,11 @@ func TestAntigravityModelEnumPublicationIncludesDeprecatedAndOrchestrator(t *tes
 		_, _ = fmt.Fprint(w, `{
 			"models": {
 				"gemini-4-carbon-high": {"model": "MODEL_PLACEHOLDER_M400"},
-				"gemini-4-hydrogen-high": {"model": "MODEL_PLACEHOLDER_M401"}
+				"gemini-4-hydrogen-high": {"model":"MODEL_PLACEHOLDER_M401", "supportsAdaptiveThinking":true, "supportsThoughtCirculation":true, "supportsDeferredToolLoading":true},
+				"gemini-pro-orchestrator": {"model":"MODEL_PLACEHOLDER_M667"},
+				"gemini-flash-worker-agy": {"model":"MODEL_PLACEHOLDER_M669", "disabled":true, "supportsAdaptiveThinking":true}
 			},
+			"tiered_model_ids": {"flash_lite":["gemini-4-hydrogen-high"], "flash":["gemini-4-carbon-high","gemini-flash-worker-agy"], "pro":["gemini-pro-orchestrator"]},
 			"deprecatedModelIds": {
 				"gemini-3.8-flash": {"newModelId": "gemini-4-hydrogen-high", "newModelEnum": "MODEL_PLACEHOLDER_M401"}
 			}
@@ -174,11 +130,12 @@ func TestAntigravityModelEnumPublicationIncludesDeprecatedAndOrchestrator(t *tes
 
 	const id = "enum-deprecation-pub"
 	full := &coreauth.Auth{
-		ID:        id,
-		Provider:  "antigravity",
-		Status:    coreauth.StatusActive,
-		CreatedAt: time.Unix(200, 0),
-		Metadata:  map[string]any{"access_token": "tok", "refresh_token": "ref", "base_url": srv.URL},
+		ID:         id,
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		CreatedAt:  time.Unix(200, 0),
+		Attributes: map[string]string{"base_url": srv.URL},
+		Metadata:   map[string]any{"access_token": "tok", "refresh_token": "ref", "auth_mode": "business_licensed_enterprise"},
 	}
 	adapter := &antigravityEnumTestAdapter{
 		fakeAntigravityClusterAdapter: &fakeAntigravityClusterAdapter{
@@ -199,11 +156,29 @@ func TestAntigravityModelEnumPublicationIncludesDeprecatedAndOrchestrator(t *tes
 	if len(adapter.raw) == 0 {
 		t.Fatal("expected KV enum snapshot to be published")
 	}
-	if got := ojson.GetBytes(adapter.raw, "models.gemini-pro-orchestrator").String(); got != antigravityOrchestratorProModelEnum {
-		t.Fatalf("KV models.gemini-pro-orchestrator = %q, want %q (raw=%s)", got, antigravityOrchestratorProModelEnum, adapter.raw)
+	if got := ojson.GetBytes(adapter.raw, "models.gemini-pro-orchestrator").String(); got != "MODEL_PLACEHOLDER_M667" {
+		t.Fatalf("KV models.gemini-pro-orchestrator = %q, want %q (raw=%s)", got, "MODEL_PLACEHOLDER_M667", adapter.raw)
 	}
-	if got := ojson.GetBytes(adapter.raw, "models.gemini-flash-worker-agy").String(); got != antigravityOrchestratorWorkerModelEnum {
-		t.Fatalf("KV models.gemini-flash-worker-agy = %q, want %q", got, antigravityOrchestratorWorkerModelEnum)
+	root := ojson.ParseBytes(adapter.raw)
+	if root.Get("models.gemini-flash-worker-agy").Exists() {
+		t.Fatal("disabled model was published")
+	}
+	for _, field := range []string{"adaptiveThinkingModelIds", "thoughtCirculationModelIds", "deferredToolLoadingModelIds", "tieredModelIds.flashLite"} {
+		items := root.Get(field).Array()
+		if len(items) != 1 || items[0].Str != "gemini-4-hydrogen-high" {
+			t.Errorf("%s = %s, want only the enabled model", field, root.Get(field).Raw)
+		}
+	}
+	if items := root.Get("tieredModelIds.flash").Array(); len(items) != 1 || items[0].Str != "gemini-4-carbon-high" {
+		t.Errorf("disabled model was not removed from tier: %s", root.Get("tieredModelIds.flash").Raw)
+	}
+	if root.Get("tieredModelIds.pro.0").Str != antigravityOrchestratorProModelID || root.Get("scope").Str != antigravityModelEnumScope(full) {
+		t.Errorf("incorrect scoped catalog: %s", root.Raw)
+	}
+	consumer := full.Clone()
+	delete(consumer.Metadata, "auth_mode")
+	if antigravityModelEnumScope(consumer) == root.Get("scope").Str {
+		t.Fatal("consumer can address business snapshot")
 	}
 	if got := ojson.GetBytes(adapter.raw, `deprecatedReroutes.gemini-3\.8-flash`).String(); got != "gemini-4-hydrogen-high" {
 		t.Fatalf("KV deprecatedReroutes = %q, want gemini-4-hydrogen-high (raw=%s)", got, adapter.raw)
@@ -340,13 +315,13 @@ func TestAntigravityModelDetailsField48AndThinkingLevelMax(t *testing.T) {
 
 	id := "ag-kv-field48-max"
 	full := &coreauth.Auth{
-		ID:       id,
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         id,
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": kvSrv.URL},
 		Metadata: map[string]any{
 			"access_token": "tok-kv-f48",
 			"project_id":   "proj-kv-f48",
-			"base_url":     kvSrv.URL,
 		},
 	}
 	adapter := &antigravityEnumTestAdapter{

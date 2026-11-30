@@ -200,15 +200,15 @@ func TestResolveAntigravityAICodeModeAndV1InternalZeroV1AlphaCalls(t *testing.T)
 			},
 		}
 		auth := &coreauth.Auth{
-			ID:        "ag-v1internal-only",
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: time.Unix(100, 0),
+			ID:         "ag-v1internal-only",
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  time.Unix(100, 0),
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-full",
 				"refresh_token": "ref-full",
 				"project_id":    "proj-1",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 
@@ -403,7 +403,8 @@ func TestAntigravityV1AlphaFullProbeCapabilitiesKVSchemaAndPersistence(t *testin
 					"model": "MODEL_GEMINI_3_PRO",
 					"supportsAdaptiveThinking": true,
 					"supportsThoughtCirculation": true
-				}
+				},
+				"legacy-only": {"model": "MODEL_LEGACY", "supportsAdaptiveThinking": true}
 			},
 			"webSearchModelIds": ["gemini-3-pro"]
 		}`)
@@ -448,6 +449,8 @@ func TestAntigravityV1AlphaFullProbeCapabilitiesKVSchemaAndPersistence(t *testin
 						"name": "exp-agent-main",
 						"model": {
 							"modelId": "gemini-3-pro",
+							"supportsAdaptiveThinking": true,
+							"supportsThoughtCirculation": true,
 							"supportsDeferredToolLoading": true,
 							"supportedFeatures": ["SEARCH_AS_A_TOOL"]
 						},
@@ -610,6 +613,12 @@ func TestAntigravityV1AlphaFullProbeCapabilitiesKVSchemaAndPersistence(t *testin
 
 	// Verify ModelDetails capabilities and persistence round-trip + backward compatibility.
 	cached := rt.cachedAntigravityHints(full)
+	if _, leaked := cached.ModelIDs["legacy-only"]; leaked || root.Get("models.legacy-only").Exists() {
+		t.Fatal("v1internal-only model leaked into the selected v1alpha catalog")
+	}
+	if _, leaked := cached.AdaptiveThinkingModelIDs["legacy-only"]; leaked {
+		t.Fatal("v1internal-only capability leaked into the selected v1alpha catalog")
+	}
 	if _, ok := cached.AdaptiveThinkingModelIDs["gemini-3-pro"]; !ok {
 		t.Fatalf("missing AdaptiveThinkingModelIDs[gemini-3-pro]: %+v", cached.AdaptiveThinkingModelIDs)
 	}
@@ -661,12 +670,12 @@ func TestAntigravityV1AlphaFullProbeCapabilitiesKVSchemaAndPersistence(t *testin
 		t.Fatalf("legacy persisted hints failed backward-compat parse: ok=%v hints=%+v", okLegacy, legacyHints)
 	}
 
-	// Under Hub 2.36.0, fetchLicenses requires non-empty string userTier: {"licenses":[]} cleanly falls back to v1internal without retaining stale tier.
+	// An empty license response fails validation and must not replace a verified snapshot.
 	licensesBody.Store(`{"licenses":[]}`)
 	now = now.Add(antigravityCapabilityCacheTTL + time.Minute)
 	_, refreshed := rt.fetchAntigravityModelCapabilityHints(t.Context(), full)
-	if refreshed.AICodeUserTier != "" || refreshed.AICodeUserTierEndpoint != "" || refreshed.AICodeFlagsLoaded {
-		t.Fatalf("empty licenses should fall back cleanly to v1internal and clear stale AICode metadata: tier=%q ep=%q flags=%v", refreshed.AICodeUserTier, refreshed.AICodeUserTierEndpoint, refreshed.AICodeFlagsLoaded)
+	if refreshed.revision != cached.revision || refreshed.AICodeUserTier != "g1-ultra-tier" || refreshed.AICodeUserTierEndpoint != wantEndpointFP || !refreshed.AICodeFlagsLoaded {
+		t.Fatalf("empty licenses replaced the verified catalog: %+v", refreshed)
 	}
 	if licenseCalls.Load() != 2 {
 		t.Fatalf("expected second fetchLicenses call, got %d", licenseCalls.Load())
@@ -718,13 +727,13 @@ func TestAntigravityV1AlphaFetchLicensesGatingInAutoVsV1Alpha(t *testing.T) {
 	t.Setenv("AICODE_ENDPOINT_URL", aicodeSrv.URL)
 
 	auth := &coreauth.Auth{
-		ID:       "ag-license-gate",
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         "ag-license-gate",
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": v1internalSrv.URL},
 		Metadata: map[string]any{
 			"access_token":  "tok-1",
 			"refresh_token": "ref-1",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 
@@ -839,13 +848,13 @@ func TestAntigravityV1AlphaProdPreprodConsistencyAndTierProvenanceIsolation(t *t
 		},
 	}
 	auth := &coreauth.Auth{
-		ID:       "ag-preprod-test",
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         "ag-preprod-test",
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": v1internalSrv.URL},
 		Metadata: map[string]any{
 			"access_token":  "tok-1",
 			"refresh_token": "ref-1",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 
@@ -906,7 +915,7 @@ func TestAntigravityV1AlphaProdPreprodConsistencyAndTierProvenanceIsolation(t *t
 }
 
 func TestAntigravityV1AlphaScopeCooldownAuthoritativeEmptyAndKVSizeCap(t *testing.T) {
-	t.Run("scope insufficient triggers 6h cooldown and preserves prior same-route metadata without failing v1internal", func(t *testing.T) {
+	t.Run("scope insufficient stops publication throughout the cooldown", func(t *testing.T) {
 		resetAntigravityCapabilityCache()
 		t.Cleanup(resetAntigravityCapabilityCache)
 		t.Setenv("USE_AICODE", "")
@@ -960,13 +969,13 @@ func TestAntigravityV1AlphaScopeCooldownAuthoritativeEmptyAndKVSizeCap(t *testin
 			},
 		}
 		auth := &coreauth.Auth{
-			ID:       "ag-scope-cooldown",
-			Provider: "antigravity",
-			Status:   coreauth.StatusActive,
+			ID:         "ag-scope-cooldown",
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-1",
 				"refresh_token": "ref-1",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 
@@ -979,18 +988,18 @@ func TestAntigravityV1AlphaScopeCooldownAuthoritativeEmptyAndKVSizeCap(t *testin
 			t.Fatalf("step 1 expected 1 token and 1 config call, got %d / %d", tokenCalls.Load(), configCalls.Load())
 		}
 
-		// Expire both capability cache and downscoped token; next call gets HTTP 200 in-band RPC scope error -> exact 1h cooldown, preserves prior metadata, v1internal succeeds.
+		// Expire both capability cache and downscoped token; next call gets HTTP 200 in-band RPC scope error -> exact 1h cooldown and no catalog publication.
 		now = now.Add(antigravityCapabilityCacheTTL + time.Minute)
 		scopeFailMode.Store(1)
 		_, h2 := rt.fetchAntigravityModelCapabilityHints(t.Context(), auth)
-		if _, ok := h2.ModelIDs["gemini-3-flash"]; !ok || !h2.AICodeFlagsLoaded || h2.AICodeExperiences["gemini-3-flash"] != "exp-cached" {
-			t.Fatalf("scope cooldown should preserve prior metadata and keep v1internal catalog: %+v", h2)
+		if len(h2.ModelIDs) != 0 || h2.hasAICodeMetadata() {
+			t.Fatalf("scope cooldown restored catalog permissions: %+v", h2)
 		}
 		if tokenCalls.Load() != 2 || configCalls.Load() != 2 {
 			t.Fatalf("step 2 expected 2 token and 2 config calls, got %d / %d", tokenCalls.Load(), configCalls.Load())
 		}
 
-		// Force capability cache expiry while still inside the 1h scope cooldown window (30m later): zero additional token/config calls, still preserves metadata!
+		// Force capability cache expiry while still inside the 1h scope cooldown window (30m later): zero additional token/config calls and no restored permissions.
 		now = now.Add(30 * time.Minute)
 		antigravityCapabilityMu.Lock()
 		for k, e := range antigravityCapabilityCache {
@@ -1002,8 +1011,8 @@ func TestAntigravityV1AlphaScopeCooldownAuthoritativeEmptyAndKVSizeCap(t *testin
 		if tokenCalls.Load() != 2 || configCalls.Load() != 2 {
 			t.Fatalf("cooldown bypassed: tokenCalls=%d/2 configCalls=%d/2", tokenCalls.Load(), configCalls.Load())
 		}
-		if !h3.AICodeFlagsLoaded || h3.AICodeExperiences["gemini-3-flash"] != "exp-cached" {
-			t.Fatalf("during cooldown metadata was lost: %+v", h3)
+		if len(h3.ModelIDs) != 0 || h3.hasAICodeMetadata() {
+			t.Fatalf("during cooldown catalog permissions were restored: %+v", h3)
 		}
 
 		// Advance past the 1h cooldown and capability cache TTL: retries and succeeds.
@@ -1054,38 +1063,44 @@ func TestAntigravityV1AlphaScopeCooldownAuthoritativeEmptyAndKVSizeCap(t *testin
 		}
 
 		noRefresh := &coreauth.Auth{
-			ID:       "ag-no-refresh",
-			Provider: "antigravity",
-			Status:   coreauth.StatusActive,
-			Metadata: map[string]any{"access_token": "tok-1", "base_url": v1internalSrv.URL},
+			ID:         "ag-no-refresh",
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
+			Metadata:   map[string]any{"access_token": "tok-1"},
 		}
 		_, hNoRef := rt.fetchAntigravityModelCapabilityHints(t.Context(), noRefresh)
-		if _, ok := hNoRef.ModelIDs["gemini-3-flash"]; !ok {
-			t.Fatalf("expected v1internal catalog for no-refresh auth, got %+v", hNoRef)
+		if len(hNoRef.ModelIDs) != 0 || hNoRef.hasAICodeMetadata() {
+			t.Fatalf("explicit v1alpha published a catalog without a refresh grant: %+v", hNoRef)
 		}
 
 		tosAuth := &coreauth.Auth{
-			ID:       "ag-tos-violation",
-			Provider: "antigravity",
-			Disabled: false,
-			Status:   coreauth.StatusError,
+			ID:         "ag-tos-violation",
+			Provider:   "antigravity",
+			Disabled:   false,
+			Status:     coreauth.StatusError,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-2",
 				"refresh_token": "ref-2",
 				"tos_violation": true,
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		if !skipAntigravityAICodeProbeForTOS(tosAuth, rt.cfg) {
 			t.Fatalf("expected skipAntigravityAICodeProbeForTOS to return true for TOS-violated auth")
 		}
 		_, hTOS := rt.fetchAntigravityModelCapabilityHints(t.Context(), tosAuth)
-		if _, ok := hTOS.ModelIDs["gemini-3-flash"]; !ok {
-			t.Fatalf("expected v1internal catalog for TOS auth, got %+v", hTOS)
+		if len(hTOS.ModelIDs) != 0 || hTOS.hasAICodeMetadata() || v1internalCalls.Load() != 0 {
+			t.Fatalf("explicit v1alpha published or probed v1internal after denial: %+v, calls=%d", hTOS, v1internalCalls.Load())
 		}
 
-		if v1internalCalls.Load() != 2 {
-			t.Fatalf("expected 2 v1internal probes to execute, got %d", v1internalCalls.Load())
+		// An access-token-only credential can still use an intentionally selected v1internal route.
+		legacy := &Runtime{cfg: &config.Config{Antigravity: config.AntigravityConfig{
+			AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Internal,
+		}}}
+		_, hLegacy := legacy.fetchAntigravityModelCapabilityHints(t.Context(), noRefresh)
+		if _, ok := hLegacy.ModelIDs["gemini-3-flash"]; !ok || v1internalCalls.Load() != 1 || hLegacy.hasAICodeMetadata() {
+			t.Fatalf("direct v1internal did not return its catalog: %+v, calls=%d", hLegacy, v1internalCalls.Load())
 		}
 		if tokenCalls.Load() != 0 || aicodeCalls.Load() != 0 {
 			t.Fatalf("expected zero v1alpha token/config calls for no-refresh and TOS-violation credentials, got %d / %d", tokenCalls.Load(), aicodeCalls.Load())
@@ -1146,14 +1161,14 @@ func TestAntigravityV1AlphaScopeCooldownAuthoritativeEmptyAndKVSizeCap(t *testin
 
 		const id = "ag-auth-empty"
 		full := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: time.Unix(400, 0),
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  time.Unix(400, 0),
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-1",
 				"refresh_token": "ref-1",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		adapter := &antigravityEnumTestAdapter{
@@ -1272,13 +1287,12 @@ func TestRuntimeLookupAntigravityAICodeFlags(t *testing.T) {
 		Provider:  "antigravity",
 		Status:    coreauth.StatusActive,
 		CreatedAt: time.Unix(500, 0),
-		Attributes: map[string]string{
+		Attributes: map[string]string{"base_url": v1internalSrv.URL,
 			"quota_project": "proj-a",
 		},
 		Metadata: map[string]any{
 			"access_token":  "tok-1",
 			"refresh_token": "ref-1",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 	minimal := full.Clone()
@@ -1333,7 +1347,7 @@ func TestRuntimeLookupAntigravityAICodeFlags(t *testing.T) {
 	if !kvLoaded || !kvFlags["use-aicode-jetski-endpoint"] {
 		t.Fatalf("KV fallback lookup failed: (%v, %v)", kvFlags, kvLoaded)
 	}
-	wantKey := fmt.Sprintf("%s%x:%s", antigravityModelEnumKeyPrefix, sha256.Sum256([]byte(id)), antigravityModelEnumScope(full))
+	wantKey := fmt.Sprintf("%s%x:%s", antigravityModelEnumKeyPrefix, sha256.Sum256([]byte(id)), antigravityModelEnumScopeForMode(full, config.AntigravityAICodeEndpointModeAuto))
 	if adapter.key != wantKey {
 		t.Fatalf("KV key = %q, want %q", adapter.key, wantKey)
 	}
@@ -1785,14 +1799,14 @@ func TestAntigravityRouteFingerprintMatchesCPAQuotaPrecedenceAfterSanitize(t *te
 	t.Setenv("AICODE_ENDPOINT_URL", aicodeSrv.URL)
 
 	full := &coreauth.Auth{
-		ID:       "ag-fp-projectid-kv",
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         "ag-fp-projectid-kv",
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": v1internalSrv.URL},
 		Metadata: map[string]any{
 			"access_token":  "tok-1",
 			"refresh_token": "ref-1",
 			"projectId":     "my-project",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 	sanitized, errSan := SanitizeAuthForDownstream(full, nil)
@@ -1847,11 +1861,10 @@ func TestAntigravityClusterModeEvictsStaleCacheEntryOnGrantSwapAndProbeFailure(t
 		Provider:                  "antigravity",
 		Status:                    coreauth.StatusActive,
 		CredentialIdentityVersion: 1,
-		Metadata: map[string]any{
+		Attributes:                map[string]string{"base_url": v1internalSrv.URL}, Metadata: map[string]any{
 			"access_token":  "tok-grant-1",
 			"refresh_token": "ref-grant-1",
 			"project_id":    "proj-shared",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 	grant2 := &coreauth.Auth{
@@ -1859,11 +1872,10 @@ func TestAntigravityClusterModeEvictsStaleCacheEntryOnGrantSwapAndProbeFailure(t
 		Provider:                  "antigravity",
 		Status:                    coreauth.StatusActive,
 		CredentialIdentityVersion: 1,
-		Metadata: map[string]any{
+		Attributes:                map[string]string{"base_url": v1internalSrv.URL}, Metadata: map[string]any{
 			"access_token":  "tok-grant-2",
 			"refresh_token": "ref-grant-2",
 			"project_id":    "proj-shared",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 
@@ -2046,13 +2058,13 @@ func TestAntigravityV1AlphaMalformedJSONTypesRejectedWithoutClearingPriorState(t
 		},
 	}
 	auth := &coreauth.Auth{
-		ID:       "ag-malformed-json-types",
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         "ag-malformed-json-types",
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": v1internalSrv.URL},
 		Metadata: map[string]any{
 			"access_token":  "tok-1",
 			"refresh_token": "ref-1",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 
@@ -2066,24 +2078,24 @@ func TestAntigravityV1AlphaMalformedJSONTypesRejectedWithoutClearingPriorState(t
 	now = now.Add(antigravityCapabilityCacheTTL + time.Minute)
 	licenseMode.Store(1)
 	_, h2 := rt.fetchAntigravityModelCapabilityHints(t.Context(), auth)
-	if h2.AICodeUserTier != "pro-tier" {
-		t.Fatalf("step 2a malformed licenses:{} cleared prior tier, got %q", h2.AICodeUserTier)
+	if h2.revision != h1.revision || h2.AICodeUserTier != "pro-tier" {
+		t.Fatalf("step 2a malformed licenses:{} replaced the verified snapshot: %+v", h2)
 	}
 
 	// Step 2b: Malformed {"licenses":[false]} must preserve verified same-endpoint pro-tier.
 	now = now.Add(antigravityCapabilityCacheTTL + time.Minute)
 	licenseMode.Store(3)
 	_, h2b := rt.fetchAntigravityModelCapabilityHints(t.Context(), auth)
-	if h2b.AICodeUserTier != "pro-tier" {
-		t.Fatalf("step 2b malformed licenses:[false] cleared prior tier, got %q", h2b.AICodeUserTier)
+	if h2b.revision != h1.revision || h2b.AICodeUserTier != "pro-tier" {
+		t.Fatalf("step 2b malformed licenses:[false] replaced the verified snapshot: %+v", h2b)
 	}
 
-	// Step 3: Hub 2.36.0 fetchLicenses requires non-empty string userTier, so {"licenses":[]} falls back cleanly to v1internal and clears stale AICode tier.
+	// Step 3: Empty licenses fail the userTier gate without replacing the verified snapshot.
 	now = now.Add(antigravityCapabilityCacheTTL + time.Minute)
 	licenseMode.Store(2)
 	_, h3 := rt.fetchAntigravityModelCapabilityHints(t.Context(), auth)
-	if h3.AICodeUserTier != "" || h3.AICodeUserTierEndpoint != "" {
-		t.Fatalf("step 3 empty licenses:[] should fall back cleanly to v1internal and clear tier: tier=%q ep=%q", h3.AICodeUserTier, h3.AICodeUserTierEndpoint)
+	if h3.revision != h2b.revision || h3.AICodeUserTier != "pro-tier" || h3.AICodeUserTierEndpoint != h1.AICodeUserTierEndpoint {
+		t.Fatalf("step 3 empty licenses:[] replaced the verified snapshot: %+v", h3)
 	}
 
 	// Step 4: v1internal down + malformed {"availableModels":{}} and {"availableExperiences":{}} must preserve cached gemini-3-pro.
@@ -2172,16 +2184,18 @@ func TestAntigravityAICodeConflictingDuplicateBoolFlagsRejectedAndConsistent(t *
 	t.Setenv("USE_AICODE", "")
 	t.Setenv("AICODE_ENDPOINT_URL", "")
 
-	var preprodCalls atomic.Int32
+	var prodCalls, preprodCalls, v1internalCalls atomic.Int32
 	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprint(w, `{"access_token":"tok-aicode","expires_in":3600}`)
+		_, _ = fmt.Fprint(w, `{"access_token":"tok-aicode","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
 	}))
 	t.Cleanup(tokenSrv.Close)
 	v1internalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		v1internalCalls.Add(1)
 		_, _ = fmt.Fprint(w, `{"models":{"gemini-3-flash":{"model":"MODEL_FLASH"}}}`)
 	}))
 	t.Cleanup(v1internalSrv.Close)
 	prodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		prodCalls.Add(1)
 		_, _ = fmt.Fprint(w, `{"experimentConfig":{"experimentFlags":[{"name":"use-aicode-preprod-endpoint","boolValue":false},{"name":"use-aicode-preprod-endpoint","boolValue":true}]}}`)
 	}))
 	t.Cleanup(prodSrv.Close)
@@ -2205,28 +2219,35 @@ func TestAntigravityAICodeConflictingDuplicateBoolFlagsRejectedAndConsistent(t *
 
 	rt := &Runtime{
 		cfg: &config.Config{
-			Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeAuto},
+			Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha},
 		},
 	}
 	auth := &coreauth.Auth{
-		ID:       "ag-dup-flags",
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         "ag-dup-flags",
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": v1internalSrv.URL},
 		Metadata: map[string]any{
 			"access_token":  "tok-1",
 			"refresh_token": "ref-1",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 	_, hints := rt.fetchAntigravityModelCapabilityHints(t.Context(), auth)
-	if preprodCalls.Load() != 0 {
-		t.Fatalf("expected zero preprod calls on conflicting duplicate flags, got %d", preprodCalls.Load())
+	if prodCalls.Load() != 1 || preprodCalls.Load() != 0 {
+		t.Fatalf("conflicting duplicate flags: prod calls=%d, preprod calls=%d, want 1, 0", prodCalls.Load(), preprodCalls.Load())
 	}
 	if hints.AICodeFlagsLoaded || hints.AICodeExperimentFlags[antigravityAICodeFlagUsePreprodEndpoint] {
 		t.Fatalf("conflicting duplicate flags must not publish preprod=true or loaded=true: %+v", hints)
 	}
-	if _, ok := hints.ModelIDs["gemini-3-flash"]; !ok {
-		t.Fatalf("v1internal fallback should still succeed: %+v", hints)
+	if len(hints.ModelIDs) != 0 || v1internalCalls.Load() != 0 {
+		t.Fatalf("conflicting flags triggered v1internal fallback: %+v, calls=%d", hints, v1internalCalls.Load())
+	}
+	legacy := &Runtime{cfg: &config.Config{Antigravity: config.AntigravityConfig{
+		AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Internal,
+	}}}
+	_, hints = legacy.fetchAntigravityModelCapabilityHints(t.Context(), auth)
+	if _, ok := hints.ModelIDs["gemini-3-flash"]; !ok || hints.hasAICodeMetadata() || v1internalCalls.Load() != 1 || prodCalls.Load() != 1 {
+		t.Fatalf("direct v1internal did not return its own catalog: %+v, legacy=%d, prod=%d", hints, v1internalCalls.Load(), prodCalls.Load())
 	}
 }
 
@@ -2262,14 +2283,13 @@ func TestAntigravityInvalidQuotaProjectAttrFallsBackConsistentlyForProbeAndLooku
 		Provider:  "antigravity",
 		Status:    coreauth.StatusActive,
 		CreatedAt: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC),
-		Attributes: map[string]string{
+		Attributes: map[string]string{"base_url": v1internalSrv.URL,
 			"quota_project": "projects/",
 		},
 		Metadata: map[string]any{
 			"access_token":  "tok-1",
 			"refresh_token": "ref-1",
 			"quota_project": "proj-a",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 	authProjB := authProjA.Clone()
@@ -2341,9 +2361,8 @@ func TestAntigravityTokenlessProjectionGrantSwapRevokesOldModelsOnProbeFailure(t
 			Status:                    full.Status,
 			CredentialIdentityVersion: full.CredentialIdentityVersion,
 			RuntimeProjection:         true,
-			Metadata: map[string]any{
+			Attributes:                map[string]string{"base_url": full.Attributes["base_url"]}, Metadata: map[string]any{
 				"project_id": full.Metadata["project_id"],
-				"base_url":   full.Metadata["base_url"],
 			},
 		}
 		if rawHints, ok := full.Metadata[antigravityPersistedHintsMetaKey]; ok && rawHints != nil {
@@ -2358,11 +2377,10 @@ func TestAntigravityTokenlessProjectionGrantSwapRevokesOldModelsOnProbeFailure(t
 		Provider:                  "antigravity",
 		Status:                    coreauth.StatusActive,
 		CredentialIdentityVersion: 1,
-		Metadata: map[string]any{
+		Attributes:                map[string]string{"base_url": v1internalSrv.URL}, Metadata: map[string]any{
 			"access_token":  "tok-grant-1",
 			"refresh_token": "ref-grant-1",
 			"project_id":    "proj-1",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 	grant2 := &coreauth.Auth{
@@ -2371,11 +2389,10 @@ func TestAntigravityTokenlessProjectionGrantSwapRevokesOldModelsOnProbeFailure(t
 		Provider:                  "antigravity",
 		Status:                    coreauth.StatusActive,
 		CredentialIdentityVersion: 1,
-		Metadata: map[string]any{
+		Attributes:                map[string]string{"base_url": v1internalSrv.URL}, Metadata: map[string]any{
 			"access_token":  "tok-grant-2",
 			"refresh_token": "ref-grant-2",
 			"project_id":    "proj-1",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 	proj1 := makeProjection(grant1)
@@ -2463,11 +2480,10 @@ func TestAntigravityTokenlessFullAuthFailsClosedAgainstCachedGrant(t *testing.T)
 		Status:                    coreauth.StatusActive,
 		CredentialIdentityVersion: 1,
 		RuntimeProjection:         false,
-		Metadata: map[string]any{
+		Attributes:                map[string]string{"base_url": v1internalSrv.URL}, Metadata: map[string]any{
 			"access_token":  "tok-full-grant-1",
 			"refresh_token": "ref-full-grant-1",
 			"project_id":    "proj-tokenless",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 
@@ -2513,9 +2529,8 @@ func TestAntigravityTokenlessFullAuthFailsClosedAgainstCachedGrant(t *testing.T)
 		Status:                    coreauth.StatusActive,
 		CredentialIdentityVersion: 1,
 		RuntimeProjection:         true,
-		Metadata: map[string]any{
+		Attributes:                map[string]string{"base_url": v1internalSrv.URL}, Metadata: map[string]any{
 			"project_id": "proj-tokenless",
-			"base_url":   v1internalSrv.URL,
 		},
 	}
 	adapter.mu.Lock()
@@ -2556,11 +2571,10 @@ func TestAntigravityTokenlessFullAuthFailsClosedAgainstCachedGrant(t *testing.T)
 		Provider:          "antigravity",
 		Status:            coreauth.StatusActive,
 		RuntimeProjection: false,
-		Metadata: map[string]any{
+		Attributes:        map[string]string{"base_url": v1internalSrv.URL}, Metadata: map[string]any{
 			"access_token":  "",
 			"refresh_token": "",
 			"project_id":    "proj-tokenless",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 	standaloneKey := rtStandalone.antigravityCapabilityKey(standaloneCleared)
@@ -2637,9 +2651,8 @@ func TestAntigravityPendingGrantVerificationPersistsAcrossReloadsAndClearsOnProb
 			Status:                    full.Status,
 			CredentialIdentityVersion: full.CredentialIdentityVersion,
 			RuntimeProjection:         true,
-			Metadata: map[string]any{
+			Attributes:                map[string]string{"base_url": full.Attributes["base_url"]}, Metadata: map[string]any{
 				"project_id": full.Metadata["project_id"],
-				"base_url":   full.Metadata["base_url"],
 			},
 		}
 		if rawHints, ok := full.Metadata[antigravityPersistedHintsMetaKey]; ok && rawHints != nil {
@@ -2654,11 +2667,10 @@ func TestAntigravityPendingGrantVerificationPersistsAcrossReloadsAndClearsOnProb
 		Provider:                  "antigravity",
 		Status:                    coreauth.StatusActive,
 		CredentialIdentityVersion: 1,
-		Metadata: map[string]any{
+		Attributes:                map[string]string{"base_url": v1internalSrv.URL}, Metadata: map[string]any{
 			"access_token":  "tok-grant-1",
 			"refresh_token": "ref-grant-1",
 			"project_id":    "proj-pending",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 	grant2 := grant1.Clone()
@@ -2795,9 +2807,8 @@ func TestAntigravityPersistedGrantMismatchFailsClosedAcrossColdStartAndDisableRe
 			Disabled:                  full.Disabled,
 			CredentialIdentityVersion: full.CredentialIdentityVersion,
 			RuntimeProjection:         true,
-			Metadata: map[string]any{
+			Attributes:                map[string]string{"base_url": full.Attributes["base_url"]}, Metadata: map[string]any{
 				"project_id": full.Metadata["project_id"],
-				"base_url":   full.Metadata["base_url"],
 			},
 		}
 		if rawHints, ok := full.Metadata[antigravityPersistedHintsMetaKey]; ok && rawHints != nil {
@@ -2819,11 +2830,10 @@ func TestAntigravityPersistedGrantMismatchFailsClosedAcrossColdStartAndDisableRe
 			Provider:                  "antigravity",
 			Status:                    coreauth.StatusActive,
 			CredentialIdentityVersion: 1,
-			Metadata: map[string]any{
+			Attributes:                map[string]string{"base_url": v1internalSrv.URL}, Metadata: map[string]any{
 				"access_token":  "tok-cold-grant-a",
 				"refresh_token": "ref-cold-grant-a",
 				"project_id":    "proj-cold",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		projA := makeProjection(grantA)
@@ -2933,11 +2943,10 @@ func TestAntigravityPersistedGrantMismatchFailsClosedAcrossColdStartAndDisableRe
 					Provider:                  "antigravity",
 					Status:                    coreauth.StatusActive,
 					CredentialIdentityVersion: 1,
-					Metadata: map[string]any{
+					Attributes:                map[string]string{"base_url": v1internalSrv.URL}, Metadata: map[string]any{
 						"access_token":  "tok-dr-grant-a-" + name,
 						"refresh_token": "ref-dr-grant-a-" + name,
 						"project_id":    "proj-dr",
-						"base_url":      v1internalSrv.URL,
 					},
 				}
 				projA := makeProjection(grantA)
@@ -3231,7 +3240,7 @@ func TestAntigravityNestedQuotaProjectPrefixRejectedIdempotentlyAndMatchesCPA(t 
 					headerPresent.Store(false)
 					gotHeader.Store("")
 				}
-				_, _ = fmt.Fprint(w, `{"experimentConfig":{"experimentFlags":[{"name":"use-aicode-jetski-endpoint","boolValue":true}]}}`)
+				_, _ = fmt.Fprint(w, `{"experimentConfig":{"experimentFlags":[{"name":"use-aicode-jetski-endpoint","boolValue":true}]},"availableExperiences":[{"name":"exp-flash","model":{"modelId":"gemini-3-flash"},"surfaceConfig":{"clientModelEnumName":"MODEL_GEMINI_3_FLASH"}}],"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-flash"]}}}`)
 			}))
 			t.Cleanup(aicodeSrv.Close)
 
@@ -3241,14 +3250,18 @@ func TestAntigravityNestedQuotaProjectPrefixRejectedIdempotentlyAndMatchesCPA(t 
 			t.Setenv("AICODE_ENDPOINT_URL", aicodeSrv.URL)
 
 			meta := maps.Clone(tc.meta)
-			meta["base_url"] = v1internalSrv.URL
+			attrs := maps.Clone(tc.attrs)
+			if attrs == nil {
+				attrs = make(map[string]string)
+			}
+			attrs["base_url"] = v1internalSrv.URL
 			auth := &coreauth.Auth{
 				ID:         "ag-nested-qp-" + tc.name,
 				Index:      "ag-nested-qp-" + tc.name,
 				Provider:   "antigravity",
 				Status:     coreauth.StatusActive,
 				CreatedAt:  time.Date(2026, 7, 2, 0, 0, 0, 0, time.UTC),
-				Attributes: maps.Clone(tc.attrs),
+				Attributes: attrs,
 				Metadata:   meta,
 			}
 			sanitized, errSan := SanitizeAuthForDownstream(auth, nil)
@@ -3891,16 +3904,15 @@ func TestAntigravityModelProbeCustomAICodeBaseURLCandidateScanAndControlChars(t 
 		t.Fatalf("validateAntigravityCustomAICodeBaseURL(ascii spaces) = (%q, %v), want (https://businessaicode.googleapis.com, true)", got, ok)
 	}
 
-	// Invalid Attributes["base_url"] (http://) MUST be skipped so valid Metadata["base_url"] (https://) wins,
-	// while http://businessaicode.googleapis.com stays excluded from v1internal CCPA probes.
+	// Neither an invalid management origin nor a credential metadata origin is usable.
 	fallbackAuth := &coreauth.Auth{
 		ID:         "ag-base-url-scan-1",
 		Provider:   "antigravity",
 		Attributes: map[string]string{"base_url": "http://businessaicode.googleapis.com"},
 		Metadata:   map[string]any{"base_url": "https://businessaicode.googleapis.com"},
 	}
-	if got, ok := resolveAntigravityExplicitAICodeBaseURL(fallbackAuth); !ok || got != "https://businessaicode.googleapis.com" {
-		t.Fatalf("resolveAntigravityExplicitAICodeBaseURL(http attr + https meta) = (%q, %v), want (https://businessaicode.googleapis.com, true)", got, ok)
+	if got, ok := resolveAntigravityExplicitAICodeBaseURL(fallbackAuth); ok || got != "" {
+		t.Fatalf("credential origin was treated as trusted: (%q, %v)", got, ok)
 	}
 	v1internalURLs := effectiveAntigravityV1InternalBaseURLs(fallbackAuth)
 	if len(v1internalURLs) != 1 || v1internalURLs[0] != strings.TrimRight(antigravityModelDefaultBaseURL, "/") {
@@ -3917,13 +3929,13 @@ func TestAntigravityModelProbeCustomAICodeBaseURLCandidateScanAndControlChars(t 
 		t.Fatalf("resolveAntigravityExplicitAICodeBaseURL(crlf) = (%q, %v), want (\"\", false)", got, ok)
 	}
 
-	// Scan continues across Metadata["baseUrl"], Attributes["base_urls"], and Metadata["base_urls"].
+	// Continue scanning management origins, without considering credential metadata.
 	multiSlotAuth := &coreauth.Auth{
 		ID:       "ag-base-url-multislot",
 		Provider: "antigravity",
 		Attributes: map[string]string{
 			"base_url":  "https://businessaicode.googleapis.com\r\n",
-			"base_urls": "http://aicode.googleapis.com,https://evil.example.com",
+			"base_urls": "http://aicode.googleapis.com,https://preprod-aicode.sandbox.googleapis.com/",
 		},
 		Metadata: map[string]any{
 			"base_url":  "http://businessaicode.googleapis.com",
@@ -3952,7 +3964,7 @@ func TestAntigravityModelProbeLegacyQuotaProjectAliasParity(t *testing.T) {
 	t.Cleanup(v1internalSrv.Close)
 	aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotHeader.Store(r.Header.Get("X-Goog-User-Project"))
-		_, _ = fmt.Fprint(w, `{"experimentConfig":{"experimentFlags":[{"name":"use-aicode-jetski-endpoint","boolValue":true}]}}`)
+		_, _ = fmt.Fprint(w, `{"experimentConfig":{"experimentFlags":[{"name":"use-aicode-jetski-endpoint","boolValue":true}]},"availableExperiences":[{"name":"exp-flash","model":{"modelId":"gemini-3-flash"},"surfaceConfig":{"clientModelEnumName":"MODEL_GEMINI_3_FLASH"}}],"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-flash"]}}}`)
 	}))
 	t.Cleanup(aicodeSrv.Close)
 
@@ -3964,15 +3976,15 @@ func TestAntigravityModelProbeLegacyQuotaProjectAliasParity(t *testing.T) {
 	// Credential with ONLY Metadata["quotaProject"] = "proj-legacy" must resolve to "proj-legacy"
 	// identically across Home model probe (header + routeFingerprint), SanitizeAuthForDownstream, and CPA.
 	auth := &coreauth.Auth{
-		ID:       "ag-only-quotaProject-legacy",
-		Index:    "ag-only-quotaProject-legacy",
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         "ag-only-quotaProject-legacy",
+		Index:      "ag-only-quotaProject-legacy",
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": v1internalSrv.URL},
 		Metadata: map[string]any{
 			"access_token":  "tok-legacy",
 			"refresh_token": "ref-legacy",
 			"quotaProject":  "proj-legacy",
-			"base_url":      v1internalSrv.URL,
 		},
 	}
 	if got := resolveAntigravityAICodeQuotaProject(auth); got != "proj-legacy" {
@@ -4464,13 +4476,13 @@ func TestAntigravityAICodeStrictSingleScopeAndExact1hCooldown(t *testing.T) {
 			t.Setenv("AICODE_ENDPOINT_URL", "https://aicode.googleapis.com")
 
 			auth := &coreauth.Auth{
-				ID:       "ag-strict-scope-" + tc.name,
-				Provider: "antigravity",
-				Status:   coreauth.StatusActive,
+				ID:         "ag-strict-scope-" + tc.name,
+				Provider:   "antigravity",
+				Status:     coreauth.StatusActive,
+				Attributes: map[string]string{"base_url": v1internalSrv.URL},
 				Metadata: map[string]any{
 					"access_token":  "broad-tok",
 					"refresh_token": "ref-" + tc.name,
-					"base_url":      v1internalSrv.URL,
 				},
 			}
 			credKey := antigravityAICodeProbeCredentialKey(auth, "ref-"+tc.name)
@@ -4483,8 +4495,8 @@ func TestAntigravityAICodeStrictSingleScopeAndExact1hCooldown(t *testing.T) {
 				},
 			}
 			_, hints := rt.fetchAntigravityModelCapabilityHints(t.Context(), auth)
-			if _, okModel := hints.ModelIDs["gemini-3-flash"]; !okModel {
-				t.Fatalf("expected clean fallback to v1internal catalog, got %+v", hints)
+			if len(hints.ModelIDs) != 0 || hints.hasAICodeMetadata() {
+				t.Fatalf("scope denial must not publish a catalog: %+v", hints)
 			}
 			if tokenCalls.Load() != 1 {
 				t.Fatalf("tokenCalls = %d, want 1", tokenCalls.Load())
@@ -4704,31 +4716,22 @@ func TestAntigravityAICodeFourTierErrorPrecedenceAndFallbacks(t *testing.T) {
 		}
 	}
 
-	// End-to-end probe: LOCATION_NOT_ELIGIBLE and zero-ErrorInfo 403 clear stale AICode flags and
-	// fall back cleanly to v1internal; TOS_VIOLATION stops strictly without v1internal fallback.
+	// All permission denials clear stale catalog permissions without fallback.
 	for _, tc := range []struct {
-		name           string
-		errBody        string
-		wantProbeOK    bool
-		wantFlagsClear bool
+		name    string
+		errBody string
 	}{
 		{
-			name:           "location_not_eligible_falls_back_and_clears_flags",
-			errBody:        string(locBody),
-			wantProbeOK:    true,
-			wantFlagsClear: true,
+			name:    "location_not_eligible_clears_permissions",
+			errBody: string(locBody),
 		},
 		{
-			name:           "zero_errorinfo_403_falls_back_and_clears_flags",
-			errBody:        string(zeroErrInfoBody),
-			wantProbeOK:    true,
-			wantFlagsClear: true,
+			name:    "zero_errorinfo_403_clears_permissions",
+			errBody: string(zeroErrInfoBody),
 		},
 		{
-			name:           "tos_violation_stops_strictly_no_fallback",
-			errBody:        `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`,
-			wantProbeOK:    false,
-			wantFlagsClear: false,
+			name:    "tos_violation_stops_strictly_no_fallback",
+			errBody: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4782,13 +4785,13 @@ func TestAntigravityAICodeFourTierErrorPrecedenceAndFallbacks(t *testing.T) {
 				},
 			}
 			auth := &coreauth.Auth{
-				ID:       "ag-tier-" + tc.name,
-				Provider: "antigravity",
-				Status:   coreauth.StatusActive,
+				ID:         "ag-tier-" + tc.name,
+				Provider:   "antigravity",
+				Status:     coreauth.StatusActive,
+				Attributes: map[string]string{"base_url": v1internalSrv.URL},
 				Metadata: map[string]any{
 					"access_token":  "broad-tok",
 					"refresh_token": "ref-" + tc.name,
-					"base_url":      v1internalSrv.URL,
 				},
 			}
 
@@ -4814,20 +4817,15 @@ func TestAntigravityAICodeFourTierErrorPrecedenceAndFallbacks(t *testing.T) {
 				antigravityCapabilityRouteFingerprintWithAICode(auth, "", resolveAntigravityModelUserAgent(auth), config.AntigravityAICodeEndpointModeAuto),
 				antigravitySnapshotRouteFingerprintForMode(auth, config.AntigravityAICodeEndpointModeAuto),
 			)
-			if tc.wantProbeOK && status1 != antigravityProbeStatusSuccess {
-				t.Fatalf("phase 1 status = %v, want Success (v1internal fallback)", status1)
+			if status1 != antigravityProbeStatusAuthError {
+				t.Fatalf("phase 1 denial status = %v, want AuthError", status1)
 			}
-			if !tc.wantProbeOK && status1 != antigravityProbeStatusAuthError {
-				t.Fatalf("phase 1 strict denial status = %v, want AuthError (no fallback)", status1)
+			_, h1 := rt.fetchAntigravityModelCapabilityHints(t.Context(), auth)
+			if len(h1.ModelIDs) != 0 || h1.hasAICodeMetadata() {
+				t.Fatalf("phase 1 did not clear stale permissions: %+v", h1)
 			}
-			if tc.wantFlagsClear {
-				_, h1 := rt.fetchAntigravityModelCapabilityHints(t.Context(), auth)
-				if h1.AICodeFlagsLoaded || len(h1.AICodeExperimentFlags) > 0 || h1.AICodeUserTier != "" {
-					t.Fatalf("phase 1 did not clear stale AICode metadata on fallback: %+v", h1)
-				}
-				if flags, loaded := rt.LookupAntigravityAICodeFlags(t.Context(), auth); loaded || len(flags) > 0 {
-					t.Fatalf("LookupAntigravityAICodeFlags() = (%v, %v), want (nil, false)", flags, loaded)
-				}
+			if flags, loaded := rt.LookupAntigravityAICodeFlags(t.Context(), auth); loaded || len(flags) > 0 {
+				t.Fatalf("LookupAntigravityAICodeFlags() = (%v, %v), want (nil, false)", flags, loaded)
 			}
 		})
 	}
@@ -5113,7 +5111,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("Finding 3: LOCATION_NOT_ELIGIBLE + v1internal 503 strips stale AICode metadata from KV while keeping v1internal models", func(t *testing.T) {
+	t.Run("Finding 3: LOCATION_NOT_ELIGIBLE revokes the catalog even when v1internal is unavailable", func(t *testing.T) {
 		resetAntigravityCapabilityCache()
 		t.Cleanup(resetAntigravityCapabilityCache)
 		t.Setenv("USE_AICODE", "")
@@ -5158,14 +5156,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		id := "ag-loc-503-kv"
 		full := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "broad-tok",
 				"refresh_token": "ref-loc-503",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		adapter := &antigravityEnumTestAdapter{
@@ -5228,8 +5226,8 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		if parsedAfter1.AICodeFlagsLoaded || parsedAfter1.AICodeUserTier != "" || len(parsedAfter1.AICodeExperimentFlags) > 0 || len(parsedAfter1.AICodeExperiences) > 0 || parsedAfter1.AICodeSurfaceConfig != nil {
 			t.Fatalf("phase 1 persisted credential metadata retained stale AICode hints: %+v", parsedAfter1)
 		}
-		if _, okModel := parsedAfter1.ModelIDs["gemini-3-flash"]; !okModel {
-			t.Fatalf("phase 1 persisted credential metadata lost v1internal model: %+v", parsedAfter1)
+		if len(parsedAfter1.ModelIDs) != 0 {
+			t.Fatalf("phase 1 persisted stale model permissions: %+v", parsedAfter1)
 		}
 
 		// KV strip failed on CAS conflict, so KV still has stale fields for now, but
@@ -5257,8 +5255,8 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		if ojson.GetBytes(adapter.raw, "aicodeFlagsLoaded").Exists() || ojson.GetBytes(adapter.raw, "aicodeUserTier").Exists() || ojson.GetBytes(adapter.raw, "aicodeExperimentFlags").Exists() {
 			t.Fatalf("phase 2 KV snapshot retained stale AICode metadata after retry: %s", adapter.raw)
 		}
-		if gotModel := ojson.GetBytes(adapter.raw, "models.gemini-3-flash").String(); gotModel != "MODEL_GEMINI_3_FLASH" {
-			t.Fatalf("phase 2 KV snapshot lost v1internal model: %s", adapter.raw)
+		if got := ojson.GetBytes(adapter.raw, "models"); !got.IsObject() || len(got.Map()) != 0 {
+			t.Fatalf("KV snapshot retained revoked permissions: %s", adapter.raw)
 		}
 
 		// Phase 3: simulate cold restart (empty in-memory cache).
@@ -5358,7 +5356,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("Finding 9: fetchLicenses invalid/false userTier falls back cleanly to v1internal without publishing stale tier", func(t *testing.T) {
+	t.Run("Finding 9: fetchLicenses invalid/false userTier preserves the verified v1alpha catalog", func(t *testing.T) {
 		resetAntigravityCapabilityCache()
 		t.Cleanup(resetAntigravityCapabilityCache)
 		t.Setenv("USE_AICODE", "")
@@ -5374,7 +5372,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		}))
 		t.Cleanup(tokenSrv.Close)
 		v1internalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = fmt.Fprint(w, `{"models":{"gemini-3-flash":{"model":"MODEL_GEMINI_3_FLASH"}}}`)
+			_, _ = fmt.Fprint(w, `{"models":{"gemini-3-pro":{"model":"MODEL_GEMINI_3_PRO"}}}`)
 		}))
 		t.Cleanup(v1internalSrv.Close)
 		aicodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -5398,14 +5396,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		rt := &Runtime{cfg: &config.Config{Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeAuto}}}
 		auth := &coreauth.Auth{
-			ID:        "ag-lic-bad-tier",
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         "ag-lic-bad-tier",
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "broad-tok",
 				"refresh_token": "ref-lic-bad-tier",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		_, h0 := rt.fetchAntigravityModelCapabilityHints(t.Context(), auth)
@@ -5415,11 +5413,11 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		badLicense.Store(true)
 		now = now.Add(antigravityCapabilityCacheTTL + time.Minute)
 		_, h1 := rt.fetchAntigravityModelCapabilityHints(t.Context(), auth)
-		if _, okModel := h1.ModelIDs["gemini-3-flash"]; !okModel {
-			t.Fatalf("expected v1internal model on clean fallback: %+v", h1)
+		if _, okModel := h1.ModelIDs["gemini-3-flash"]; !okModel || len(h1.ModelIDs) != 1 {
+			t.Fatalf("invalid fetchLicenses replaced the selected v1alpha catalog: %+v", h1)
 		}
-		if h1.AICodeUserTier != "" || h1.AICodeFlagsLoaded {
-			t.Fatalf("invalid fetchLicenses userTier=false leaked stale tier/flags: %+v", h1)
+		if h1.revision != h0.revision || h1.AICodeUserTier != h0.AICodeUserTier || !h1.AICodeFlagsLoaded {
+			t.Fatalf("invalid fetchLicenses userTier=false changed verified metadata: %+v", h1)
 		}
 	})
 
@@ -5546,14 +5544,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-r3-cold-hydration-kv-strip"
 		full := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "broad-tok",
 				"refresh_token": "ref-r3-cold-kv-strip",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		adapter := &antigravityEnumTestAdapter{
@@ -5592,8 +5590,8 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		if ojson.GetBytes(adapter.raw, "aicodeFlagsLoaded").Exists() || ojson.GetBytes(adapter.raw, "aicodeExperimentFlags").Exists() || ojson.GetBytes(adapter.raw, "aicodeUserTier").Exists() {
 			t.Fatalf("expected stripped KV snapshot after phase 1, got: %s", adapter.raw)
 		}
-		if gotModel := ojson.GetBytes(adapter.raw, "models.gemini-3-flash").String(); gotModel != "MODEL_GEMINI_3_FLASH" {
-			t.Fatalf("phase 1 stripped KV lost v1internal model: %s", adapter.raw)
+		if got := ojson.GetBytes(adapter.raw, "models"); !got.IsObject() || len(got.Map()) != 0 {
+			t.Fatalf("KV snapshot retained revoked permissions: %s", adapter.raw)
 		}
 
 		// Phase 2: cold start with empty memory cache and an older credential copy holding
@@ -5630,17 +5628,8 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 			t.Fatalf("cold-start in-memory entry did not strip/revoke stale AICode metadata: revoked=%v hints=%+v", coldEntry.aicodeMetadataRevoked, coldEntry.hints)
 		}
 
-		// v1internal models MUST remain registered in global registry.
-		registeredModels := registry.GetGlobalRegistry().GetModelsForClient(id)
-		foundFlash := false
-		for _, m := range registeredModels {
-			if m != nil && strings.EqualFold(m.ID, "gemini-3-flash") {
-				foundFlash = true
-				break
-			}
-		}
-		if !foundFlash {
-			t.Fatalf("cold-start model registration lost v1internal model gemini-3-flash: registered=%+v", registeredModels)
+		if got := registry.GetGlobalRegistry().GetModelsForClient(id); len(got) != 0 {
+			t.Fatalf("cold start registered revoked models: %+v", got)
 		}
 
 		// Also verify lookupVerifiedPriorAICodeMetadata does not resurrect stale flags.
@@ -5664,8 +5653,8 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		if parsedAfterCold.hasAICodeMetadata() {
 			t.Fatalf("cold-start hydration failed to persist stripped AICode hints back to storage: %+v", parsedAfterCold)
 		}
-		if _, okModel := parsedAfterCold.ModelIDs["gemini-3-flash"]; !okModel {
-			t.Fatalf("cold-start stripped persistence lost v1internal model gemini-3-flash: %+v", parsedAfterCold.ModelIDs)
+		if len(parsedAfterCold.ModelIDs) != 0 {
+			t.Fatalf("cold-start persistence restored revoked models: %+v", parsedAfterCold.ModelIDs)
 		}
 
 		// Simulate KV expiration + second cold start while upstream stays 503:
@@ -5694,15 +5683,8 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		if prior2, okPrior2 := rtCold2.lookupVerifiedPriorAICodeMetadata(t.Context(), persistedAfterCold, coldKey2, routeFP, snapshotRouteFP); okPrior2 || !prior2.isEmpty() {
 			t.Fatalf("second cold start after KV expiry resurrected stale prior metadata: ok=%v meta=%+v", okPrior2, prior2)
 		}
-		foundFlash2 := false
-		for _, m := range registry.GetGlobalRegistry().GetModelsForClient(id) {
-			if m != nil && strings.EqualFold(m.ID, "gemini-3-flash") {
-				foundFlash2 = true
-				break
-			}
-		}
-		if !foundFlash2 {
-			t.Fatalf("second cold start after KV expiry lost v1internal model gemini-3-flash")
+		if got := registry.GetGlobalRegistry().GetModelsForClient(id); len(got) != 0 {
+			t.Fatalf("second cold start restored revoked models: %+v", got)
 		}
 
 		// Also verify: if a cold node hydrated from stale persisted hints BEFORE KV was
@@ -5789,14 +5771,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-r3-unversioned-strip"
 		authA := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-node-a",
 				"refresh_token": "ref-r3-f2-shared",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		authB := authA.Clone()
@@ -5864,7 +5846,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		}
 
 		// Direct unversioned call MUST return an error without touching KV or sequence.
-		scope := antigravityModelEnumScope(authA)
+		scope := antigravityModelEnumScopeForMode(authA, config.AntigravityAICodeEndpointModeAuto)
 		snapshotRouteFP := antigravitySnapshotRouteFingerprintForMode(authA, config.AntigravityAICodeEndpointModeAuto)
 		if errStrip := nodeA.stripAntigravityKVAICodeMetadata(t.Context(), id, scope, 0, snapshotRouteFP, nil); errStrip == nil {
 			t.Fatal("stripAntigravityKVAICodeMetadata(version=0) returned nil error, want retryable error")
@@ -5945,14 +5927,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-r3-empty-kv-tombstone"
 		auth1 := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-probe-1",
 				"refresh_token": "ref-r3-f3-shared",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		auth2 := auth1.Clone()
@@ -6130,14 +6112,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-r4-v1-superseded-by-valid-v2"
 		auth1 := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-v1",
 				"refresh_token": "ref-r4-f2-shared",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		auth2 := auth1.Clone()
@@ -6257,14 +6239,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-r4-kv-v3-supersedes-v2"
 		full := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-broad",
 				"refresh_token": "ref-r4-f3-shared",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		adapter := &antigravityEnumTestAdapter{
@@ -6382,7 +6364,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		antigravityCapabilityMu.Lock()
 		pendingEntry := antigravityCapabilityCache[node1Key]
 		pendingEntry.pendingAICodeKVStrip = &antigravityAICodeKVStripPending{
-			scope:            antigravityModelEnumScope(staleCopy),
+			scope:            antigravityModelEnumScopeForMode(staleCopy, config.AntigravityAICodeEndpointModeAuto),
 			routeFingerprint: snapshotRouteFP,
 			version:          vFresh + 1,
 		}
@@ -6450,20 +6432,20 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-r4-final-cas-conflict"
 		auth := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-cas-v1",
 				"refresh_token": "ref-r4-final-f1",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		cfg := &config.Config{
 			Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeAuto},
 		}
-		scope := antigravityModelEnumScope(auth)
+		scope := antigravityModelEnumScopeForMode(auth, config.AntigravityAICodeEndpointModeAuto)
 		kvKey := antigravityModelEnumKVKey(id, scope)
 		wantRouteFP := antigravitySnapshotRouteFingerprintForMode(auth, config.AntigravityAICodeEndpointModeAuto)
 		v2RevocationRaw := []byte(fmt.Sprintf(`{"scope":%q,"version":2,"models":{"gemini-3-flash":"MODEL_GEMINI_3_FLASH"},"routeFingerprint":%q}`, scope, wantRouteFP))
@@ -6708,14 +6690,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-r4-final-queued-strip-vs-v3"
 		full := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-broad",
 				"refresh_token": "ref-r4-final-f2",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		cfg := &config.Config{
@@ -6837,8 +6819,15 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 			node1A.WaitAntigravityProbes()
 		})
 
-		_, _ = node1A.cachedAntigravityHintsWithStatus(t.Context(), staleCopy)
-		<-stripEntered
+		coldHints, _ := node1A.cachedAntigravityHintsWithStatus(t.Context(), staleCopy)
+		if coldHints.ModelIDs == nil || len(coldHints.ModelIDs) != 0 || coldHints.hasAICodeMetadata() {
+			t.Fatalf("cold-start adopted a revoked catalog: %+v", coldHints)
+		}
+		select {
+		case <-stripEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cold-start catalog denial did not queue a credential revocation")
+		}
 
 		node1Key := node1A.antigravityCapabilityKey(staleCopy)
 		antigravityCapabilityMu.RLock()
@@ -6992,14 +6981,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-r4-final-v4-revocation-sync"
 		full := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-broad",
 				"refresh_token": "ref-r4-final-f3",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		cfg := &config.Config{
@@ -7031,7 +7020,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		}
 		staleCopy = staleCopy.Clone()
 
-		scope := antigravityModelEnumScope(staleCopy)
+		scope := antigravityModelEnumScopeForMode(staleCopy, config.AntigravityAICodeEndpointModeAuto)
 		kvKey := antigravityModelEnumKVKey(id, scope)
 		routeFP := antigravityCapabilityRouteFingerprintWithAICode(staleCopy, "", resolveAntigravityModelUserAgent(staleCopy), config.AntigravityAICodeEndpointModeAuto)
 		snapshotRouteFP := antigravitySnapshotRouteFingerprintForMode(staleCopy, config.AntigravityAICodeEndpointModeAuto)
@@ -7158,7 +7147,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		cfg := &config.Config{
 			Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeAuto},
 		}
-		scope := antigravityModelEnumScope(auth)
+		scope := antigravityModelEnumScopeForMode(auth, config.AntigravityAICodeEndpointModeAuto)
 		kvKey := antigravityModelEnumKVKey(id, scope)
 		wantRouteFP := antigravitySnapshotRouteFingerprintForMode(auth, config.AntigravityAICodeEndpointModeAuto)
 		routeFP := antigravityCapabilityRouteFingerprintWithAICode(auth, "", resolveAntigravityModelUserAgent(auth), config.AntigravityAICodeEndpointModeAuto)
@@ -7326,14 +7315,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-r5-final-atomic-mutate-guard"
 		full := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-broad",
 				"refresh_token": "ref-r5-final-f1",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		cfg := &config.Config{
@@ -7534,7 +7523,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		strippedHints := antigravityModelCapabilityHints{
 			ModelIDs:         map[string]struct{}{"gemini-3-flash": {}},
 			revision:         localRev,
-			modelEnumScope:   antigravityModelEnumScope(jsonV3Auth),
+			modelEnumScope:   antigravityModelEnumScopeForMode(jsonV3Auth, config.AntigravityAICodeEndpointModeAuto),
 			routeFingerprint: antigravityCapabilityRouteFingerprintWithAICode(jsonV3Auth, "", resolveAntigravityModelUserAgent(jsonV3Auth), config.AntigravityAICodeEndpointModeAuto),
 			grantFingerprint: antigravityAuthGrantFingerprint(jsonV3Auth),
 		}
@@ -7622,14 +7611,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-r5-final-unconfirmed-503-backoff"
 		auth := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-broad-f2",
 				"refresh_token": "ref-r5-final-f2",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		cfg := &config.Config{
@@ -7741,7 +7730,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		cfg := &config.Config{
 			Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeAuto},
 		}
-		scope := antigravityModelEnumScope(auth)
+		scope := antigravityModelEnumScopeForMode(auth, config.AntigravityAICodeEndpointModeAuto)
 		kvKey := antigravityModelEnumKVKey(id, scope)
 		wantRouteFP := antigravitySnapshotRouteFingerprintForMode(auth, config.AntigravityAICodeEndpointModeAuto)
 		routeFP := antigravityCapabilityRouteFingerprintWithAICode(auth, "", resolveAntigravityModelUserAgent(auth), config.AntigravityAICodeEndpointModeAuto)
@@ -7964,14 +7953,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-micro-f1-reenqueue-expected-hints"
 		full := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-broad-micro-f1",
 				"refresh_token": "ref-micro-f1",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		cfg := &config.Config{
@@ -8146,19 +8135,19 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 			Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeAuto},
 		}
 		baseAuth := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": endpoint},
 			Metadata: map[string]any{
 				"access_token":  "tok-micro-f2",
 				"refresh_token": "ref-micro-f2",
-				"base_url":      endpoint,
 			},
 		}
 		routeFP := antigravityCapabilityRouteFingerprintWithAICode(baseAuth, "", resolveAntigravityModelUserAgent(baseAuth), config.AntigravityAICodeEndpointModeAuto)
 		grantFP := antigravityAuthGrantFingerprint(baseAuth)
-		scope := antigravityModelEnumScope(baseAuth)
+		scope := antigravityModelEnumScopeForMode(baseAuth, config.AntigravityAICodeEndpointModeAuto)
 		project := antigravityProjectID(baseAuth)
 
 		v1Hints := antigravityModelCapabilityHints{
@@ -8378,20 +8367,20 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		const id = "ag-micro-f3-oversized-same-version"
 		const endpoint = "https://daily-cloudcode-pa.googleapis.com"
 		auth := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": endpoint},
 			Metadata: map[string]any{
 				"access_token":  "tok-micro-f3",
 				"refresh_token": "ref-micro-f3",
-				"base_url":      endpoint,
 			},
 		}
 		cfg := &config.Config{
 			Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeAuto},
 		}
-		scope := antigravityModelEnumScope(auth)
+		scope := antigravityModelEnumScopeForMode(auth, config.AntigravityAICodeEndpointModeAuto)
 		kvKey := antigravityModelEnumKVKey(id, scope)
 		wantRouteFP := antigravitySnapshotRouteFingerprintForMode(auth, config.AntigravityAICodeEndpointModeAuto)
 		routeFP := antigravityCapabilityRouteFingerprintWithAICode(auth, "", resolveAntigravityModelUserAgent(auth), config.AntigravityAICodeEndpointModeAuto)
@@ -8566,14 +8555,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-micro2-f1-warm-cache-revocation"
 		full := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-broad-micro2-f1",
 				"refresh_token": "ref-micro2-f1",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		cfg := &config.Config{
@@ -8805,14 +8794,14 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 		const id = "ag-micro3-f1-legacy-unversioned-strip"
 		full := &coreauth.Auth{
-			ID:        id,
-			Provider:  "antigravity",
-			Status:    coreauth.StatusActive,
-			CreatedAt: now,
+			ID:         id,
+			Provider:   "antigravity",
+			Status:     coreauth.StatusActive,
+			CreatedAt:  now,
+			Attributes: map[string]string{"base_url": v1internalSrv.URL},
 			Metadata: map[string]any{
 				"access_token":  "tok-broad-micro3-f1",
 				"refresh_token": "ref-micro3-f1",
-				"base_url":      v1internalSrv.URL,
 			},
 		}
 		cfg := &config.Config{
@@ -9281,24 +9270,24 @@ func TestAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 				}
 				refreshTok := "rt-home-" + tc.name
 				auth := &coreauth.Auth{
-					ID:       "ag-home-" + tc.name,
-					Provider: "antigravity",
-					Status:   coreauth.StatusActive,
+					ID:         "ag-home-" + tc.name,
+					Provider:   "antigravity",
+					Status:     coreauth.StatusActive,
+					Attributes: map[string]string{"base_url": v1internalSrv.URL},
 					Metadata: map[string]any{
 						"access_token":  "legacy-tok",
 						"refresh_token": refreshTok,
 						"project_id":    "proj-1",
-						"base_url":      v1internalSrv.URL,
 					},
 				}
 				credKey := antigravityAICodeProbeCredentialKey(auth, refreshTok)
 
 				_, hints := rt.fetchAntigravityModelCapabilityHints(t.Context(), auth)
-				if _, okModel := hints.ModelIDs["gemini-3-flash"]; !okModel {
-					t.Fatalf("clean §19.3 fallback(%s) did not preserve v1internal catalog: %+v", tc.name, hints.ModelIDs)
+				if len(hints.ModelIDs) != 0 || hints.hasAICodeMetadata() {
+					t.Fatalf("§19.3 denial(%s) published a catalog: %+v", tc.name, hints.ModelIDs)
 				}
-				if aicodeCalls.Load() != 1 || v1internalCalls.Load() != 1 {
-					t.Fatalf("calls(%s) = aicode:%d v1internal:%d, want 1/1", tc.name, aicodeCalls.Load(), v1internalCalls.Load())
+				if aicodeCalls.Load() != 1 {
+					t.Fatalf("calls(%s) = aicode:%d v1internal:%d", tc.name, aicodeCalls.Load(), v1internalCalls.Load())
 				}
 				if isAntigravityAICodeScopeCooldown(credKey, now) {
 					t.Fatalf("%s unexpectedly armed 1h scope cooldown", tc.name)
@@ -9407,7 +9396,7 @@ func TestAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 		}
 
 		// End-to-end: fetchConfig 401 with ONLY ACCESS_TOKEN_EXPIRED evicts the expired cached
-		// downscoped token, treats the probe as transient (not permanent strict denial), and
+		// downscoped token, does not publish a catalog for the rejected token, and
 		// succeeds after re-minting a fresh token on the next probe.
 		t.Run("end_to_end_fetchConfig_evicts_and_remints", func(t *testing.T) {
 			resetAntigravityCapabilityCache()
@@ -9469,8 +9458,8 @@ func TestAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 			credKey := antigravityAICodeProbeCredentialKey(auth, "rt-401-expired")
 
 			_, _, _, outcome1, _ := rt.probeAntigravityAICodeControlPlane(t.Context(), auth, cfg, config.AntigravityAICodeEndpointModeV1Alpha, "", "antigravity/hub/2.36.0")
-			if outcome1 != antigravityAICodeProbeTransientError {
-				t.Fatalf("first probe outcome = %v, want TransientError (not StrictDenial)", outcome1)
+			if outcome1 != antigravityAICodeProbeStrictDenial {
+				t.Fatalf("first probe outcome = %v, want catalog denial", outcome1)
 			}
 			if isAntigravityAICodeScopeCooldown(credKey, now) {
 				t.Fatal("401 ACCESS_TOKEN_EXPIRED must not arm 1h scope cooldown")
@@ -9488,7 +9477,7 @@ func TestAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 			}
 		})
 
-		t.Run("end_to_end_fetchLicenses_401_expired_evicts_and_retains_fetchConfig", func(t *testing.T) {
+		t.Run("end_to_end_fetchLicenses_401_expired_evicts_and_rejects_fetchConfig", func(t *testing.T) {
 			resetAntigravityCapabilityCache()
 			t.Cleanup(resetAntigravityCapabilityCache)
 			t.Setenv("USE_AICODE", "")
@@ -9547,8 +9536,8 @@ func TestAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 			credKey := antigravityAICodeProbeCredentialKey(auth, "rt-lic-401-expired")
 
 			cfgResp1, licResp1, _, outcome1, licOutcome1 := rt.probeAntigravityAICodeControlPlane(t.Context(), auth, cfg, config.AntigravityAICodeEndpointModeV1Alpha, "", "antigravity/hub/2.36.0")
-			if outcome1 != antigravityAICodeProbeSuccess || cfgResp1 == nil || licResp1 != nil || licOutcome1 != antigravityAICodeLicenseTransientError {
-				t.Fatalf("first probe = (cfg=%v lic=%v outcome=%v licOutcome=%v), want Success + LicenseTransientError", cfgResp1 != nil, licResp1 != nil, outcome1, licOutcome1)
+			if outcome1 != antigravityAICodeProbeStrictDenial || cfgResp1 != nil || licResp1 != nil || licOutcome1 != antigravityAICodeLicenseNotAttempted {
+				t.Fatalf("first probe = (cfg=%v lic=%v outcome=%v licOutcome=%v), want catalog denial", cfgResp1 != nil, licResp1 != nil, outcome1, licOutcome1)
 			}
 			if isAntigravityAICodeScopeCooldown(credKey, now) {
 				t.Fatal("fetchLicenses 401 ACCESS_TOKEN_EXPIRED must not arm 1h scope cooldown")
@@ -9671,8 +9660,13 @@ func TestAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 				credKey := antigravityAICodeProbeCredentialKey(auth, refreshTok)
 
 				_, _, _, outcome, _ := rt.probeAntigravityAICodeControlPlane(t.Context(), auth, cfg, config.AntigravityAICodeEndpointModeV1Alpha, "", "antigravity/hub/2.36.0")
-				if outcome != antigravityAICodeProbeTransientError {
-					t.Fatalf("probeAntigravityAICodeControlPlane(%s) outcome = %v, want TransientError", tc.name, outcome)
+				wantOutcome := antigravityAICodeProbeTransientError
+				if tc.wantStatus == antigravityAICodeHTTPStatusUnauthorized {
+					// An explicit authentication failure can deny the catalog without starting a scope cooldown.
+					wantOutcome = antigravityAICodeProbeStrictDenial
+				}
+				if outcome != wantOutcome {
+					t.Fatalf("probeAntigravityAICodeControlPlane(%s) outcome = %v, want %v", tc.name, outcome, wantOutcome)
 				}
 				if isAntigravityAICodeScopeCooldown(credKey, now) {
 					t.Fatalf("%s unexpectedly armed 1h scope cooldown", tc.name)

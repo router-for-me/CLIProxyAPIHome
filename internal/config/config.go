@@ -164,9 +164,9 @@ type Config struct {
 const (
 	// AntigravityAICodeEndpointModeV1Internal routes Antigravity to legacy daily-cloudcode-pa (v1internal).
 	AntigravityAICodeEndpointModeV1Internal = "v1internal"
-	// AntigravityAICodeEndpointModeAuto prefers aicode.googleapis.com (v1alpha) with downscoped tokens and falls back to v1internal on missing scope.
+	// AntigravityAICodeEndpointModeAuto lets verified upstream flags select the catalog protocol.
 	AntigravityAICodeEndpointModeAuto = "auto"
-	// AntigravityAICodeEndpointModeV1Alpha targets aicode.googleapis.com (v1alpha) with scope-cooldown fallback to v1internal.
+	// AntigravityAICodeEndpointModeV1Alpha probes v1alpha first and only falls back for an unsupported endpoint.
 	AntigravityAICodeEndpointModeV1Alpha = "v1alpha"
 )
 

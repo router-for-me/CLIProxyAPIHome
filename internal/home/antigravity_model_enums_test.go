@@ -110,7 +110,8 @@ func TestAntigravityModelEnumPublicationRecoversOnScan(t *testing.T) {
 			t.Cleanup(srv.Close)
 			const id = "enum-publication-recovery"
 			full := &coreauth.Auth{ID: id, Provider: "antigravity", Status: coreauth.StatusActive, CreatedAt: time.Unix(100, 0),
-				Metadata: map[string]any{"access_token": "access", "refresh_token": "grant", "base_url": srv.URL}}
+				Attributes: map[string]string{"base_url": srv.URL},
+				Metadata:   map[string]any{"access_token": "access", "refresh_token": "grant"}}
 			minimal := full.Clone()
 			minimal.RuntimeProjection = true
 			delete(minimal.Metadata, "access_token")
@@ -244,8 +245,9 @@ func TestAntigravityModelEnumsFromRefresh(t *testing.T) {
 	t.Cleanup(srv.Close)
 	const id = "antigravity-model-enums-home"
 	full := &coreauth.Auth{ID: id, Index: id, Provider: "antigravity", Status: coreauth.StatusActive,
-		CreatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		Metadata:  map[string]any{"access_token": "access-value", "refresh_token": "refresh-value", "project_id": "project", "base_url": srv.URL}}
+		CreatedAt:  time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Attributes: map[string]string{"base_url": srv.URL},
+		Metadata:   map[string]any{"access_token": "access-value", "refresh_token": "refresh-value", "project_id": "project"}}
 	minimal := full.Clone()
 	minimal.RuntimeProjection = true
 	delete(minimal.Metadata, "access_token")

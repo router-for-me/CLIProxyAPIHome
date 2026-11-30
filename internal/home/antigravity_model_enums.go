@@ -13,6 +13,7 @@ import (
 	moegojson "github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -29,6 +30,10 @@ const (
 )
 
 func antigravityModelEnumScope(auth *coreauth.Auth) string {
+	return antigravityModelEnumScopeForMode(auth, "")
+}
+
+func antigravityModelEnumScopeForMode(auth *coreauth.Auth, mode string) string {
 	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") || auth.ID == "" || auth.RuntimeProjection {
 		return ""
 	}
@@ -40,6 +45,14 @@ func antigravityModelEnumScope(auth *coreauth.Auth) string {
 	// refresh grant fingerprint isolates credential replacements without fencing out
 	// ordinary access-token rotations.
 	identity := fmt.Sprintf("%q/%d/%q/%q/%q/%q", auth.ID, max(auth.CredentialIdentityVersion, 1), auth.CreatedAt.UTC().Format(time.RFC3339Nano), antigravityProjectID(auth), effectiveAntigravityV1InternalEndpoint(auth), grantFP)
+	// Business entries are policy-dependent, unlike the legacy consumer scope.
+	if isAntigravityBusinessAuth(auth) {
+		base, explicit := resolveAntigravityAICodeProbeBaseURL(auth)
+		identity += fmt.Sprintf("/business/%q/%q/%t/%q", extractAntigravityAuthMode(auth), base, explicit, resolveAntigravityAICodeQuotaProject(auth))
+	}
+	if mode == config.AntigravityAICodeEndpointModeV1Alpha || mode == config.AntigravityAICodeEndpointModeAuto {
+		identity += "/catalog-route/" + antigravitySnapshotRouteFingerprintForMode(auth, mode)
+	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
 }
 
@@ -60,6 +73,10 @@ type antigravityModelEnumPublication struct {
 	thinkingWebSearch                          map[string]bool
 	deprecatedReroutes                         map[string]string
 	deprecatedEnums                            map[string]string
+	adaptiveThinkingModels                     []string
+	thoughtCirculationModels                   []string
+	deferredToolLoadingModels                  []string
+	tieredModelIDs                             antigravityTieredModelIDs
 	midConversationDeveloperInstructionsModels []string
 	modelThinkingLevels                        map[string]string
 	aicodeExperiences                          map[string]string
@@ -69,6 +86,7 @@ type antigravityModelEnumPublication struct {
 	aicodeExperimentFlags                      map[string]bool
 	aicodeFlagsLoaded                          bool
 	routeFingerprint                           string
+	catalogEndpoint                            string
 }
 
 // Home nodes allocate a shared version before making the upstream request.
@@ -149,6 +167,10 @@ func (r *Runtime) publishAntigravityModelEnums(ctx context.Context, authID, cach
 		sameRoute := res.hasWinningSnapshot && entryRouteFP != "" && winningRouteFP == entryRouteFP
 		if sameRoute {
 			if res.winningMeta.isEmpty() {
+				if res.winningMeta.catalogDenied {
+					current.hints = antigravityEmptyCatalog(current.hints)
+					current.expiresAt = time.Time{}
+				}
 				_ = current.hints.clearAICodeMetadata()
 				current.aicodeMetadataRevoked = true
 				current.revokedFromKV = true
@@ -391,6 +413,25 @@ func buildAntigravityModelEnumSnapshotPayload(scope string, snapshot *antigravit
 			return nil, false
 		}
 	}
+	for _, field := range []struct {
+		key string
+		ids []string
+	}{
+		{"adaptiveThinkingModelIds", snapshot.adaptiveThinkingModels},
+		{"thoughtCirculationModelIds", snapshot.thoughtCirculationModels},
+		{"deferredToolLoadingModelIds", snapshot.deferredToolLoadingModels},
+	} {
+		if len(field.ids) != 0 {
+			if errSet := doc.Set(field.key, field.ids); errSet != nil {
+				return nil, false
+			}
+		}
+	}
+	if !snapshot.tieredModelIDs.isEmpty() {
+		if errSet := doc.Set("tieredModelIds", snapshot.tieredModelIDs); errSet != nil {
+			return nil, false
+		}
+	}
 	if len(snapshot.midConversationDeveloperInstructionsModels) > 0 {
 		if errSet := doc.Set("midConversationDeveloperInstructionsModelIds", snapshot.midConversationDeveloperInstructionsModels); errSet != nil {
 			return nil, false
@@ -436,6 +477,11 @@ func buildAntigravityModelEnumSnapshotPayload(scope string, snapshot *antigravit
 			return nil, false
 		}
 	}
+	if fp := snapshot.catalogEndpoint; isAntigravityEndpointFingerprint(fp) {
+		if errSet := doc.Set("catalogEndpoint", fp); errSet != nil {
+			return nil, false
+		}
+	}
 	payload := doc.Bytes()
 	if len(payload) > antigravityModelEnumMaxSnapshotBytes {
 		log.Warnf("antigravity model enum snapshot exceeds max size (%d > %d bytes); keeping existing KV snapshot", len(payload), antigravityModelEnumMaxSnapshotBytes)
@@ -452,6 +498,13 @@ func buildAntigravityModelEnumSnapshotPayload(scope string, snapshot *antigravit
 // valid pre-probe version receive a retryable error so a subsequent fresh probe
 // can reserve a new version before probing upstream.
 func (r *Runtime) stripAntigravityKVAICodeMetadata(ctx context.Context, authID, scope string, version int64, routeFP string, fallbackModels map[string]string) error {
+	return r.revokeAntigravityKV(ctx, authID, &antigravityAICodeKVStripPending{
+		scope: scope, version: version, routeFingerprint: routeFP, models: fallbackModels,
+	})
+}
+
+func (r *Runtime) revokeAntigravityKV(ctx context.Context, authID string, pending *antigravityAICodeKVStripPending) error {
+	scope, version, routeFP, fallbackModels := pending.scope, pending.version, pending.routeFingerprint, pending.models
 	if scope == "" {
 		return nil
 	}
@@ -473,8 +526,11 @@ func (r *Runtime) stripAntigravityKVAICodeMetadata(ctx context.Context, authID, 
 	if errGet != nil {
 		return fmt.Errorf("antigravity kv aicode strip: read snapshot: %w", errGet)
 	}
+	if found && ojson.GetBytes(previous, "version").Int() >= version {
+		return nil
+	}
 	var doc *ojson.Doc
-	if !found || len(previous) == 0 || !ojson.ValidBytes(previous) || !ojson.ParseBytes(previous).IsObject() {
+	if pending.catalogDenied || !found || len(previous) == 0 || !ojson.ValidBytes(previous) || !ojson.ParseBytes(previous).IsObject() {
 		// Persist an authoritative stripped tombstone snapshot at version so older
 		// in-flight publications (version < this revocation) are rejected by CAS.
 		doc = ojson.NewDocString("{}")
@@ -482,16 +538,18 @@ func (r *Runtime) stripAntigravityKVAICodeMetadata(ctx context.Context, authID, 
 			return fmt.Errorf("antigravity kv aicode strip: set scope: %w", errSet)
 		}
 		models := fallbackModels
-		if models == nil {
+		if pending.catalogDenied || models == nil {
 			models = make(map[string]string)
+		}
+		if pending.catalogDenied {
+			if errSet := doc.Set("catalogDenied", true); errSet != nil {
+				return fmt.Errorf("antigravity kv aicode strip: set catalog denial: %w", errSet)
+			}
 		}
 		if errSet := doc.Set("models", models); errSet != nil {
 			return fmt.Errorf("antigravity kv aicode strip: set models: %w", errSet)
 		}
 	} else {
-		if ojson.GetBytes(previous, "version").Int() >= version {
-			return nil
-		}
 		doc = ojson.NewDoc(previous)
 		if ojson.GetBytes(previous, "scope").Str != scope {
 			if errSet := doc.Set("scope", scope); errSet != nil {
@@ -545,7 +603,7 @@ func (r *Runtime) retryPendingAntigravityKVAICodeStrip(ctx context.Context, auth
 	if pending == nil {
 		return true
 	}
-	if errStrip := r.stripAntigravityKVAICodeMetadata(ctx, authID, pending.scope, pending.version, pending.routeFingerprint, pending.models); errStrip != nil {
+	if errStrip := r.revokeAntigravityKV(ctx, authID, pending); errStrip != nil {
 		if ctx == nil || ctx.Err() == nil {
 			log.Warnf("antigravity kv aicode strip failed for auth %s (will retry): %v", authID, errStrip)
 		}
@@ -678,6 +736,7 @@ func parseAntigravityAICodeMetadataFromOJSON(snapshot ojson.Result) antigravityA
 		ExperimentFlags:  flags,
 		FlagsLoaded:      snapshot.Get("aicodeFlagsLoaded").Type == ojson.True,
 		RouteFingerprint: routeFP,
+		catalogDenied:    snapshot.Get("catalogDenied").Type == ojson.True,
 	}
 }
 
@@ -691,7 +750,7 @@ func (r *Runtime) lookupAntigravityKVAICodeMetadata(ctx context.Context, auth *c
 	if ctx.Err() != nil {
 		return antigravityAICodeCatalogMetadata{}, 0, false, false
 	}
-	scope := antigravityModelEnumScope(auth)
+	scope := antigravityModelEnumScopeForMode(auth, resolveAntigravityAICodeMode(r.Config()))
 	if scope == "" {
 		return antigravityAICodeCatalogMetadata{}, 0, false, false
 	}
@@ -865,6 +924,9 @@ func (r *Runtime) LookupAntigravityAICodeFlags(ctx context.Context, auth *coreau
 
 	cfg := r.Config()
 	aicodeMode := resolveAntigravityAICodeMode(cfg)
+	if antigravityCatalogKnownDenied(probeAuth, cfg, aicodeMode) {
+		return nil, false
+	}
 	expectedSnapshotRouteFP := antigravitySnapshotRouteFingerprintForMode(probeAuth, aicodeMode)
 	proxyURL := r.antigravityModelFetchProxyURLWithConfig(probeAuth, cfg)
 	userAgent := resolveAntigravityModelUserAgent(probeAuth)
@@ -872,7 +934,7 @@ func (r *Runtime) LookupAntigravityAICodeFlags(ctx context.Context, auth *coreau
 	cacheKey := r.antigravityCapabilityKeyForRoute(probeAuth, effectiveAntigravityV1InternalEndpoint(probeAuth), proxyURL, userAgent, aicodeMode)
 
 	// 1. Check in-memory capability cache.
-	enumScope := antigravityModelEnumScope(probeAuth)
+	enumScope := antigravityModelEnumScopeForMode(probeAuth, aicodeMode)
 	antigravityCapabilityMu.RLock()
 	entry, exists := antigravityCapabilityCache[cacheKey]
 	antigravityCapabilityMu.RUnlock()
@@ -935,8 +997,11 @@ func (r *Runtime) LookupAntigravityAICodeFlags(ctx context.Context, auth *coreau
 				return nil, false
 			}
 			if kvActive {
-				if meta.isEmpty() {
-					r.revokeAntigravityCachedAICodeFromKV(ctx, probeAuth, cacheKey, effectiveAntigravityV1InternalEndpoint(probeAuth), activeGrantFP, expectedRouteFP, expectedSnapshotRouteFP, kvVersion)
+				endpoint := effectiveAntigravityV1InternalEndpoint(probeAuth)
+				if meta.catalogDenied && kvVersion > 0 {
+					r.applyAntigravityKVCatalogDenial(ctx, probeAuth, endpoint, cacheKey, expectedRouteFP, expectedSnapshotRouteFP, enumScope, activeGrantFP, aicodeMode, kvVersion)
+				} else if meta.isEmpty() {
+					r.revokeAntigravityCachedAICodeFromKV(ctx, probeAuth, cacheKey, endpoint, activeGrantFP, expectedRouteFP, expectedSnapshotRouteFP, kvVersion)
 				}
 				return nil, false
 			}

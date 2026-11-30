@@ -75,7 +75,7 @@ func NewRefreshController(coordinator *Coordinator, runtime *home.Runtime, repo 
 			if authIndex == "" {
 				authIndex = strings.TrimSpace(auth.ID)
 			}
-			_, errRefresh := controller.refreshLocalWithLock(ctx, authIndex, coreauth.AccessTokenSHA256(auth))
+			_, errRefresh := controller.refreshLocal(ctx, authIndex, coreauth.AccessTokenSHA256(auth), true)
 			return errRefresh
 		})
 	}
@@ -278,9 +278,13 @@ func (c *RefreshController) isSelf(node *ClusterNodeRecord) bool {
 	return strings.TrimSpace(node.IP) == strings.TrimSpace(c.coordinator.node.IP) && node.Port == c.coordinator.node.Port
 }
 
-// refreshLocalWithLock claims a short persisted lease, performs OAuth outside
-// the transaction, then applies the result only while the lease is still owned.
 func (c *RefreshController) refreshLocalWithLock(ctx context.Context, authIndex, observedAccessTokenSHA256 string) ([]byte, error) {
+	return c.refreshLocal(ctx, authIndex, observedAccessTokenSHA256, false)
+}
+
+// refreshLocal claims a short persisted lease, performs OAuth outside
+// the transaction, then applies the result only while the lease is still owned.
+func (c *RefreshController) refreshLocal(ctx context.Context, authIndex, observedAccessTokenSHA256 string, automatic bool) ([]byte, error) {
 	if c == nil || c.runtime == nil || c.repo == nil {
 		return nil, fmt.Errorf("cluster refresh: controller is not ready")
 	}
@@ -323,6 +327,13 @@ func (c *RefreshController) refreshLocalWithLock(ctx context.Context, authIndex,
 			}
 			skipRefresh = true
 			return false
+		}
+		// The scheduler's cached auth may predate a TOS suspension recorded in the database.
+		if automatic && coreauth.HasAntigravityTOSViolation(auth) {
+			if cfg := c.runtime.Config(); cfg != nil && cfg.Antigravity.SkipRefreshOnTOSViolation {
+				skipRefresh = true
+				return false
+			}
 		}
 		if coreauth.AuthIsNewerThanObserved(auth, observedAccessTokenSHA256) {
 			skipRefresh = true
