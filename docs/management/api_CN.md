@@ -3651,6 +3651,8 @@ Query 参数：
 
 ### GET `/models?scope=available|static`
 
+可用模型包含 `route_source`。凭证注册的路由使用 `credential`，已启用的 ACP 插件发布的路由使用 `acp`。ACP 模型的 `id` 是公开 ID，唯一的 `billing_models` 项给出插件 ID 和完整注册模型 ID。同名凭证别名优先，即使计费身份也相同，该路由仍返回 `route_source: "credential"`。静态目录省略该字段。
+
 可用模型在 v8 响应中额外包含 `billing_models`，元素为 `{"provider": "z-ai", "model": "glm-5.3-flash"}`。这些计价身份按凭证使用实际调度解析器生成，去重后按供应商和模型排序。公开 `id`（例如 `team/MY-MODEL`）可能对应多个上游模型，同一供应商下也可能存在多个映射。模型价格编辑器应使用这些组合，不能把公开别名或合并后的 `name` 当作计价模型。空数组表示未解析到可靠身份，不应回退猜测。
 
 Copilot 和 Devin 的 v8 静态目录也返回 `billing_models`。例如，Copilot 的静态 `id` 为 `claude-fable-5`，对应的计价组合为 `{"provider":"copilot","model":"copilot/claude-fable-5"}`。Devin 的 `swe-2` 对应 `devin/swe-2`。价格编辑器按计价组合合并静态目录和可用路由。旧版 Home 省略该字段时，编辑器可为这两家的静态原生 ID 补上供应商前缀。其他静态模型沿用 `(providers[], id)`。此元数据不会修改已有价格规则或历史账单。

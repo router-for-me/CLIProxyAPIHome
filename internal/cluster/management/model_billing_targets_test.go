@@ -85,7 +85,11 @@ func TestModelsV8BillingTargetsResolvePerCredential(t *testing.T) {
 		{Provider: "z-ai", Model: "glm-5.3-flash"},
 		{Provider: "z-ai", Model: "glm-next"},
 	}
-	if got := find(read("/v8/management/models?scope=available")).BillingModels; !reflect.DeepEqual(got, want) {
+	available := find(read("/v8/management/models?scope=available"))
+	if available.RouteSource != "credential" {
+		t.Fatalf("credential alias route source = %q", available.RouteSource)
+	}
+	if got := available.BillingModels; !reflect.DeepEqual(got, want) {
 		t.Fatalf("billing targets = %#v, want %#v", got, want)
 	}
 	if got := find(read("/v0/management/models?scope=available")).BillingModels; got != nil {
@@ -112,6 +116,37 @@ func TestModelsV8DoesNotInventUnresolvedBillingTargets(t *testing.T) {
 		}
 	}
 	t.Fatal("missing registered model")
+}
+
+func TestModelsV8DistinguishesACPAndCredentialWithIdenticalBillingIdentity(t *testing.T) {
+	const public, native, provider = "acp/team/shared", "team/shared", "sample"
+	auth := &coreauth.Auth{
+		ID: t.Name(), Index: t.Name(), Provider: provider, Prefix: "acp", Status: coreauth.StatusActive,
+		Attributes: map[string]string{"auth_kind": "apikey"},
+		Metadata:   map[string]any{"home_config_models": []map[string]any{{"id": native, "name": native}}},
+	}
+	handler, _ := newCooldownManagementHandler(t, auth)
+	reg := registry.GetGlobalRegistry()
+	reg.UnregisterClient(auth.ID)
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+	check := func(routes map[string]home.LocalExecutorRoute, wantSource string) {
+		t.Helper()
+		for _, definition := range handler.availableBillingModelDefinitions(routes) {
+			if definition.ID == public {
+				want := []billingModelTarget{{Provider: provider, Model: native}}
+				if definition.RouteSource != wantSource || !reflect.DeepEqual(definition.BillingModels, want) {
+					t.Fatalf("%s: source=%q targets=%+v", public, definition.RouteSource, definition.BillingModels)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing model %q", public)
+	}
+	check(map[string]home.LocalExecutorRoute{public: {
+		Plugin: provider, Model: registry.ModelInfo{ID: public, SourceModelID: native},
+	}}, "acp")
+	reg.RegisterClient(auth.ID, provider, []*registry.ModelInfo{{ID: public, SourceModelID: native}})
+	check(nil, "credential")
 }
 
 func TestBillingImportDiscoversExecutionModelBehindAliases(t *testing.T) {

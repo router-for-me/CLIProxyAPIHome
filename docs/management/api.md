@@ -3672,6 +3672,12 @@ under the same provider. Billing editors must use these pairs instead of the pub
 merged display `name`. Targets are unique and sorted by provider/model; an empty array means no
 billing identity could be resolved and must not be replaced with an alias-based guess.
 
+Available models include `route_source`. Home sets it to `credential` for a registry route and
+to `acp` for a route published by an enabled ACP plugin. For an ACP route, `id` is the public
+ID and the single `billing_models` entry identifies the plugin and its full registered model ID.
+A credential alias can share both of those identifiers with a plugin. Its winning route carries
+`route_source: "credential"`. Static models omit the field.
+
 The v8 Copilot and Devin static catalogs also include `billing_models`. For example, a Copilot
 entry with catalog `id` `claude-fable-5` has the billing pair
 `{"provider":"copilot","model":"copilot/claude-fable-5"}`. The Devin entry `swe-2` has the billing
