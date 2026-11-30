@@ -203,6 +203,7 @@ type billingModelTarget struct {
 type billingModelDefinition struct {
 	*registry.ModelInfo
 	BillingModels []billingModelTarget `json:"billing_models"`
+	RouteSource   string               `json:"route_source,omitempty"`
 }
 
 func staticModelResponse(channel string, models []*registry.ModelInfo, includeBillingModels bool) any {
@@ -289,12 +290,13 @@ func (h *Handler) availableBillingModelDefinitions(routes map[string]home.LocalE
 			}
 			return items[i].Model < items[j].Model
 		})
-		out = append(out, billingModelDefinition{ModelInfo: model, BillingModels: items})
+		out = append(out, billingModelDefinition{ModelInfo: model, BillingModels: items, RouteSource: "credential"})
 	}
 	for _, route := range routes {
 		out = append(out, billingModelDefinition{
 			ModelInfo:     &route.Model,
 			BillingModels: []billingModelTarget{{Provider: route.Plugin, Model: route.Model.SourceModelID}},
+			RouteSource:   "acp",
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
