@@ -123,7 +123,7 @@ func OpenSQLite(ctx context.Context, path string, configuredSlowQueryThreshold .
 	if path == "" {
 		path = "home.db"
 	}
-	db, errOpen := gorm.Open(sqlite.Open(path), databaseGORMConfig(slowQueryThreshold))
+	db, errOpen := gorm.Open(sqlite.Open(sqliteDSN(path)), databaseGORMConfig(slowQueryThreshold))
 	if errOpen != nil {
 		return nil, errOpen
 	}
@@ -158,6 +158,16 @@ func OpenSQLite(ctx context.Context, path string, configuredSlowQueryThreshold .
 		return nil, errPing
 	}
 	return db, nil
+}
+
+// sqliteDSN applies busy_timeout to every connection the pool opens. A PRAGMA run
+// through db.Exec only configures the connection that happens to execute it.
+func sqliteDSN(path string) string {
+	separator := "?"
+	if strings.Contains(path, "?") {
+		separator = "&"
+	}
+	return path + separator + "_pragma=busy_timeout(30000)"
 }
 
 // ClientAddr handles a client addr.
