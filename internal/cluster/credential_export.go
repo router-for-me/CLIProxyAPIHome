@@ -11,6 +11,7 @@ import (
 
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/modelconfig"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
 
@@ -549,7 +550,7 @@ func credentialModelPairs(auth *coreauth.Auth) []credentialModelPair {
 		if alias == "" {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") && isNonUserCodexBuiltin(modelMap, alias) {
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") && modelconfig.IsImplicitCodexBuiltin(alias, modelMap) {
 			continue
 		}
 		name := strings.TrimSpace(stringFromAny(modelMap["name"]))
@@ -576,15 +577,6 @@ func credentialModelPairs(auth *coreauth.Auth) []credentialModelPair {
 		})
 	}
 	return out
-}
-
-// isNonUserCodexBuiltin reports whether alias is a Codex built-in that was not configured by the user.
-func isNonUserCodexBuiltin(modelMap map[string]any, alias string) bool {
-	if !registry.IsCodexBuiltinModelID(alias) {
-		return false
-	}
-	userDefined, ok := boolFromAny(modelMap["user_defined"])
-	return ok && !userDefined
 }
 
 // credentialThinking converts stored thinking metadata into config shape.
