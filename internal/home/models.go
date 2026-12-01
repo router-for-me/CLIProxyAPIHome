@@ -225,6 +225,7 @@ func (r *Runtime) pruneStaleAuthModels(authID string) *coreauth.Auth {
 	current, _ := r.coreManager.GetByID(authID)
 	if !activeCopilotAccount(current) {
 		delete(r.copilotAccounts, authID)
+		delete(r.copilotProbes, authID)
 	}
 	if current == nil {
 		registry.GetGlobalRegistry().UnregisterClient(authID)

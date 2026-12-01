@@ -633,4 +633,6 @@ type AuthIndex struct {
 	// DisableCooling carries the optional credential override. Nil inherits the
 	// Home global setting.
 	DisableCooling *bool
+
+	CredentialIdentityVersion int64
 }
