@@ -757,35 +757,33 @@ func applyExcludedModels(models []*ModelInfo, excluded []string) []*ModelInfo {
 		return models
 	}
 
-	patterns := make([]string, 0, len(excluded))
-	for _, item := range excluded {
-		if trimmed := strings.TrimSpace(item); trimmed != "" {
-			patterns = append(patterns, strings.ToLower(trimmed))
-		}
-	}
+	patterns := config.NormalizeExcludedModels(excluded)
 	if len(patterns) == 0 {
 		return models
 	}
 
 	filtered := make([]*ModelInfo, 0, len(models))
 	for _, model := range models {
-		if model == nil {
-			continue
-		}
-		modelID := strings.ToLower(strings.TrimSpace(model.ID))
-		sourceID := strings.ToLower(strings.TrimSpace(model.SourceModelID))
-		blocked := false
-		for _, pattern := range patterns {
-			if matchWildcard(pattern, modelID) || (sourceID != "" && sourceID != modelID && matchWildcard(pattern, sourceID)) {
-				blocked = true
-				break
-			}
-		}
-		if !blocked {
+		if model != nil && !matchesExcludedModel(patterns, model.ID, model.SourceModelID) {
 			filtered = append(filtered, model)
 		}
 	}
 	return filtered
+}
+
+// matchesExcludedModel checks normalized exclusion patterns against both names of a route.
+func matchesExcludedModel(patterns []string, publicID, sourceID string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	publicID = strings.ToLower(strings.TrimSpace(publicID))
+	sourceID = strings.ToLower(strings.TrimSpace(sourceID))
+	for _, pattern := range patterns {
+		if matchWildcard(pattern, publicID) || (sourceID != "" && sourceID != publicID && matchWildcard(pattern, sourceID)) {
+			return true
+		}
+	}
+	return false
 }
 
 // applyModelPrefixes applies credential prefixes to published models.

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
 
@@ -71,6 +72,7 @@ func (r *Runtime) LocalExecutorRoutes(ctx context.Context, requestedModel string
 		return nil, nil, nil
 	}
 
+	excluded := config.NormalizeExcludedModels(cfg.OAuthExcludedModels["acp"])
 	routes := make(map[string]LocalExecutorRoute)
 	for _, plugin := range plugins {
 		if !plugin.available(ctx) {
@@ -89,7 +91,7 @@ func (r *Runtime) LocalExecutorRoutes(ctx context.Context, requestedModel string
 			if _, exists := reserved[strings.ToLower(public)]; exists || (requestedModel != "" && requestedModel != public) {
 				continue
 			}
-			if _, exists := routes[public]; exists {
+			if _, exists := routes[public]; exists || matchesExcludedModel(excluded, public, model.ID) {
 				continue
 			}
 			model.SourceModelID = model.ID

@@ -22,7 +22,7 @@ type pluginSyncConfigSnapshot struct {
 }
 
 // LoadPluginSyncConfig returns a read-only snapshot of the current store settings,
-// route reservations and download proxy. Every call checks the database for changes.
+// route policies and download proxy. Every call checks the database for changes.
 func (r *Repository) LoadPluginSyncConfig(ctx context.Context) (*appconfig.Config, error) {
 	db, errDB := r.database()
 	if errDB != nil {
@@ -31,7 +31,7 @@ func (r *Repository) LoadPluginSyncConfig(ctx context.Context) (*appconfig.Confi
 	previous := r.pluginSyncConfig.Load()
 	var records []ConfigRecord
 	if errFind := db.WithContext(contextOrBackground(ctx)).Select("key", "value").
-		Where("key IN ?", []string{"plugins", "oauth-model-alias", "proxy-url"}).Find(&records).Error; errFind != nil {
+		Where("key IN ?", []string{"plugins", "oauth-model-alias", "oauth-excluded-models", "proxy-url"}).Find(&records).Error; errFind != nil {
 		return nil, errFind
 	}
 	// Compare the actual row contents so deletes and restores are visible even

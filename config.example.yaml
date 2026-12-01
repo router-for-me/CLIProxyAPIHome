@@ -1161,6 +1161,9 @@ oauth:
   # list (missing, empty, or null) inherit the current rules here; changes to these rules
   # take effect for them on config reload.
   # excluded-models:
+  #   acp:                         # applies to all ACP plugins and all client API keys
+  #     - "agy/*-preview"           # match a registered model ID
+  #     - "acp/team/experimental"   # or the full public model ID
   #   vertex:
   #     - "gemini-3-pro-preview"
   #   aistudio:

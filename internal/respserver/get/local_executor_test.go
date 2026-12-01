@@ -230,6 +230,39 @@ plugins:
 			}
 		})
 	}
+	t.Run("global ACP exclusions from the database", func(t *testing.T) {
+		if errSave := repo.UpsertConfigValue(ctx, "plugins", cfg.Plugins); errSave != nil {
+			t.Fatal(errSave)
+		}
+		rt.SetPluginSyncConfigLoader(repo.LoadPluginSyncConfig)
+		model = public + "(high)"
+		for _, pattern := range []string{" AGY/*-CARBON ", public, ""} {
+			rules := map[string][]string{"gemini": {"*"}}
+			if pattern != "" {
+				rules["acp"] = []string{pattern}
+			}
+			if errSave := repo.UpsertConfigValue(ctx, "oauth-excluded-models", rules); errSave != nil {
+				t.Fatal(errSave)
+			}
+			for _, key := range []string{"acp-open", "acp-allowed"} {
+				list := send(t, "models", key, "a")
+				listed := gjson.GetBytes(list, plugin+`.#(id=="`+public+`")`).Exists()
+				if listed != (pattern == "") {
+					t.Fatalf("key %q pattern %q: listing = %s", key, pattern, list)
+				}
+				if key == "acp-open" && !gjson.GetBytes(list, plugin+`.#(id=="acp/gemini-4-carbon")`).Exists() {
+					t.Fatalf("pattern %q removed a different registered ID: %s", pattern, list)
+				}
+				reply := send(t, "local-plugin-dispatch", key, "b")
+				if pattern != "" && gjson.GetBytes(reply, "error.type").String() != "model_not_found" {
+					t.Fatalf("key %q could dispatch excluded model with pattern %q: %s", key, pattern, reply)
+				}
+				if pattern == "" && gjson.GetBytes(reply, "model").String() != native {
+					t.Fatalf("removed exclusion still affected key %q: %s", key, reply)
+				}
+			}
+		}
+	})
 }
 
 func TestLocalExecutorPriorityAndPinnedVersion(t *testing.T) {
