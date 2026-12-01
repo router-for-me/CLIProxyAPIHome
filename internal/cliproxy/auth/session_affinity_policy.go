@@ -11,6 +11,12 @@ import (
 // may be missing from the selector's pool because of cooldown or request retries.
 type sessionAffinityTransientAuthIDsKey struct{}
 
+// sessionAffinityRequestedProvidersKey carries the route's requested providers
+// before per-candidate availability filtering so cross-model Antigravity
+// affinity remains active even when all Antigravity candidates are temporarily
+// excluded from a mixed pool.
+type sessionAffinityRequestedProvidersKey struct{}
+
 func sessionAffinityRebindFailure(err *Error) bool {
 	if err == nil || err.Code == ErrorCodeRequestScoped || err.Code == ErrorCodeStreamTruncated {
 		return false

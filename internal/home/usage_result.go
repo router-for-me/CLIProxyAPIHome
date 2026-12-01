@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	copilotauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/copilot"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/tidwall/gjson"
 )
@@ -36,6 +37,9 @@ func (r *Runtime) recordUsagePayload(ctx context.Context, payload string, skipRe
 	if payload == "" || !gjson.Valid(payload) {
 		return fmt.Errorf("invalid usage json")
 	}
+	if IsLocalExecutorUsage(gjson.Get(payload, "provider").String(), gjson.Get(payload, "executor_type").String(), gjson.Get(payload, "auth_id").String(), gjson.Get(payload, "alias").String()) {
+		return nil
+	}
 
 	authIndex := strings.TrimSpace(gjson.Get(payload, "auth_index").String())
 	if authIndex == "" {
@@ -58,6 +62,19 @@ func (r *Runtime) recordUsagePayload(ctx context.Context, payload string, skipRe
 	}
 	body := gjson.Get(payload, "fail.body").String()
 	failCode := strings.TrimSpace(gjson.Get(payload, "fail.code").String())
+	additionalFusion := false
+	if provider == copilotauth.Provider {
+		feedbackModel := gjson.Get(payload, "home_selection.result_model").String()
+		if copilotauth.ModelTier(feedbackModel) != "" {
+			model = feedbackModel
+			additionalFusion = gjson.Get(payload, "home_selection.additional").Bool()
+			// A speculative phase contributes cost. Only credential failures also
+			// affect availability; the delivered phase reports logical request stats.
+			if additionalFusion && !copilotauth.IsCredentialStatus(statusCode) && failCode != coreauth.ErrorCodeForceCooldown {
+				return nil
+			}
+		}
+	}
 
 	observedAt, valid := usagePayloadObservedAt(payload, time.Now())
 	if !valid {
@@ -77,6 +94,10 @@ func (r *Runtime) recordUsagePayload(ctx context.Context, payload string, skipRe
 	result.ObservedAt = observedAt
 	result.RequestStatsEventID = strings.TrimSpace(gjson.Get(payload, "execution_id").String())
 	result.SkipRequestStats = skipRequestStats
+	if additionalFusion {
+		result.RequestStatsEventID = ""
+		result.SkipRequestStats = true
+	}
 	errMark := r.coreManager.MarkResult(ctx, result)
 	if errors.Is(errMark, coreauth.ErrAuthNotFound) || errors.Is(errMark, coreauth.ErrFullAuthNotFound) {
 		return nil

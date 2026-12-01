@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	copilotauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/copilot"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -29,19 +30,32 @@ const (
 
 type copilotTestTransport func(*http.Request) (*http.Response, error)
 
+func testCopilotCatalog(t *testing.T, fetchedAt time.Time, ids ...string) *copilotauth.Catalog {
+	t.Helper()
+	rows := make([]string, 0, len(ids))
+	for _, id := range ids {
+		rows = append(rows, fmt.Sprintf(`{"id":%q}`, id))
+	}
+	catalog, err := copilotauth.ParseCatalog([]byte(`{"data":[`+strings.Join(rows, ",")+`]}`), fetchedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return catalog
+}
+
 func TestCopilotDispatchRechecksCurrentCatalog(t *testing.T) {
 	const id = "upstream-only"
 	auth := &coreauth.Auth{ID: t.Name(), Provider: "copilot", Status: coreauth.StatusActive,
 		Metadata: map[string]any{"access_token": "fixture", "base_url": copilotTestBase}}
 	rt := &Runtime{copilotAccounts: map[string]copilotAccountModels{auth.ID: {
-		identity: copilotIdentity(auth), ids: map[string]struct{}{id: {}}, expiresAt: time.Now().Add(time.Hour),
+		identity: copilotIdentity(auth), catalog: testCopilotCatalog(t, time.Now(), id),
 	}}}
 	const route = "copilot/" + id
 	reg := registry.GetGlobalRegistry()
 	reg.RegisterClient(auth.ID, "copilot", []*ModelInfo{{ID: route, SourceModelID: route, MetadataModelID: id}})
 	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
 	decision := &coreauth.DispatchDecision{Auth: auth, UpstreamModel: route}
-	if got := rt.copilotDispatchModelInfo(decision, route, time.Now()); got != nil {
+	if got, _ := rt.copilotDispatchModel(decision, route, time.Now()); got != nil {
 		t.Fatalf("stale registry entry dispatched outside the catalog: %+v", got)
 	}
 }
@@ -55,7 +69,7 @@ func TestCopilotPruneExpiredProjectedToken(t *testing.T) {
 				Attributes: map[string]string{"excluded_models": excluded},
 				Metadata:   map[string]any{"base_url": copilotTestBase, "expired": time.Now().Add(time.Hour).Format(time.RFC3339Nano)}}
 			rt.copilotAccounts[auth.ID] = copilotAccountModels{identity: copilotIdentity(auth),
-				ids: map[string]struct{}{copilotTestX: {}}, expiresAt: time.Now().Add(time.Hour)}
+				catalog: testCopilotCatalog(t, time.Now(), copilotTestX)}
 			reg := registry.GetGlobalRegistry()
 			t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
 			ctx := coreauth.WithSkipPersist(t.Context())
@@ -152,7 +166,7 @@ func TestCopilotAccountEligibilityRecheckedAfterRefresh(t *testing.T) {
 						Metadata: map[string]any{"access_token": "fixture", "base_url": copilotTestBase}}
 					t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
 					rt.copilotAccounts[id] = copilotAccountModels{identity: copilotIdentity(auth),
-						ids: map[string]struct{}{copilotTestX: {}, copilotTestY: {}}, expiresAt: time.Now().Add(time.Hour)}
+						catalog: testCopilotCatalog(t, time.Now(), copilotTestX, copilotTestY)}
 					rt.applyCoreAuthAddOrUpdate(t.Context(), auth)
 				}
 
@@ -196,6 +210,9 @@ func TestCopilotDiscoveryDoesNotBlockHealthyAccount(t *testing.T) {
 		started := make(chan string, copilotDiscoveryWorkers+2)
 		release := make(chan struct{})
 		m.SetRoundTripperProvider(copilotTestTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/meta" {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+			}
 			key := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 			if key == "refreshed" && req.URL.String() != refreshedBase+"/models" {
 				t.Error("queued probe sent the refreshed token to the old origin")
@@ -360,6 +377,9 @@ func TestCopilotAccountDiscoveryAndDispatch(t *testing.T) {
 	}
 	var requests int
 	manager.SetRoundTripperProvider(copilotTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/meta" {
+			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+		}
 		requests++
 		if req.URL.String() != copilotTestBase+"/models" {
 			t.Error("unexpected discovery endpoint")
@@ -449,7 +469,7 @@ func TestCopilotAccountDiscoveryAndDispatch(t *testing.T) {
 		before := requests
 		rt.discoverCopilotModels(t.Context(), a.ID)
 		rt.discoverCopilotModels(t.Context(), a.ID)
-		if requests != before+1 || rt.copilotAccounts[a.ID].expiresAt != snapshot.expiresAt {
+		if requests != before+1 || rt.copilotAccounts[a.ID].catalog != snapshot.catalog {
 			t.Fatal("transient failure ignored the retry interval or extended the snapshot")
 		}
 		checkDispatch(sourceX, a.ID, sourceX)
@@ -478,7 +498,7 @@ func TestCopilotAccountDiscoveryAndDispatch(t *testing.T) {
 			snapshot = rt.copilotAccounts[a.ID]
 			snapshot.nextProbeAt = time.Time{}
 			if test.status == http.StatusServiceUnavailable {
-				snapshot.expiresAt = time.Now().Add(-time.Second)
+				snapshot.catalog = testCopilotCatalog(t, time.Now().Add(-copilotauth.CatalogMaxAge), copilotTestX)
 			}
 			rt.copilotAccounts[a.ID] = snapshot
 			if test.status == http.StatusServiceUnavailable {
@@ -597,6 +617,8 @@ func TestCopilotRefreshInvalidatesOldOrigin(t *testing.T) {
 				t.Error("new origin did not receive the refreshed token")
 			}
 			body = fmt.Sprintf(`{"data":[{"id":%q}]}`, copilotTestY)
+		case copilotTestBase + "/meta", newBase + "/meta":
+			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
 		default:
 			t.Error("unexpected request during discovery or refresh")
 		}

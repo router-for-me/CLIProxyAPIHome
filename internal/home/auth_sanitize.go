@@ -23,10 +23,15 @@ func SanitizeAuthForDownstream(auth *coreauth.Auth, cfg *config.Config) (*coreau
 		return nil, nil
 	}
 
+	antigravitySigGrant := ""
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") && !auth.RuntimeProjection {
+		antigravitySigGrant = coreauth.AntigravitySignatureGrantIdentity(auth)
+	}
+
 	out := auth.Clone()
 	out.LastRefreshError = nil
 	delete(out.Attributes, antigravityModelEnumScopeAttribute)
-	if scope := antigravityModelEnumScope(auth); scope != "" {
+	if scope := antigravityModelEnumScopeForMode(auth, resolveAntigravityAICodeMode(cfg)); scope != "" {
 		if len(out.Attributes) == 0 {
 			out.Attributes = make(map[string]string)
 		}
@@ -108,15 +113,54 @@ func SanitizeAuthForDownstream(auth *coreauth.Auth, cfg *config.Config) (*coreau
 
 	if out.Attributes != nil {
 		delete(out.Attributes, "refresh_token")
+		delete(out.Attributes, "refreshToken")
 		delete(out.Attributes, "service_account")
 		delete(out.Attributes, "__home_refresh_lease")
+		if strings.EqualFold(strings.TrimSpace(out.Provider), "antigravity") {
+			if rawQP, exists := out.Attributes["quota_project"]; exists {
+				if normalizedQP := normalizeAntigravityQuotaProjectID(rawQP); normalizedQP != "" {
+					out.Attributes["quota_project"] = normalizedQP
+				} else {
+					delete(out.Attributes, "quota_project")
+				}
+			}
+		}
 	}
 
 	if out.Metadata != nil {
 		delete(out.Metadata, "refresh_token")
+		delete(out.Metadata, "refreshToken")
+		if strings.EqualFold(strings.TrimSpace(out.Provider), "antigravity") {
+			if rawQP, exists := out.Metadata["quota_project"]; exists {
+				if strQP, okStr := rawQP.(string); okStr {
+					if normalizedQP := normalizeAntigravityQuotaProjectID(strQP); normalizedQP != "" {
+						out.Metadata["quota_project"] = normalizedQP
+					} else {
+						delete(out.Metadata, "quota_project")
+					}
+				}
+			}
+			for _, key := range []string{"project_id", "quotaProject", "projectId", "project"} {
+				if rawPID, okStr := out.Metadata[key].(string); okStr {
+					if normalizeAntigravityQuotaProjectID(rawPID) == "" {
+						delete(out.Metadata, key)
+					}
+				}
+			}
+			delete(out.Metadata, coreauth.AntigravitySignatureGrantScopeMetadataKey)
+			delete(out.Metadata, coreauth.AntigravitySignatureGrantBindingMetadataKey)
+			delete(out.Metadata, coreauth.AntigravitySignatureGrantHomeBindingMetadataKey)
+			if antigravitySigGrant != "" {
+				if downstreamBinding := coreauth.AntigravitySignatureGrantBinding(out); downstreamBinding != "" {
+					out.Metadata[coreauth.AntigravitySignatureGrantScopeMetadataKey] = antigravitySigGrant
+					out.Metadata[coreauth.AntigravitySignatureGrantBindingMetadataKey] = downstreamBinding
+				}
+			}
+		}
 		if strings.EqualFold(out.Provider, "copilot") {
 			delete(out.Metadata, "copilot_catalog")
 			delete(out.Metadata, "supported_endpoints")
+			delete(out.Metadata, coreauth.CopilotGrantFingerprintKey)
 		}
 		delete(out.Metadata, "service_account")
 		delete(out.Metadata, homeConfigModelsMetadataKey)

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/glebarez/sqlite"
+	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	"gorm.io/gorm"
@@ -730,6 +731,8 @@ func newCollectorTestRepository(t *testing.T) *cluster.Repository {
 
 func newCollectorTestRepositoryAndDB(t *testing.T) (*cluster.Repository, *gorm.DB) {
 	t.Helper()
+	antigravityauth.ResetAICodeCooldownForTest()
+	t.Cleanup(antigravityauth.ResetAICodeCooldownForTest)
 	db, errOpen := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "quota.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if errOpen != nil {
 		t.Fatalf("open sqlite: %v", errOpen)

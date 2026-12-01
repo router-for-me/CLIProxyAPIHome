@@ -8,6 +8,7 @@ import (
 )
 
 const (
+	codexBuiltinImage15ModelID         = "gpt-image-1.5"
 	codexBuiltinImageModelID           = "gpt-image-2"
 	codexBuiltinImage25FlareModelID    = "gpt-image-2.5-flare"
 	codexBuiltinImage25SunburstModelID = "gpt-image-2.5-sunburst"
@@ -157,6 +158,7 @@ func withStaticModelProviders(models []*ModelInfo, providers ...string) []*Model
 // Static catalog getters separately give built-ins precedence over remote definitions.
 func WithCodexBuiltins(models []*ModelInfo) []*ModelInfo {
 	return upsertModelInfos([]*ModelInfo{
+		codexBuiltinImageModelInfo(codexBuiltinImage15ModelID, "GPT Image 1.5"),
 		codexBuiltinImageModelInfo(codexBuiltinImageModelID, "GPT Image 2"),
 		codexBuiltinImageModelInfo(codexBuiltinImage25FlareModelID, "GPT Image 2.5 Flare"),
 		codexBuiltinImageModelInfo(codexBuiltinImage25SunburstModelID, "GPT Image 2.5 Sunburst"),
@@ -170,7 +172,7 @@ func WithCodexBuiltins(models []*ModelInfo) []*ModelInfo {
 // IsCodexBuiltinModelID reports whether id names a hard-coded Codex built-in model.
 func IsCodexBuiltinModelID(id string) bool {
 	switch strings.ToLower(strings.TrimSpace(id)) {
-	case codexBuiltinImageModelID,
+	case codexBuiltinImage15ModelID, codexBuiltinImageModelID,
 		codexBuiltinImage25FlareModelID, codexBuiltinImage25SunburstModelID, codexBuiltinImage25ModelID,
 		codexBuiltinImage26FlareModelID, codexBuiltinImage26SunburstModelID, codexBuiltinImage26ModelID:
 		return true

@@ -44,7 +44,12 @@ func modelInfosFromAuthMetadata(a *coreauth.Auth, key string) []*ModelInfo {
 	if errUnmarshal := json.Unmarshal(data, &items); errUnmarshal != nil {
 		return nil
 	}
-	out := make([]*ModelInfo, 0, len(items))
+	// An explicitly configured list can have no usable aliases. Keep that empty
+	// result distinct from a missing list or a legacy snapshot of defaults.
+	if items != nil && len(items) == 0 {
+		return []*ModelInfo{}
+	}
+	var out []*ModelInfo
 	for _, item := range items {
 		if len(item) == 0 {
 			continue
@@ -58,6 +63,9 @@ func modelInfosFromAuthMetadata(a *coreauth.Auth, key string) []*ModelInfo {
 			continue
 		}
 		if strings.TrimSpace(model.ID) == "" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(a.Provider), "codex") && modelconfig.IsImplicitCodexBuiltin(model.ID, item) {
 			continue
 		}
 		if model.Object == "" {
@@ -222,13 +230,17 @@ func (r *Runtime) registerModelsForAuth(a *coreauth.Auth) {
 // pruneStaleAuthModels releases obsolete model state and returns the credential that still owns the ID.
 func (r *Runtime) pruneStaleAuthModels(authID string) *coreauth.Auth {
 	r.copilotMu.Lock()
-	defer r.copilotMu.Unlock()
 	current, _ := r.coreManager.GetByID(authID)
 	if !activeCopilotAccount(current) {
 		delete(r.copilotAccounts, authID)
+		delete(r.copilotProbes, authID)
 	}
 	if current == nil {
 		registry.GetGlobalRegistry().UnregisterClient(authID)
+	}
+	r.copilotMu.Unlock()
+	if current == nil || !strings.EqualFold(strings.TrimSpace(current.Provider), "antigravity") {
+		clearAntigravityPendingGrantVerification(authID)
 	}
 	return current
 }
@@ -303,9 +315,15 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 		}
 	case "antigravity":
 		expectedKey := r.antigravityCapabilityKey(a)
-		hints := r.cachedAntigravityHints(a)
+		hints, grantMismatch := r.cachedAntigravityHintsWithStatus(context.Background(), a)
 		if hints.ModelIDs != nil {
 			r.applyAntigravityModelHints(context.Background(), a, provider, hints, expectedKey)
+			r.asyncProbeAntigravityCapabilities(context.Background(), a, provider)
+			return
+		}
+		if grantMismatch {
+			// Revoke stale old-grant models rather than keeping or re-registering them before the new grant's probe succeeds.
+			registry.GetGlobalRegistry().UnregisterClient(a.ID)
 			r.asyncProbeAntigravityCapabilities(context.Background(), a, provider)
 			return
 		}
@@ -323,6 +341,17 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 			}
 		}
 	case "codex":
+		if authKind == "apikey" {
+			models = configModels
+			if models == nil {
+				entry := r.resolveConfigCodexKey(cfg, a)
+				models = buildCodexConfigModels(entry)
+				if entry != nil {
+					excluded = entry.ExcludedModels
+				}
+			}
+			break
+		}
 		codexPlanType := ""
 		if a.Attributes != nil {
 			codexPlanType = strings.TrimSpace(a.Attributes["plan_type"])
@@ -338,24 +367,6 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 			models = registry.GetCodexFreeModels()
 		default:
 			models = registry.GetCodexProModels()
-		}
-		configuredModels := len(configModels) > 0
-		if configuredModels {
-			// Refresh built-ins from older snapshots before applying credential exclusions.
-			models = registry.WithCodexBuiltins(configModels)
-		} else if entry := r.resolveConfigCodexKey(cfg, a); entry != nil {
-			if len(entry.Models) > 0 {
-				models = buildCodexConfigModels(entry)
-				configuredModels = true
-			}
-			if authKind == "apikey" {
-				excluded = entry.ExcludedModels
-			}
-		}
-		if authKind == "apikey" && !configuredModels {
-			for _, model := range models {
-				model.SupportConfigurationUpdate = false
-			}
 		}
 	case "kimi", "kimi-ai":
 		models = registry.GetKimiModels()
@@ -502,12 +513,7 @@ func unregisterLegacyModelClient(a *coreauth.Auth) {
 
 // modelRegistrationAuthSettings resolves the credential kind and effective exclusions.
 func (r *Runtime) modelRegistrationAuthSettings(cfg *config.Config, provider string, a *coreauth.Auth) (string, []string) {
-	authKind := strings.ToLower(strings.TrimSpace(a.Attributes["auth_kind"]))
-	if authKind == "" {
-		if kind, _ := a.AccountInfo(); strings.EqualFold(kind, "api_key") {
-			authKind = "apikey"
-		}
-	}
+	authKind := a.AuthKind()
 	excluded := r.oauthExcludedModels(cfg, provider, authKind)
 	// The "excluded_models" attribute holds only the credential's own exclusions.
 	// When present it takes priority over the global oauth-excluded-models config;
@@ -1000,25 +1006,18 @@ func buildMetaConfigModels(entry *config.MetaKey) []*ModelInfo {
 	return buildConfigModels(entry.Models, "meta", "meta")
 }
 
-// buildCodexConfigModels builds a codex config models.
+// buildCodexConfigModels selects the explicit list or the current Pro catalog for an API key.
 func buildCodexConfigModels(entry *config.CodexKey) []*ModelInfo {
-	if entry == nil {
-		return nil
+	if entry != nil && len(entry.Models) > 0 {
+		return buildConfigModels(entry.Models, "openai", "openai")
 	}
-	models := buildConfigModels(entry.Models, "openai", "openai")
-	for i := range entry.Models {
-		alias := strings.TrimSpace(entry.Models[i].Alias)
-		if alias == "" {
-			alias = strings.TrimSpace(entry.Models[i].Name)
-		}
-		for _, model := range models {
-			if strings.EqualFold(model.ID, alias) {
-				model.SupportConfigurationUpdate = entry.Models[i].SupportConfigurationUpdate
-				break
-			}
+	models := registry.GetCodexProModels()
+	for _, model := range models {
+		if model != nil {
+			model.SupportConfigurationUpdate = false
 		}
 	}
-	return registry.WithCodexBuiltins(models)
+	return models
 }
 
 // rewriteModelInfoName rewrites a model info name.

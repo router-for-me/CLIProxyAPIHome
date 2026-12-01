@@ -1314,6 +1314,17 @@ oauth:
       # Home mode shares the deadline in Home KV: Home stops dispatching Antigravity,
       # and compatible CPA nodes also honor it. Standalone CPA pauses its local pool.
       tos-pause-window: "0"
+      # Antigravity upstream protocol mode for CPA inference and Home active quota collection.
+      # Supported values: "v1internal" (default), "auto", or "v1alpha".
+      # For Home model catalogs, explicit "v1alpha" falls back only when the endpoint is unsupported,
+      # never after an access denial or scope cooldown.
+      # Overridden at runtime by the USE_AICODE=true|false environment variable.
+      aicode-endpoint-mode: "v1internal"
+      # Opt-in: skip periodic background OAuth /token refresh for Antigravity credentials
+      # suspended or in error with 403 TOS_VIOLATION (prevents flagged accounts from continuing
+      # to hit oauth2.googleapis.com/token over shared proxy IPs). Defaults to false to preserve
+      # existing self-healing refresh behavior.
+      skip-refresh-on-tos-violation: false
       # sensitive-words:              # optional: words to obfuscate with combining grapheme joiners (U+034F) in system instructions
       #   - "API"
       #   - "proxy"

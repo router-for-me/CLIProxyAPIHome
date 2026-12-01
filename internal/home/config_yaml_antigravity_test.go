@@ -150,3 +150,76 @@ func TestSanitizeConfigYAMLForDownstreamRejectsInvalidAntigravityMapping(t *test
 		}
 	}
 }
+
+func TestSanitizeConfigYAMLForDownstreamPreservesAntigravityAICodeEndpointMode(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+		want   string
+	}{
+		{
+			name:   "v8 auto",
+			source: "config-version: 8\noauth:\n  providers:\n    antigravity:\n      aicode-endpoint-mode: auto\n",
+			want:   "auto",
+		},
+		{
+			name:   "legacy v1alpha",
+			source: "antigravity:\n  aicode-endpoint-mode: v1alpha\n",
+			want:   "v1alpha",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, errSanitize := sanitizeConfigYAMLForDownstream([]byte(tc.source))
+			if errSanitize != nil {
+				t.Fatalf("sanitizeConfigYAMLForDownstream() error = %v", errSanitize)
+			}
+			var root map[string]any
+			if errDecode := yaml.Unmarshal(wire, &root); errDecode != nil {
+				t.Fatalf("yaml.Unmarshal() error = %v", errDecode)
+			}
+			legacy, _ := root["antigravity"].(map[string]any)
+			if legacy["aicode-endpoint-mode"] != tc.want {
+				t.Fatalf("legacy aicode-endpoint-mode = %#v, want %q", legacy["aicode-endpoint-mode"], tc.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeConfigYAMLForDownstreamPreservesAntigravitySkipRefreshOnTOSViolation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{
+			name:   "v8 true",
+			source: "config-version: 8\noauth:\n  providers:\n    antigravity:\n      skip-refresh-on-tos-violation: true\n",
+			want:   true,
+		},
+		{
+			name:   "legacy true",
+			source: "antigravity:\n  skip-refresh-on-tos-violation: true\n",
+			want:   true,
+		},
+		{
+			name:   "v8 explicit false",
+			source: "config-version: 8\noauth:\n  providers:\n    antigravity:\n      skip-refresh-on-tos-violation: false\n",
+			want:   false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, errSanitize := sanitizeConfigYAMLForDownstream([]byte(tc.source))
+			if errSanitize != nil {
+				t.Fatalf("sanitizeConfigYAMLForDownstream() error = %v", errSanitize)
+			}
+			var root map[string]any
+			if errDecode := yaml.Unmarshal(wire, &root); errDecode != nil {
+				t.Fatalf("yaml.Unmarshal() error = %v", errDecode)
+			}
+			legacy, _ := root["antigravity"].(map[string]any)
+			if got, ok := legacy["skip-refresh-on-tos-violation"].(bool); !ok || got != tc.want {
+				t.Fatalf("legacy skip-refresh-on-tos-violation = %#v, want %v", legacy["skip-refresh-on-tos-violation"], tc.want)
+			}
+		})
+	}
+}

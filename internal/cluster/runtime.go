@@ -764,6 +764,7 @@ func authIndexFromRecord(record *AuthRecord, auth *coreauth.Auth) AuthIndex {
 		item.ModelsHash = record.ModelsHash
 	}
 	if auth != nil {
+		item.CredentialIdentityVersion = auth.CredentialIdentityVersion
 		if item.UUID == "" {
 			item.UUID = strings.TrimSpace(auth.ID)
 			item.ID = item.UUID
@@ -836,6 +837,8 @@ func authFromIndex(item AuthIndex) *coreauth.Auth {
 		Attributes:            attrs,
 		Metadata:              metadata,
 		RuntimeDisableCooling: cloneOptionalBool(item.DisableCooling),
+
+		CredentialIdentityVersion: item.CredentialIdentityVersion,
 	}
 }
 
@@ -853,7 +856,11 @@ func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 		metadata[antigravityCapabilityHintsMetadataKey] = cloneMetadataValue(raw)
 	}
 	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
-		for _, key := range []string{"project_id", "projectId", "project", "base_url", "user_agent"} {
+		if value, exists := auth.Metadata["aicode_scope_granted"]; exists {
+			granted, _ := value.(bool)
+			metadata["aicode_scope_granted"] = granted
+		}
+		for _, key := range []string{"project_id", "projectId", "project", "base_url", "user_agent", "auth_mode", "authMode"} {
 			if s, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(s) != "" {
 				metadata[key] = strings.TrimSpace(s)
 			}
@@ -867,6 +874,9 @@ func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 		}
 		if expiry, ok := auth.ExpirationTime(); ok {
 			metadata["expired"] = expiry.UTC().Format(time.RFC3339Nano)
+		}
+		if grant := auth.CopilotGrantFingerprint(); grant != "" {
+			metadata[coreauth.CopilotGrantFingerprintKey] = grant
 		}
 	}
 	if requestRetry, ok := auth.RequestRetryOverride(); ok {

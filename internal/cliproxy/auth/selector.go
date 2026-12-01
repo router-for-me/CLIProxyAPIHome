@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -532,6 +533,11 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 			}
 		}
 	}
+	antigravityProviders, isAntigravity := antigravityAffinityProviders(ctx, provider, auths)
+	var antigravityCascadeAliases []string
+	if isAntigravity {
+		antigravityCascadeAliases = extractAntigravityCascadeAliasIDs(opts.OriginalRequest, opts.Metadata, primaryID)
+	}
 	for {
 		if errContext := ctx.Err(); errContext != nil {
 			return nil, errContext
@@ -542,22 +548,45 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 		}
 		var selected *Auth
 		active := time.Now().Before(binding.ExpiresAt)
+		boundAuthID := ""
 		if active {
+			boundAuthID = binding.AuthID
+		} else if isAntigravity {
+			latest, errLatest := s.store.LoadLatestSessionBinding(ctx, sessionBindingKey("", primaryID, ""), antigravityProviders)
+			if errLatest != nil {
+				return nil, fmt.Errorf("load antigravity session binding: %w", errLatest)
+			}
+			boundAuthID = latest.AuthID
+			if boundAuthID == "" {
+				for _, aliasID := range antigravityCascadeAliases {
+					aliasLatest, errAliasLatest := s.store.LoadLatestSessionBinding(ctx, sessionBindingKey("", aliasID, ""), antigravityProviders)
+					if errAliasLatest != nil {
+						return nil, fmt.Errorf("load antigravity cascade session binding: %w", errAliasLatest)
+					}
+					if aliasLatest.AuthID != "" {
+						boundAuthID = aliasLatest.AuthID
+						break
+					}
+				}
+			}
+		}
+		hasBinding := boundAuthID != ""
+		if hasBinding {
 			for _, auth := range bindingCandidates {
-				if auth.ID == binding.AuthID {
+				if auth.ID == boundAuthID {
 					selected = auth
 					break
 				}
 			}
 		}
-		preserveBinding := active && selected == nil && s.rebindOn == "quota" && preserveSessionBinding(ctx, auths, binding.AuthID, model, now)
-		if active && selected == nil && s.rebindOn == "never" {
-			return nil, sessionAuthUnavailableError(binding.AuthID)
+		preserveBinding := hasBinding && selected == nil && s.rebindOn == "quota" && preserveSessionBinding(ctx, auths, boundAuthID, model, now)
+		if hasBinding && selected == nil && s.rebindOn == "never" {
+			return nil, sessionAuthUnavailableError(boundAuthID)
 		}
 		if err != nil {
 			return nil, err
 		}
-		if selected == nil && !active && guardian {
+		if selected == nil && !hasBinding && guardian {
 			parent, errParent := s.store.LoadLatestSessionBinding(ctx, sessionBindingKey("", fallbackID, ""), parentProviders)
 			if errParent != nil {
 				return nil, fmt.Errorf("load Guardian parent session binding: %w", errParent)
@@ -569,7 +598,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 				}
 			}
 		}
-		if selected == nil && !active && inheritFallback && fallbackID != "" && fallbackID != primaryID {
+		if selected == nil && !hasBinding && inheritFallback && fallbackID != "" && fallbackID != primaryID {
 			parent, errParent := s.store.LoadSessionBinding(ctx, sessionBindingKey(bindingScope, fallbackID, model))
 			if errParent != nil {
 				return nil, fmt.Errorf("load parent session affinity binding: %w", errParent)
@@ -577,6 +606,29 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 			if time.Now().Before(parent.ExpiresAt) {
 				for _, auth := range bindingCandidates {
 					if auth.ID == parent.AuthID {
+						selected = auth
+						break
+					}
+				}
+			}
+			if selected == nil && isAntigravity {
+				parentLatest, errParentLatest := s.store.LoadLatestSessionBinding(ctx, sessionBindingKey("", fallbackID, ""), antigravityProviders)
+				if errParentLatest != nil {
+					return nil, fmt.Errorf("load antigravity parent session binding: %w", errParentLatest)
+				}
+				if parentLatest.AuthID == "" {
+					for _, altFallback := range antigravityAlternateSessionIDs(fallbackID) {
+						parentLatest, errParentLatest = s.store.LoadLatestSessionBinding(ctx, sessionBindingKey("", altFallback, ""), antigravityProviders)
+						if errParentLatest != nil {
+							return nil, fmt.Errorf("load antigravity parent session binding: %w", errParentLatest)
+						}
+						if parentLatest.AuthID != "" {
+							break
+						}
+					}
+				}
+				for _, auth := range bindingCandidates {
+					if auth.ID == parentLatest.AuthID {
 						selected = auth
 						break
 					}
@@ -615,9 +667,27 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 			return selected, nil
 		}
 		commit := SessionAffinityCommit{Key: cacheKey, ExpectedRevision: binding.Revision, AuthID: selected.ID, TTL: s.ttl}
-		if realProvider := sessionSelectionProvider(selected, provider); s.subagentAffinity && realProvider != "" && realProvider != "mixed" {
-			commit.SessionKey = sessionBindingKey("", primaryID, "")
+		sessionKey := sessionBindingKey("", primaryID, "")
+		var aliasSessionKeys []string
+		if isAntigravity && len(antigravityCascadeAliases) > 0 {
+			aliasSessionKeys = make([]string, 0, len(antigravityCascadeAliases))
+			for _, aliasID := range antigravityCascadeAliases {
+				aliasSessionKeys = append(aliasSessionKeys, sessionBindingKey("", aliasID, ""))
+			}
+		}
+		if realProvider := sessionSelectionProvider(selected, provider); (s.subagentAffinity || realProvider == "antigravity") && realProvider != "" && realProvider != "mixed" {
+			commit.SessionKey = sessionKey
 			commit.Provider = realProvider
+			if realProvider == "antigravity" && len(aliasSessionKeys) > 0 {
+				commit.AliasSessionKeys = aliasSessionKeys
+			}
+		}
+		if isAntigravity && !active {
+			commit.EnforceSessionAuth = true
+			commit.EnforceSessionProvider = "antigravity"
+			commit.EnforceSessionKey = sessionKey
+			commit.EnforceAliasSessionKeys = aliasSessionKeys
+			commit.ExpectedSessionAuthID = boundAuthID
 		}
 		if !active && binding.Revision != "" {
 			commit.ExpiredAt = binding.ExpiresAt
@@ -647,8 +717,31 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 	}
 }
 
+// antigravityAffinityProviders reports whether this selection involves the
+// Antigravity provider and therefore must preserve session affinity across
+// model switches.
+func antigravityAffinityProviders(ctx context.Context, provider string, auths []*Auth) ([]string, bool) {
+	requestProvider := sessionSelectionProvider(nil, provider)
+	if requestProvider == "antigravity" {
+		return []string{"antigravity"}, true
+	}
+	if ctx != nil {
+		if requested, ok := ctx.Value(sessionAffinityRequestedProvidersKey{}).([]string); ok && containsProvider(requested, "antigravity") {
+			return []string{"antigravity"}, true
+		}
+	}
+	if requestProvider == "" || requestProvider == "mixed" {
+		for _, auth := range auths {
+			if sessionSelectionProvider(auth, provider) == "antigravity" {
+				return []string{"antigravity"}, true
+			}
+		}
+	}
+	return nil, false
+}
+
 // activeNeverBinding identifies an active binding before classifying an empty pool.
-func (s *SessionAffinitySelector) activeNeverBinding(ctx context.Context, opts Options, model string) (string, error) {
+func (s *SessionAffinitySelector) activeNeverBinding(ctx context.Context, opts Options, model string, providers ...string) (string, error) {
 	if s == nil || s.rebindOn != "never" {
 		return "", nil
 	}
@@ -663,7 +756,98 @@ func (s *SessionAffinitySelector) activeNeverBinding(ctx context.Context, opts O
 	if time.Now().Before(binding.ExpiresAt) {
 		return binding.AuthID, nil
 	}
+	if containsProvider(providers, "antigravity") || strings.EqualFold(strings.TrimSpace(opts.SessionAffinityScope), "antigravity") {
+		latest, errLatest := s.store.LoadLatestSessionBinding(ctx, sessionBindingKey("", sessionID, ""), []string{"antigravity"})
+		if errLatest != nil {
+			return "", fmt.Errorf("load antigravity session binding: %w", errLatest)
+		}
+		if latest.AuthID != "" {
+			return latest.AuthID, nil
+		}
+		for _, aliasID := range extractAntigravityCascadeAliasIDs(opts.OriginalRequest, opts.Metadata, sessionID) {
+			aliasLatest, errAliasLatest := s.store.LoadLatestSessionBinding(ctx, sessionBindingKey("", aliasID, ""), []string{"antigravity"})
+			if errAliasLatest != nil {
+				return "", fmt.Errorf("load antigravity cascade session binding: %w", errAliasLatest)
+			}
+			if aliasLatest.AuthID != "" {
+				return aliasLatest.AuthID, nil
+			}
+		}
+	}
 	return "", nil
+}
+
+const maxAntigravityCascadeAliases = 8
+
+// antigravityAlternateSessionIDs returns alternate namespace representations for
+// a parent session lookup so cascade IDs indexed under session:, header:, or
+// agy: resolve consistently across direct payload and RESP-dispatched subagents.
+func antigravityAlternateSessionIDs(id string) []string {
+	prefix, raw, ok := strings.Cut(id, ":")
+	if !ok || raw == "" {
+		return nil
+	}
+	switch prefix {
+	case "agy":
+		return []string{"header:" + raw, "session:" + raw}
+	case "header":
+		return []string{"session:" + raw}
+	case "session":
+		return []string{"header:" + raw}
+	default:
+		return nil
+	}
+}
+
+// extractAntigravityCascadeAliasIDs extracts formatted session IDs from
+// labels.cascade_id (when OriginalRequest is present) and forwarded
+// SessionAliasesMetadataKey metadata (when dispatched over RESP) whenever they
+// are distinct from primaryID.
+func extractAntigravityCascadeAliasIDs(payload []byte, metadata map[string]any, primaryID string) []string {
+	if primaryID == "" {
+		return nil
+	}
+	var aliases []string
+	addAlias := func(candidate string) {
+		if candidate == "" || candidate == primaryID || len(aliases) >= maxAntigravityCascadeAliases || slices.Contains(aliases, candidate) {
+			return
+		}
+		aliases = append(aliases, candidate)
+	}
+	addRawAlias := func(raw string) {
+		normalized := NormalizeExplicitID(raw)
+		if normalized == "" {
+			return
+		}
+		if hasKnownSessionPrefix(normalized) {
+			addAlias(normalized)
+			return
+		}
+		addAlias(formatSessionID(normalized, "header:"))
+		if prefix, _, hasPrefix := strings.Cut(primaryID, ":"); hasPrefix && prefix != "" && prefix != "header" {
+			addAlias(formatSessionID(normalized, prefix+":"))
+		}
+	}
+	if len(payload) > 0 {
+		parsedRoot := gjson.ParseBytes(payload)
+		cascadeID := NormalizeExplicitID(parsedRoot.Get("labels.cascade_id").String())
+		if cascadeID == "" {
+			if req := parsedRoot.Get("request"); req.Exists() && !parsedRoot.Get("contents").Exists() {
+				cascadeID = NormalizeExplicitID(req.Get("labels.cascade_id").String())
+			}
+		}
+		if cascadeID != "" {
+			addRawAlias(cascadeID)
+		}
+	}
+	if metadata != nil {
+		if rawAliases, ok := metadata[SessionAliasesMetadataKey].([]string); ok {
+			for _, raw := range rawAliases {
+				addRawAlias(raw)
+			}
+		}
+	}
+	return aliases
 }
 
 func sessionAuthUnavailableError(authID string) *Error {
@@ -815,6 +999,22 @@ func extractSessionIDs(headers http.Header, payload []byte, _ map[string]any) (s
 			}
 			if hasNestedReq {
 				if psid := NormalizeExplicitID(reqRoot.Get(parentPath).String()); psid != "" {
+					parentCandidate = psid
+					break
+				}
+			}
+		}
+		if parentCandidate == "" {
+			cascadeID := NormalizeExplicitID(parsedRoot.Get("labels.cascade_id").String())
+			if cascadeID == "" && hasNestedReq {
+				cascadeID = NormalizeExplicitID(reqRoot.Get("labels.cascade_id").String())
+			}
+			for _, cascadeParentPath := range []string{"labels.parent_cascade_id", "labels.root_cascade_id"} {
+				psid := NormalizeExplicitID(parsedRoot.Get(cascadeParentPath).String())
+				if psid == "" && hasNestedReq {
+					psid = NormalizeExplicitID(reqRoot.Get(cascadeParentPath).String())
+				}
+				if psid != "" && (cascadeID == "" || psid != cascadeID) {
 					parentCandidate = psid
 					break
 				}
@@ -993,8 +1193,8 @@ func extractSessionIDs(headers http.Header, payload []byte, _ map[string]any) (s
 		return "", ""
 	}
 
-	// 10. explicit session_id / sessionId in payload root
-	for _, path := range []string{"session_id", "sessionId"} {
+	// 10. explicit session_id / sessionId / labels.cascade_id in payload root
+	for _, path := range []string{"session_id", "sessionId", "labels.cascade_id"} {
 		if sid := NormalizeExplicitID(parsedRoot.Get(path).String()); sid != "" {
 			primary := formatSessionID(sid, "header:")
 			var fallback string

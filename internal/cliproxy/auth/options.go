@@ -25,6 +25,10 @@ const AllowedModelIDsMetadataKey = "allowed_model_ids"
 // current request retry round in Options.Metadata.
 const ExcludedAuthIDsMetadataKey = "excluded_auth_ids"
 
+// SessionAliasesMetadataKey stores explicit alternative session identifiers
+// (such as Antigravity cascade_id aliases) forwarded over the Home dispatch protocol.
+const SessionAliasesMetadataKey = "session_aliases"
+
 // RequestRetryRoundMetadataKey stores the zero-based request retry round in
 // Options.Metadata. Round zero is the initial credential round.
 const RequestRetryRoundMetadataKey = "request_retry_round"

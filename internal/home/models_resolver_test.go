@@ -196,15 +196,15 @@ func TestAntigravityDynamicModelFetchIntersectionAndPersistence(t *testing.T) {
 
 	const authID = "ag-dynamic-auth-1"
 	fullAuth := &coreauth.Auth{
-		ID:       authID,
-		Index:    authID,
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         authID,
+		Index:      authID,
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": srv.URL},
 		Metadata: map[string]any{
 			"type":         "antigravity",
 			"access_token": "tok-live-123",
 			"project_id":   "proj-abc",
-			"base_url":     srv.URL,
 		},
 	}
 	minAuth := &coreauth.Auth{
@@ -213,9 +213,8 @@ func TestAntigravityDynamicModelFetchIntersectionAndPersistence(t *testing.T) {
 		Provider:          "antigravity",
 		Status:            coreauth.StatusActive,
 		RuntimeProjection: true,
-		Metadata: map[string]any{
+		Attributes:        map[string]string{"base_url": srv.URL}, Metadata: map[string]any{
 			"project_id": "proj-abc",
-			"base_url":   srv.URL,
 		},
 	}
 	adapter := &fakeAntigravityClusterAdapter{
@@ -319,15 +318,15 @@ func TestAntigravityAuthoritativeEmptyAndTransientFailureRetention(t *testing.T)
 
 	const authID = "ag-empty-or-fail-auth"
 	auth := &coreauth.Auth{
-		ID:       authID,
-		Index:    authID,
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         authID,
+		Index:      authID,
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": srv.URL},
 		Metadata: map[string]any{
 			"type":         "antigravity",
 			"access_token": "tok-state",
 			"project_id":   "proj-state",
-			"base_url":     srv.URL,
 		},
 	}
 

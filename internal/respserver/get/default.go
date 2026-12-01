@@ -11,6 +11,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	homeerrors "github.com/router-for-me/CLIProxyAPIHome/internal/errors"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/respserver/dispatch"
 	"github.com/tidwall/gjson"
@@ -49,10 +50,12 @@ func handleDefault(ctx context.Context, env dispatch.Env, args []string) dispatc
 	typeValue := strings.ToLower(strings.TrimSpace(gjson.Get(jsonArg, "type").String()))
 
 	switch typeValue {
-	case "models":
+	case "models", "local-plugin-dispatch":
 		return handleDefaultModels(ctx, env, jsonArg)
 	case "refresh":
 		return handleDefaultRefresh(ctx, env, jsonArg)
+	case "aicode-token":
+		return handleDefaultAICodeToken(ctx, env, jsonArg)
 	default:
 		return dispatch.BulkString([]byte(buildErrorJSON(homeerrors.MessageUnsupportedType)))
 	}
@@ -80,7 +83,14 @@ func handleDefaultModels(ctx context.Context, env dispatch.Env, jsonArg string) 
 		return dispatch.BulkString([]byte(buildAuthErrorJSON(access.NewInternalAuthError("Model access service error", errPolicy))))
 	}
 
-	payload, errBuild := buildModelsJSON(env, policy)
+	if strings.EqualFold(strings.TrimSpace(gjson.Get(jsonArg, "type").String()), "local-plugin-dispatch") {
+		return handleLocalExecutorDispatch(ctx, env, policy, authResult, gjson.Get(jsonArg, "model").String())
+	}
+	routes, _, errRoutes := env.Runtime.LocalExecutorRoutes(ctx, "")
+	if errRoutes != nil {
+		return dispatch.BulkString([]byte(buildErrorJSON(homeerrors.MessageError)))
+	}
+	payload, errBuild := buildModelsJSON(env, policy, routes)
 	if errBuild != nil {
 		return dispatch.BulkString([]byte(buildErrorJSON(errBuild.Error())))
 	}
@@ -103,6 +113,69 @@ func handleDefaultRefresh(ctx context.Context, env dispatch.Env, jsonArg string)
 		return dispatch.BulkString([]byte(buildErrorJSON(homeerrors.MessageAuthNotFound)))
 	}
 	return dispatch.BulkString(payload)
+}
+
+// handleDefaultAICodeToken mints or returns a cached downscoped auth/aicode
+// access token for an Antigravity credential without exposing refresh tokens.
+func handleDefaultAICodeToken(ctx context.Context, env dispatch.Env, jsonArg string) dispatch.Reply {
+	authIndex := strings.TrimSpace(gjson.Get(jsonArg, "auth_index").String())
+	if authIndex == "" {
+		return dispatch.BulkString([]byte(buildErrorJSON(homeerrors.MessageMissingAuthIndex)))
+	}
+
+	grantScope := strings.TrimSpace(gjson.Get(jsonArg, "grant_scope").String())
+	observedAccessTokenSHA256 := strings.TrimSpace(gjson.Get(jsonArg, "access_token_sha256").String())
+	forceRefresh := gjson.Get(jsonArg, "force_refresh").Bool()
+	rejectedAICodeTokenSHA256 := strings.TrimSpace(gjson.Get(jsonArg, "rejected_aicode_token_sha256").String())
+	result, errMint := env.Runtime.MintAntigravityAICodeTokenWithForceRefresh(ctx, authIndex, grantScope, observedAccessTokenSHA256, forceRefresh, rejectedAICodeTokenSHA256)
+	if errMint != nil {
+		return dispatch.BulkString([]byte(buildAICodeTokenErrorJSON(errMint)))
+	}
+	if strings.TrimSpace(result.AccessToken) == "" || result.ExpiresIn <= 0 {
+		return dispatch.BulkString([]byte(buildAICodeTokenErrorJSON(home.ErrInvalidAntigravityAICodeToken)))
+	}
+	if strings.TrimSpace(result.Scope) == "" {
+		return dispatch.BulkString([]byte(buildAICodeTokenErrorJSON(home.ErrAntigravityAICodeScopeInsufficient)))
+	}
+	if strings.TrimSpace(result.VerifiedGrantScope) == "" && strings.TrimSpace(result.VerifiedAccessTokenSHA256) == "" {
+		return dispatch.BulkString([]byte(buildTypedErrorJSON("refresh_temporarily_unavailable", "aicode token mint temporarily unavailable", "", nil)))
+	}
+
+	payload := struct {
+		AccessToken               string `json:"access_token"`
+		ExpiresIn                 int    `json:"expires_in"`
+		Scope                     string `json:"scope"`
+		VerifiedGrantScope        string `json:"verified_grant_scope,omitempty"`
+		VerifiedAccessTokenSHA256 string `json:"verified_access_token_sha256,omitempty"`
+	}{
+		AccessToken:               result.AccessToken,
+		ExpiresIn:                 result.ExpiresIn,
+		Scope:                     result.Scope,
+		VerifiedGrantScope:        result.VerifiedGrantScope,
+		VerifiedAccessTokenSHA256: result.VerifiedAccessTokenSHA256,
+	}
+	raw, errMarshal := json.Marshal(payload)
+	if errMarshal != nil {
+		return dispatch.BulkString([]byte(buildTypedErrorJSON("refresh_temporarily_unavailable", "aicode token mint temporarily unavailable", "", nil)))
+	}
+	return dispatch.SensitiveBulkString(raw)
+}
+
+func buildAICodeTokenErrorJSON(errMint error) string {
+	switch {
+	case errors.Is(errMint, home.ErrAntigravityAICodeScopeInsufficient):
+		return buildTypedErrorJSON("scope_insufficient", "credential lacks auth/aicode scope", "", nil)
+	case errors.Is(errMint, home.ErrInvalidAntigravityAICodeToken):
+		return buildTypedErrorJSON("invalid_aicode_token", home.ErrInvalidAntigravityAICodeToken.Error(), "", nil)
+	case errors.Is(errMint, home.ErrAntigravityAICodePolicyDenied):
+		return buildTypedErrorJSON("aicode_policy_denied", home.ErrAntigravityAICodePolicyDenied.Error(), "", nil)
+	case errors.Is(errMint, home.ErrAntigravityAICodeAuthMismatch):
+		return buildTypedErrorJSON("auth_mismatch", "credential replaced; re-dispatch required", "", nil)
+	case errors.Is(errMint, home.ErrAntigravityAICodeAuthNotFound):
+		return buildTypedErrorJSON("auth_not_found", "credential not found", "", nil)
+	default:
+		return buildTypedErrorJSON("refresh_temporarily_unavailable", "aicode token mint temporarily unavailable", "", nil)
+	}
 }
 
 func buildRefreshErrorJSON(errRefresh error) string {

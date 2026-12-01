@@ -99,6 +99,80 @@ func TestAntigravityOAuthRefreshErrorClassification(t *testing.T) {
 	}
 }
 
+func TestAntigravityOAuthRefresh408And429NeverTerminal(t *testing.T) {
+	t.Parallel()
+
+	for _, statusCode := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests} {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{name: "generic", body: `{"error":"rate_limit_exceeded","error_description":"Try again later"}`},
+			{name: "invalid_grant_body", body: `{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`},
+		} {
+			t.Run(http.StatusText(statusCode)+"_"+tc.name, func(t *testing.T) {
+				errDirect := antigravityOAuthRefreshError(statusCode, []byte(tc.body))
+				if isTerminalRefreshAuthError(errDirect) {
+					t.Fatalf("antigravityOAuthRefreshError(%d, %s) was classified terminal: %v", statusCode, tc.body, errDirect)
+				}
+				var authErr *Error
+				if errors.As(errDirect, &authErr) && authErr.Code == refreshAuthErrorCode && authErr.HTTPStatus == http.StatusUnauthorized {
+					t.Fatalf("antigravityOAuthRefreshError(%d) wrapped as unauthorizedRefreshError: %#v", statusCode, authErr)
+				}
+
+				auth := &Auth{
+					ID:       "ag-refresh-guard",
+					Provider: "antigravity",
+					Metadata: map[string]any{"refresh_token": "rt-test"},
+				}
+				_, errRefresh := refreshAntigravity(context.Background(), nil, auth, refreshTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: statusCode,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+						Request:    req,
+					}, nil
+				}))
+				if errRefresh == nil {
+					t.Fatalf("refreshAntigravity(%d) = nil, want non-nil transient error", statusCode)
+				}
+				if isTerminalRefreshAuthError(errRefresh) {
+					t.Fatalf("refreshAntigravity(%d, %s) must NEVER be terminal: %v", statusCode, tc.body, errRefresh)
+				}
+			})
+		}
+	}
+
+	// Finding 13: plain non-*Error types implementing StatusCode() int for HTTP 408/429
+	// must never be classified terminal even when carrying "invalid_grant" text or wrapped
+	// inside providerRefreshError (whose outer StatusCode() is 503) or errors.Join.
+	for _, statusCode := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests} {
+		plain := &plainRefreshStatusError{status: statusCode, msg: "invalid_grant: token revoked"}
+		if isTerminalRefreshAuthError(plain) {
+			t.Fatalf("plain %d error with invalid_grant text must NEVER be terminal", statusCode)
+		}
+		wrapped := &providerRefreshError{
+			diagnostic: "invalid_grant",
+			cause:      plain,
+		}
+		if isTerminalRefreshAuthError(wrapped) {
+			t.Fatalf("providerRefreshError wrapping plain %d invalid_grant error must NEVER be terminal", statusCode)
+		}
+		joined := errors.Join(errors.New("invalid_grant"), plain)
+		if isTerminalRefreshAuthError(joined) {
+			t.Fatalf("errors.Join containing plain %d error must NEVER be terminal", statusCode)
+		}
+	}
+}
+
+type plainRefreshStatusError struct {
+	status int
+	msg    string
+}
+
+func (e *plainRefreshStatusError) Error() string   { return e.msg }
+func (e *plainRefreshStatusError) StatusCode() int { return e.status }
+
 func TestRefreshAntigravityPreservesTransportAndReadErrors(t *testing.T) {
 	t.Parallel()
 

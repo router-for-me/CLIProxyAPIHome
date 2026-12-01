@@ -12,10 +12,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	copilotauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/copilot"
 	sdkpluginhost "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/access"
@@ -54,16 +56,27 @@ type Runtime struct {
 	pluginSyncConfigLoader  func(context.Context) (*config.Config, error)
 	pluginSyncNodeActive    func(context.Context, string, string) (bool, error)
 	pluginSyncHTTPClient    pluginstore.HTTPDoer
-	clusterAdapter          ClusterAdapter
-	sessionAffinityStore    coreauth.SessionAffinityStore
-	concurrencyAdmitter     ConcurrencyAdmitter
-	clusterRefresh          func(context.Context, string, string) ([]byte, error)
-	originalStore           coreauth.Store
+
+	localExecutorCatalogMu     sync.Mutex
+	localExecutorStopped       bool
+	localExecutorReadRevision  atomic.Uint64
+	localExecutorConfig        *config.Config
+	localExecutorCatalogs      map[string]*localExecutorCatalog
+	localExecutorCatalogLoader localExecutorCatalogLoader
+	localExecutorArtifactMu    sync.Mutex
+	localExecutorWorkers       map[string]int
+
+	clusterAdapter       ClusterAdapter
+	sessionAffinityStore coreauth.SessionAffinityStore
+	concurrencyAdmitter  ConcurrencyAdmitter
+	clusterRefresh       func(context.Context, string, string) ([]byte, error)
+	originalStore        coreauth.Store
 
 	cancel context.CancelFunc
 
 	copilotMu       sync.RWMutex
 	copilotAccounts map[string]copilotAccountModels
+	copilotProbes   map[string]*copilotAccountIdentity
 	copilotWake     chan struct{}
 	copilotDone     chan struct{}
 
@@ -167,6 +180,7 @@ type DispatchConcurrencyContext struct {
 	TraceID            string
 	ExecutionSessionID string
 	RequestedModel     string
+	SessionAliases     []string
 	Fingerprint        string
 	ConnectedAt        time.Time
 	Controlled         bool
@@ -362,6 +376,9 @@ func (r *Runtime) Start(ctx context.Context, configPath string) error {
 
 	runCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
+	r.localExecutorCatalogMu.Lock()
+	r.localExecutorStopped = false
+	r.localExecutorCatalogMu.Unlock()
 	r.cfgMu.Lock()
 	if r.antigravityCancel != nil {
 		r.antigravityCancel()
@@ -385,6 +402,7 @@ func (r *Runtime) Start(ctx context.Context, configPath string) error {
 	if errPluginSync := r.syncPluginStoreManifests(runCtx, r.Config()); errPluginSync != nil {
 		return errPluginSync
 	}
+	r.reconcilePluginArtifacts(runCtx, nil, r.Config())
 	r.applyPluginConfig(runCtx, r.Config())
 
 	if errLoad := r.loadAuths(runCtx); errLoad != nil {
@@ -417,6 +435,14 @@ func (r *Runtime) Stop() {
 	if r == nil {
 		return
 	}
+	r.localExecutorCatalogMu.Lock()
+	r.localExecutorStopped = true
+	r.localExecutorReadRevision.Add(1)
+	for _, catalog := range r.localExecutorCatalogs {
+		catalog.cancel()
+	}
+	clear(r.localExecutorCatalogs)
+	r.localExecutorCatalogMu.Unlock()
 	r.cfgMu.Lock()
 	antigravityCancel := r.antigravityCancel
 	r.antigravityCancel = nil
@@ -878,15 +904,16 @@ func (r *Runtime) clearDisabledCooldowns(ctx context.Context) error {
 }
 
 type DispatchResult struct {
-	SelectionID   string
-	Model         string
-	AccessToken   string
-	BaseURL       string
-	APIKey        string
-	RequestRetry  int
-	ForceMapping  bool
-	OriginalAlias string
-	ModelInfo     *DispatchModelInfo
+	SelectionID    string
+	Model          string
+	AccessToken    string
+	BaseURL        string
+	APIKey         string
+	RequestRetry   int
+	ForceMapping   bool
+	OriginalAlias  string
+	ModelInfo      *DispatchModelInfo
+	CopilotCatalog *copilotauth.CatalogSnapshot
 
 	AuthID   string
 	Provider string
@@ -963,6 +990,9 @@ func (r *Runtime) dispatchForAPIKey(ctx context.Context, reqModel string, header
 	}
 	if len(excludedAuthIDs) > 0 {
 		metadata[coreauth.ExcludedAuthIDsMetadataKey] = append([]string(nil), excludedAuthIDs...)
+	}
+	if len(concurrencyCtx.SessionAliases) > 0 {
+		metadata[coreauth.SessionAliasesMetadataKey] = append([]string(nil), concurrencyCtx.SessionAliases...)
 	}
 	if len(metadata) > 0 {
 		opts.Metadata = metadata
@@ -1076,8 +1106,9 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 			return nil, fmt.Errorf("home runtime: invalid canonical concurrency model key")
 		}
 		var modelInfo *DispatchModelInfo
+		var copilotCatalog *copilotauth.CatalogSnapshot
 		if decision.Provider == "copilot" {
-			modelInfo = r.copilotDispatchModelInfo(decision, reqModel, time.Now())
+			modelInfo, copilotCatalog = r.copilotDispatchModel(decision, reqModel, time.Now())
 			if modelInfo == nil {
 				// The full credential can have changed since the scheduler read the registry.
 				if opts.Metadata == nil {
@@ -1103,8 +1134,8 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 			Model:       upstreamModel, AccessToken: accessToken, BaseURL: baseURL, APIKey: apiKey,
 			RequestRetry: decision.RequestRetry,
 			ForceMapping: decision.ForceMapping, OriginalAlias: decision.OriginalAlias,
-			ModelInfo: modelInfo,
-			AuthID:    auth.ID, Provider: decision.Provider, Auth: auth.Clone(),
+			ModelInfo: modelInfo, CopilotCatalog: copilotCatalog,
+			AuthID: auth.ID, Provider: decision.Provider, Auth: auth.Clone(),
 			Concurrency: ConcurrencyAdmissionResult{CredentialID: auth.ID, Model: concurrencyModel},
 		}
 		if concurrencyCtx.PrepareResponse != nil {
@@ -1345,7 +1376,15 @@ func (r *Runtime) supportsRequestedModel(model string) bool {
 	if modelKey == "" {
 		modelKey = trimmedModel
 	}
-	return registry.LookupModelInfo(modelKey) != nil
+	if registry.LookupModelInfo(modelKey) != nil {
+		return true
+	}
+	if modelKey == trimmedModel {
+		return false
+	}
+	// Fusion can publish a literal suffixed alias without its base name.
+	route := registry.GetGlobalRegistry().GetModelInfo(trimmedModel, copilotauth.Provider)
+	return route != nil && copilotauth.ModelTier(route.SourceModelID) != ""
 }
 
 // AddToken stores a credential JSON blob into the auth directory and schedules it for use.
