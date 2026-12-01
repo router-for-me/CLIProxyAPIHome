@@ -15,7 +15,10 @@ import (
 )
 
 func TestCodexImageAliasSurvivesSynthesisAndRegistration(t *testing.T) {
-	for _, id := range []string{"gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"} {
+	for _, id := range []string{
+		"gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
+		"gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
+	} {
 		t.Run(id, func(t *testing.T) {
 			const upstream = "vendor/upstream-image-25"
 			cfg := &config.Config{CodexKey: []config.CodexKey{{APIKey: "test-codex-image-key", Models: []config.CodexModel{{
@@ -73,11 +76,14 @@ func TestCodexImageAliasSurvivesSynthesisAndRegistration(t *testing.T) {
 }
 
 func TestCodexAPIKeyModelRegistration(t *testing.T) {
-	var defaults, without25 []string
+	var defaults, without25, without26 []string
 	for _, model := range registry.GetCodexProModels() {
 		defaults = append(defaults, model.ID)
 		if !strings.HasPrefix(model.ID, "gpt-image-2.5") {
 			without25 = append(without25, model.ID)
+		}
+		if !strings.HasPrefix(model.ID, "gpt-image-2.6") {
+			without26 = append(without26, model.ID)
 		}
 	}
 	const image = "gpt-image-2.5"
@@ -100,6 +106,7 @@ func TestCodexAPIKeyModelRegistration(t *testing.T) {
 		{name: "explicit without usable aliases", models: []config.CodexModel{{}}},
 		{name: "legacy defaults", legacy: []map[string]any{implicit}, want: defaults},
 		{name: "legacy defaults with exclusions", legacy: []map[string]any{implicit}, excluded: []string{"gpt-image-2.5*"}, want: without25},
+		{name: "legacy defaults with 2.6 exclusions", legacy: []map[string]any{implicit}, excluded: []string{"gpt-image-2.6*"}, want: without26},
 		{name: "legacy explicit image", legacy: []map[string]any{implicit, override}, want: []string{image}},
 		{name: "legacy explicit image excluded", legacy: []map[string]any{implicit, override}, excluded: []string{image}},
 	} {
@@ -162,7 +169,7 @@ func TestCodexAPIKeyModelRegistration(t *testing.T) {
 				t.Fatal("registration changed stored metadata")
 			}
 			manager.RefreshSchedulerEntry(stored.ID)
-			for _, id := range []string{"text-only", "gpt-image-1.5", image, "gpt-6.2-sol"} {
+			for _, id := range []string{"text-only", "gpt-image-1.5", image, "gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-6.2-sol"} {
 				decision, errDispatch := manager.Dispatch(t.Context(), []string{"codex"}, id, coreauth.Options{})
 				if got, want := errDispatch == nil && decision != nil, slices.Contains(tc.want, id); got != want {
 					t.Errorf("dispatch(%s) = %t, want %t (error %v)", id, got, want, errDispatch)
