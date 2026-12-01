@@ -138,72 +138,38 @@ func prepareDispatchResponse(result *home.DispatchResult, userAPIKey string, cfg
 	if auth == nil {
 		return nil, nil, errors.New(homeerrors.MessageNoAuthAvailable)
 	}
-	authJSON, errMarshal := json.Marshal(auth)
-	if errMarshal != nil {
-		return nil, nil, errMarshal
-	}
 	authIndex := strings.TrimSpace(auth.EnsureIndex())
 	if authIndex == "" {
 		return nil, nil, errors.New(homeerrors.MessageNoAuthAvailable)
 	}
-	build := func(accounted bool) ([]byte, error) {
-		out := []byte("{}")
-		set := func(path string, value any) error {
-			var errSet error
-			out, errSet = sjson.SetBytes(out, path, value)
-			return errSet
-		}
-		if errSet := set("model", strings.TrimSpace(result.Model)); errSet != nil {
-			return nil, errSet
-		}
-		if errSet := set("provider", strings.TrimSpace(result.Provider)); errSet != nil {
-			return nil, errSet
-		}
-		if errSet := set("request_retry", result.RequestRetry); errSet != nil {
-			return nil, errSet
-		}
-		if result.SelectionID != "" {
-			if errSet := set("selection_id", result.SelectionID); errSet != nil {
-				return nil, errSet
-			}
-		}
-		if result.ForceMapping && strings.TrimSpace(result.OriginalAlias) != "" {
-			if errSet := set("force_mapping", true); errSet != nil {
-				return nil, errSet
-			}
-			if errSet := set("original_alias", strings.TrimSpace(result.OriginalAlias)); errSet != nil {
-				return nil, errSet
-			}
-		}
-		if result.ModelInfo != nil {
-			if errSet := set("model_info", result.ModelInfo); errSet != nil {
-				return nil, errSet
-			}
-		}
-		if errSet := set("auth_index", authIndex); errSet != nil {
-			return nil, errSet
-		}
-		if errSet := set("user_api_key", strings.TrimSpace(userAPIKey)); errSet != nil {
-			return nil, errSet
-		}
-		var errSetAuth error
-		out, errSetAuth = sjson.SetRawBytes(out, "auth", authJSON)
-		if errSetAuth != nil {
-			return nil, errSetAuth
-		}
-		if accounted {
-			out, errSetAuth = sjson.SetBytes(out, "concurrency", dispatchConcurrencyResponse{Accounted: true, CredentialID: result.Concurrency.CredentialID, Model: result.Concurrency.Model})
-			if errSetAuth != nil {
-				return nil, errSetAuth
-			}
-		}
-		return out, nil
+	reply := map[string]any{
+		"model":         strings.TrimSpace(result.Model),
+		"provider":      strings.TrimSpace(result.Provider),
+		"request_retry": result.RequestRetry,
+		"auth_index":    authIndex,
+		"user_api_key":  strings.TrimSpace(userAPIKey),
+		"auth":          auth,
 	}
-	unaccounted, errUnaccounted := build(false)
+	if result.SelectionID != "" {
+		reply["selection_id"] = result.SelectionID
+	}
+	if alias := strings.TrimSpace(result.OriginalAlias); result.ForceMapping && alias != "" {
+		reply["force_mapping"] = true
+		reply["original_alias"] = alias
+	}
+	if result.ModelInfo != nil {
+		reply["model_info"] = result.ModelInfo
+	}
+	if result.CopilotCatalog != nil {
+		reply["copilot_catalog"] = result.CopilotCatalog
+	}
+	unaccounted, errUnaccounted := json.Marshal(reply)
 	if errUnaccounted != nil {
 		return nil, nil, errUnaccounted
 	}
-	accounted, errAccounted := build(true)
+	accounted, errAccounted := sjson.SetBytes(unaccounted, "concurrency", dispatchConcurrencyResponse{
+		Accounted: true, CredentialID: result.Concurrency.CredentialID, Model: result.Concurrency.Model,
+	})
 	if errAccounted != nil {
 		return nil, nil, errAccounted
 	}

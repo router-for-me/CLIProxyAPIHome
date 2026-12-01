@@ -553,6 +553,8 @@ func (r *Repository) ListAuthIndex(ctx context.Context) ([]AuthIndex, error) {
 			Attributes:     auth.Attributes,
 			ModelMetadata:  modelMetadataFromAuth(auth),
 			DisableCooling: cloneOptionalBool(auth.DisableCoolingOverride()),
+
+			CredentialIdentityVersion: auth.CredentialIdentityVersion,
 		})
 	}
 	return out, nil

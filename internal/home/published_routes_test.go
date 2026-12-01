@@ -206,9 +206,8 @@ func TestPublishedRoutesAcceptanceCases(t *testing.T) {
 				}
 				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
 				rt.copilotAccounts[auth.ID] = copilotAccountModels{
-					identity:  copilotIdentity(auth),
-					ids:       map[string]struct{}{native: {}},
-					expiresAt: time.Now().Add(time.Hour),
+					identity: copilotIdentity(auth),
+					catalog:  testCopilotCatalog(t, time.Now(), native),
 				}
 				rt.applyCoreAuthAddOrUpdate(t.Context(), auth)
 
@@ -436,9 +435,8 @@ func TestPublishedRoutesExclusionsAndExplicitAliases(t *testing.T) {
 			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
 			if tc.provider == "copilot" {
 				rt.copilotAccounts[auth.ID] = copilotAccountModels{
-					identity:  copilotIdentity(auth),
-					ids:       map[string]struct{}{copilotTestX: {}, copilotTestY: {}},
-					expiresAt: time.Now().Add(time.Hour),
+					identity: copilotIdentity(auth),
+					catalog:  testCopilotCatalog(t, time.Now(), copilotTestX, copilotTestY),
 				}
 			}
 			rt.applyCoreAuthAddOrUpdate(t.Context(), auth)
@@ -484,9 +482,8 @@ func TestPublishedRoutesOAuthSettings(t *testing.T) {
 			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
 			if provider.name == "copilot" {
 				rt.copilotAccounts[auth.ID] = copilotAccountModels{
-					identity:  copilotIdentity(auth),
-					ids:       map[string]struct{}{provider.native: {}},
-					expiresAt: time.Now().Add(time.Hour),
+					identity: copilotIdentity(auth),
+					catalog:  testCopilotCatalog(t, time.Now(), provider.native),
 				}
 			}
 			rt.applyCoreAuthAddOrUpdate(t.Context(), auth)
@@ -583,9 +580,8 @@ func TestPublishedRoutesSharedCooldownAndRebinding(t *testing.T) {
 			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
 			if tc.provider == "copilot" {
 				rt.copilotAccounts[auth.ID] = copilotAccountModels{
-					identity:  copilotIdentity(auth),
-					ids:       map[string]struct{}{tc.nativeA: {}, tc.nativeB: {}},
-					expiresAt: time.Now().Add(time.Hour),
+					identity: copilotIdentity(auth),
+					catalog:  testCopilotCatalog(t, time.Now(), tc.nativeA, tc.nativeB),
 				}
 			}
 			rt.applyCoreAuthAddOrUpdate(t.Context(), auth)
@@ -691,9 +687,8 @@ func TestCopilotTokenExpiryConsistentBetweenListingAndDispatch(t *testing.T) {
 				}
 				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
 				rt.copilotAccounts[id] = copilotAccountModels{
-					identity:  copilotIdentity(auth),
-					ids:       map[string]struct{}{copilotTestY: {}},
-					expiresAt: now.Add(time.Hour),
+					identity: copilotIdentity(auth),
+					catalog:  testCopilotCatalog(t, now, copilotTestY),
 				}
 				rt.applyCoreAuthAddOrUpdate(t.Context(), auth)
 			}
@@ -727,8 +722,8 @@ func TestCopilotIgnoresPluginModels(t *testing.T) {
 	reg := registry.GetGlobalRegistry()
 	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
 	rt.copilotAccounts[auth.ID] = copilotAccountModels{
-		identity: copilotIdentity(auth), expiresAt: time.Now().Add(time.Hour),
-		ids: map[string]struct{}{copilotTestX: {}, "plugin-only": {}},
+		identity: copilotIdentity(auth),
+		catalog:  testCopilotCatalog(t, time.Now(), copilotTestX, "plugin-only"),
 	}
 	rt.applyCoreAuthAddOrUpdate(t.Context(), auth)
 	rt.publishModelsForAuth(auth, publicationTestPlugin{
@@ -773,9 +768,8 @@ func TestPublishedRoutesLegacyUsageCooldownAndRebindingIsolation(t *testing.T) {
 			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
 			if tc.provider == "copilot" {
 				rt.copilotAccounts[auth.ID] = copilotAccountModels{
-					identity:  copilotIdentity(auth),
-					ids:       map[string]struct{}{tc.nativeA: {}, tc.nativeB: {}},
-					expiresAt: time.Now().Add(time.Hour),
+					identity: copilotIdentity(auth),
+					catalog:  testCopilotCatalog(t, time.Now(), tc.nativeA, tc.nativeB),
 				}
 			}
 			rt.applyCoreAuthAddOrUpdate(t.Context(), auth)

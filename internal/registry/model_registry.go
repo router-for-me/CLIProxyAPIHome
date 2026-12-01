@@ -992,6 +992,26 @@ func (r *ModelRegistry) GetClientModelRoutes(clientID string) (string, []string)
 	return r.clientProviders[clientID], append([]string(nil), r.clientModels[clientID]...)
 }
 
+// GetClientModelAliases returns distinct published names for a source in registration order.
+func (r *ModelRegistry) GetClientModelAliases(clientID, sourceID string) []string {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+
+	infos := r.clientModelInfos[clientID]
+	seen := make(map[string]struct{})
+	var aliases []string
+	for _, id := range r.clientModels[clientID] {
+		if info := infos[id]; info == nil || info.SourceModelID != sourceID || id == sourceID {
+			continue
+		}
+		if _, exists := seen[id]; !exists {
+			aliases = append(aliases, id)
+			seen[id] = struct{}{}
+		}
+	}
+	return aliases
+}
+
 // GetModelInfoForClient returns one client-specific model definition.
 func (r *ModelRegistry) GetModelInfoForClient(clientID, modelID string) *ModelInfo {
 	clientID = strings.TrimSpace(clientID)

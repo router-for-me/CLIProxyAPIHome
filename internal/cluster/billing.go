@@ -1602,6 +1602,9 @@ func billingPriceModelCandidateGroups(usage *UsageRecord, modelSource string) ([
 		{model: responseModel, source: billingPriceModelSourceResponseModel},
 		{model: billingStripChannelPrefix(responseModel), source: billingPriceModelSourceResponseModel},
 	}
+	if strings.EqualFold(usage.Provider, "copilot") && responseModel != "" && !strings.Contains(responseModel, "/") {
+		respItems = append(respItems, billingPriceModelCandidate{model: "copilot/" + responseModel, source: billingPriceModelSourceResponseModel})
+	}
 
 	seen := make(map[string]struct{}, 8)
 	if strings.EqualFold(strings.TrimSpace(modelSource), BillingModelSourceResponse) {
