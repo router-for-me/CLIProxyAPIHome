@@ -101,7 +101,8 @@ func (r *Runtime) observeLocalExecutorCatalogs(ctx context.Context) (*config.Con
 		current := r.localExecutorConfig
 		if before != r.localExecutorReadRevision.Load() && cfg != current &&
 			(cfg == nil || current == nil || cfg.ProxyURL != current.ProxyURL ||
-				!reflect.DeepEqual(cfg.Plugins, current.Plugins) || !reflect.DeepEqual(cfg.OAuthModelAlias, current.OAuthModelAlias)) {
+				!reflect.DeepEqual(cfg.Plugins, current.Plugins) || !reflect.DeepEqual(cfg.OAuthModelAlias, current.OAuthModelAlias) ||
+				!slices.Equal(cfg.OAuthExcludedModels["acp"], current.OAuthExcludedModels["acp"])) {
 			r.localExecutorCatalogMu.Unlock()
 			continue
 		}

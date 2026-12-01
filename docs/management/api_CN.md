@@ -755,6 +755,8 @@ Home 在数据库和下发配置中保留兼容的
 
 已启用的 ACP 插件在安装版本存在目录时，会在可用模型列表中发布 `acp/<完整注册 ID>`。所有 CPA 使用 Home 解析出的同一份目录。同名凭证模型和显式别名优先。多个 ACP 插件注册相同 ID 时，选择 `priority` 最大的插件，同值按插件 ID 升序选择。收到请求的 CPA 使用本机账号状态执行选定插件，传入插件注册的完整模型 ID。
 
+要为所有 ACP 插件和客户端 API key 排除模型，可向 `PUT /config/oauth/excluded-models/acp` 提交 JSON 数组，例如 `["agy/*-preview", "acp/team/experimental"]`。Home 对插件注册 ID 和完整公开 ID 都做匹配，忽略大小写，支持通配符 `*`。命中的插件路由从模型列表中移除，直接请求会返回 `model_not_found`。如果同名公开 ID 由凭证路由占用，该路由仍遵循自身的访问规则。提交 `[]` 或删除这个配置项即可清除 ACP 过滤。
+
 Home 通过插件的静态模型接口，从商店固定版本的插件包读取模型定义和注册 ID。发布 ACP 模型要求商店条目带有 `ACP` 标签。插件需要在无登录账号时返回静态目录，并提供适用于 Home 平台的原生产物。通过 `PATCH /config/plugins/configs/<插件ID>` 修改插件配置。停用插件会撤回路由并保留固定版本的目录文件。升级或卸载插件后，Home 会在目录读取结束后清理本机平台已过期的目录文件。
 
 Home 会为每个目录子进程设置 `CLIPROXY_PLUGIN_MODE=catalog`。支持此模式的插件在注册时向当前工作目录的 `catalog-v1.ready` 写入单个字符 `1`，末尾不加换行。第一个子进程读取插件在 `Metadata.ConfigFields` 中声明的字段名，第二个子进程收到这些字段对应的配置值，再读取静态模型。两个子进程各用一个新的工作目录，插件需要分别写入回执。没有回执的插件仅在配置中只有宿主字段时才能发布默认目录。Home 独立加载各插件，目录就绪后即可发布其中的模型。
@@ -4180,10 +4182,12 @@ Query 参数：
 `GET` 直接返回按 provider 索引的对象。`PUT` 替换整个对象；`PATCH` 合并 provider，但整体替换提交的各 provider 列表。请求体形如：
 
 ```json
-{ "claude": ["claude-opus-4.5"], "codex": ["*-preview"] }
+{ "claude": ["claude-opus-4.5"], "codex": ["*-preview"], "acp": ["agy/*-preview"] }
 ```
 
 `PUT /config/oauth/excluded-models/claude` 接收原始字符串数组。`DELETE /config/oauth/excluded-models/claude` 只删除该 provider；删除 `/config/oauth/excluded-models` 则移除整个映射。这些规则作用于 OAuth/文件凭证，上游 API Key 分组使用自己的 `excluded-models`。配置了非空凭证级 `excluded_models` 的凭证使用自己的规则而不是这里的全局规则；其余凭证在配置重新加载后即生效，无需改写凭证。
+
+`acp` 项同时控制所有 ACP 插件的模型目录和本地调度，对所有客户端 API key 生效。匹配规则见[插件商店](#plugin-store)。
 
 升级说明：旧版本 Home 在保存 OAuth 凭证时会把这些全局规则合并写入凭证。数据库版本 7 的启动迁移会按每个 OAuth 凭证自己的 `excluded_models` 重新生成已存储的排除规则，清除这些合并副本。已存储的非法 `excluded_models` 不会阻塞迁移：与运行时加载一致，保留合法规则，忽略非法项并记录警告。本次升级必须停机：启动新版本前先停掉所有旧版本 Home 节点，不要让新旧版本同时连接同一个数据库。仍在运行的旧节点可能把合并副本写回，而 PostgreSQL 之后不会再次执行该迁移。
 
@@ -4309,7 +4313,7 @@ Query 参数：
 | `upstream.claude.header-defaults.stabilize-device-profile` | boolean pointer | 启用固定 Claude device profile baseline。 |
 | `api-keys.openai-compatibility` | 分组数组 | 上游 openai-compatibility 分组，每组包含 `keys`；见上游 API Key 配置章节。 |
 | `api-keys.vertex` | 分组数组 | 上游 vertex 分组，每组包含 `keys`；见上游 API Key 配置章节。 |
-| `oauth.excluded-models` | object string to array of string | 每个 provider 的 OAuth/file-backed auth 排除模型。 |
+| `oauth.excluded-models` | object string to array of string | 按 provider 配置 OAuth/文件凭证的模型排除规则。`acp` 项同时过滤所有本地 ACP 插件路由。 |
 | `oauth.model-alias` | object string to array of `OAuthModelAlias` | 每个 channel 的 OAuth model aliases。 |
 | `oauth.model-alias.*[].force-mapping` | boolean | 为 `true` 时，响应中的 model 字段使用映射后的上游 model name。 |
 | `requests.payload.default` | array of `PayloadRule` | 设置缺失的 JSON payload params。 |

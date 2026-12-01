@@ -34,6 +34,7 @@ func TestConfigV8CPAExecutionDatabaseMutations(t *testing.T) {
 		{"upstream/codex", `{"upstream-request-compression":true,"upstream-request-compression-min-bytes":2048,"websocket-compression":false}`},
 		{"upstream/claude", `{"server-side-fallback":true,"header-defaults":{"native-entrypoints":["t3-code"],"anthropic-beta-strip":["old"],"anthropic-beta-append":["new"],"inject-diagnostics":false,"client-request-id":"off"}}`},
 		{"oauth/settings", `{"codex":[{"name":"test-model","max-context-length":524288}]}`},
+		{"oauth/excluded-models/acp", `["agy/*-preview"]`},
 		{"oauth/providers/codex/signin-with-chatgpt-identifier", `"test-client"`},
 		{"oauth/providers/antigravity", `{"tos-pause-window":"3h","aicode-endpoint-mode":"auto","skip-refresh-on-tos-violation":true,"sensitive-patterns-replace":[{"pattern":"^old","replacement":"new"}]}`},
 		{"oauth/providers/devin/sensitive-patterns-replace", `[{"pattern":"^old","replacement":""}]`},

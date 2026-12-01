@@ -328,12 +328,19 @@ store: {id: sample, tags: [ACP], version: 1.0.0, source-url: https://store.examp
 }
 
 func TestLocalExecutorCatalogIgnoresSupersededRead(t *testing.T) {
-	for _, version := range []string{"2.0.0", "uninstalled"} {
-		t.Run(version, func(t *testing.T) {
+	for _, update := range []struct {
+		name, version string
+		excluded      bool
+	}{
+		{"upgrade", "2.0.0", false},
+		{"uninstalled", "", false},
+		{"excluded", "1.0.0", true},
+	} {
+		t.Run(update.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				configuration := func(v string) *config.Config {
 					cfg := &config.Config{Plugins: config.PluginsConfig{Enabled: true, Configs: map[string]config.PluginInstanceConfig{}}}
-					if v != "uninstalled" {
+					if v != "" {
 						cfg.Plugins.Configs["sample"] = homePluginConfigFromYAML(t, fmt.Sprintf(`enabled: true
 store: {id: sample, version: %s, tags: [ACP], source-url: https://store.example/registry.json, install: {type: direct}}`, v))
 					}
@@ -371,10 +378,15 @@ store: {id: sample, version: %s, tags: [ACP], source-url: https://store.example/
 					late <- routes
 				}()
 				<-oldRead
-				latest.Store(configuration(version))
+				next := configuration(update.version)
+				if update.excluded {
+					next.OAuthExcludedModels = map[string][]string{"acp": {"*"}}
+				}
+				latest.Store(next)
 				current, _, err := rt.LocalExecutorRoutes(t.Context(), "")
-				if err != nil || (version == "uninstalled" && len(current) != 0) ||
-					(version != "uninstalled" && current["acp/"+version].Version != version) {
+				visible := update.version != "" && !update.excluded
+				if err != nil || (!visible && len(current) != 0) ||
+					(visible && current["acp/"+update.version].Version != update.version) {
 					t.Fatalf("updated routes = %v, error %v", current, err)
 				}
 				before := loads.Load()

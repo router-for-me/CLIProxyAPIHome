@@ -756,6 +756,8 @@ Plugin store routes list registry entries and install a selected plugin into the
 
 An enabled ACP plugin with a catalog for its installed version publishes `acp/<registered-model-id>` in the available model lists. Home resolves the same public IDs for every CPA. A credential model or explicit alias has precedence over the same public ID. Among ACP plugins registering the same ID, the greatest configured `priority` wins, with plugin ID in ascending order as the tie-breaker. The serving CPA executes the selected plugin using the original registered model ID and its own local account state.
 
+To exclude models across all ACP plugins and API keys, use `PUT /config/oauth/excluded-models/acp` with a JSON array such as `["agy/*-preview", "acp/team/experimental"]`. Home matches each pattern against both the registered ID and the full public ID, ignoring case and supporting `*` as a wildcard. Matching plugin routes disappear from model lists and direct requests for them return `model_not_found`. A credential route that owns the same public ID keeps its own access rules. Send `[]` or delete this config path to clear the ACP filter.
+
 Home reads the model definitions and registered IDs from the pinned plugin artifact using its static model API. Publishing ACP models requires the store entry to carry the `ACP` tag. The plugin must return a static catalog without a logged-in account and provide a native artifact for Home's platform. Use `PATCH /config/plugins/configs/<pluginID>` to update plugin settings. Disabling the plugin withdraws its routes and retains its pinned catalog artifact. Upgrading or uninstalling the plugin removes obsolete catalog artifacts for Home's platform after their readers finish.
 
 Home sets `CLIPROXY_PLUGIN_MODE=catalog` in each catalog worker. During registration, a plugin that supports this mode writes the single byte `1` to `catalog-v1.ready` in the worker's current directory, with no trailing newline. The first worker probes the plugin's `Metadata.ConfigFields`. A second worker receives the configured values for the declared field names and reads the static models. Each worker uses a fresh directory and needs its own receipt. A plugin without a receipt can publish its default catalog only when its configuration contains host settings alone. Home loads plugins independently and publishes each catalog as it becomes available.
@@ -4202,10 +4204,12 @@ Response:
 `GET` returns the provider-keyed object directly. `PUT` replaces the whole object; `PATCH` merges providers while replacing each submitted provider list. Both use this body shape:
 
 ```json
-{ "claude": ["claude-opus-4.5"], "codex": ["*-preview"] }
+{ "claude": ["claude-opus-4.5"], "codex": ["*-preview"], "acp": ["agy/*-preview"] }
 ```
 
 `PUT /config/oauth/excluded-models/claude` accepts a raw string array. `DELETE /config/oauth/excluded-models/claude` removes only that provider; deleting `/config/oauth/excluded-models` removes the whole map. These rules apply to OAuth/file credentials; upstream API-key groups use their own `excluded-models`. A credential with its own non-empty `excluded_models` uses that list instead of these global rules; every other credential picks up changes here on the next config reload without rewriting credentials.
+
+The `acp` entry also filters every ACP plugin's catalog and local dispatch for all client API keys. See [Plugin Store](#plugin-store) for matching rules.
 
 Upgrade note: earlier Home versions merged these global rules into each OAuth credential when it was saved. The database version 7 startup migration rebuilds every OAuth credential's stored exclusions from its own `excluded_models`, removing those merged copies. Invalid stored `excluded_models` values do not block the migration: as with runtime loading, valid rules are kept and invalid entries are ignored with a warning. This upgrade requires downtime: stop every older Home node before starting the new version, and do not run older and newer nodes against the same database at the same time. A still-running older node can write the merged copies back, and PostgreSQL does not rerun the migration afterwards.
 
@@ -4331,7 +4335,7 @@ The following paths use the v8 config layout. `/config` and `/config.yaml` suppo
 | `upstream.claude.header-defaults.stabilize-device-profile` | boolean pointer | Enables stable Claude device profile baseline. |
 | `api-keys.openai-compatibility` | array of groups | Upstream openai-compatibility groups with `keys`; see the provider configuration section. |
 | `api-keys.vertex` | array of groups | Upstream vertex groups with `keys`; see the provider configuration section. |
-| `oauth.excluded-models` | object string to array of string | Per-provider OAuth/file-backed auth excluded models. |
+| `oauth.excluded-models` | object string to array of string | Per-provider model exclusions for OAuth/file credentials. The `acp` entry also filters all local ACP plugin routes. |
 | `oauth.model-alias` | object string to array of `OAuthModelAlias` | Per-channel OAuth model aliases. |
 | `oauth.model-alias.*[].force-mapping` | boolean | When true, response model fields use the mapped upstream model name. |
 | `requests.payload.default` | array of `PayloadRule` | Sets missing JSON payload params. |
