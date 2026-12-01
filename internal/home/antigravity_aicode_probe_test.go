@@ -323,6 +323,26 @@ func TestAntigravityGoogleInBandRPCErrorParsingAndMapping(t *testing.T) {
 	}
 }
 
+func TestAntigravityAICodeErrorInfoDomainDoesNotEraseDenial(t *testing.T) {
+	const (
+		location = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","domain":"aicode.googleapis.com","metadata":{"detected_location":"canonical"}}`
+		scope    = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","domain":"other.googleapis.com"}`
+		tos      = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"other.googleapis.com"}`
+	)
+	for _, details := range []string{scope + "," + location, location + "," + scope} {
+		body := []byte(`{"error":{"details":[` + details + `]}}`)
+		got, ok := parseAntigravityGoogleRPCError(body)
+		if !ok || got.IsScopeInsufficient || !got.IsLocationNotEligible || got.DetectedLocation != "canonical" {
+			t.Fatalf("canonical location not preferred: %+v", got)
+		}
+	}
+	body := []byte(`[{"error":{"details":[` + location + `]}},{"response":{"error":{"details":[` + tos + `]}}}]`)
+	got, ok := parseAntigravityGoogleRPCError(body)
+	if !ok || !got.HasStrictDenial || got.StrictDenialReason != "TOS_VIOLATION" || got.IsScopeInsufficient || got.IsLocationNotEligible || got.DetectedLocation != "" {
+		t.Fatalf("canonical location masked denial: %+v", got)
+	}
+}
+
 func TestAntigravityAICodeHostExclusionNormalization(t *testing.T) {
 	if !isAntigravityAICodeHost("https://aicode.googleapis.com") ||
 		!isAntigravityAICodeHost("https://businessaicode.googleapis.com:443/") ||
@@ -2248,6 +2268,20 @@ func TestAntigravityAICodeConflictingDuplicateBoolFlagsRejectedAndConsistent(t *
 	_, hints = legacy.fetchAntigravityModelCapabilityHints(t.Context(), auth)
 	if _, ok := hints.ModelIDs["gemini-3-flash"]; !ok || hints.hasAICodeMetadata() || v1internalCalls.Load() != 1 || prodCalls.Load() != 1 {
 		t.Fatalf("direct v1internal did not return its own catalog: %+v, legacy=%d, prod=%d", hints, v1internalCalls.Load(), prodCalls.Load())
+	}
+}
+
+func TestAntigravityQuotaProjectSkipsLocalSentinels(t *testing.T) {
+	for _, project := range []string{"outside-of-project", "default-cli-project", "agy-sobi-project"} {
+		for _, raw := range []string{project, " Projects/" + strings.ToUpper(project) + " "} {
+			auth := &coreauth.Auth{Attributes: map[string]string{"quota_project": raw}, Metadata: map[string]any{"project_id": "real-project"}}
+			if got := normalizeAntigravityQuotaProjectID(raw); got != "" {
+				t.Errorf("normalized %q to %q, want empty", raw, got)
+			}
+			if got := resolveAntigravityAICodeQuotaProject(auth); got != "real-project" {
+				t.Errorf("quota project for %q = %q, want real-project", raw, got)
+			}
+		}
 	}
 }
 
@@ -4442,9 +4476,6 @@ func TestAntigravityAICodeStrictSingleScopeAndExact1hCooldown(t *testing.T) {
 		{name: "non_string_scope", body: `{"access_token":"tok-1","expires_in":3600,"scope":123}`},
 		{name: "wrong_scope", body: `{"access_token":"tok-1","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}`},
 		{name: "multi_scope", body: `{"access_token":"tok-1","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cloud-platform"}`},
-		{name: "zero_expires_in", body: `{"access_token":"tok-1","expires_in":0,"scope":"https://www.googleapis.com/auth/aicode"}`},
-		{name: "negative_expires_in", body: `{"access_token":"tok-1","expires_in":-10,"scope":"https://www.googleapis.com/auth/aicode"}`},
-		{name: "empty_access_token", body: `{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`},
 	}
 
 	for _, tc := range cases {
@@ -4893,9 +4924,9 @@ func TestAntigravityFetchConfigFourCatalogGatesAndFetchLicensesRequiredUserTier(
 			wantOK:  false,
 		},
 		{
-			name:    "gate4_unknown_placeholder_M000",
+			name:    "gate4_new_enum_in_authorized_experience",
 			payload: `{"availableExperiences":[{"name":"exp-1","model":{"modelId":"gemini-x"},"surfaceConfig":{"clientModelEnumName":"MODEL_PLACEHOLDER_M000"}}],"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-1"]}}}`,
-			wantOK:  false,
+			wantOK:  true,
 		},
 		{
 			name:    "gate4_whitespace_padded_enum_rejected",
@@ -5421,12 +5452,12 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("Finding 10: mixed fetchConfig publishes ONLY exact known proto enum without TrimSpace", func(t *testing.T) {
+	t.Run("Finding 10: mixed fetchConfig publishes only well-formed proto enums without TrimSpace", func(t *testing.T) {
 		mixedPayload := `{
 			"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-valid", "exp-placeholder", "exp-padded"]}},
 			"availableExperiences": [
 				{"name": "exp-valid", "model": {"modelId": "gemini-3-flash"}, "surfaceConfig": {"clientModelEnumName": "MODEL_GEMINI_3_FLASH"}},
-				{"name": "exp-placeholder", "model": {"modelId": "gemini-placeholder"}, "surfaceConfig": {"clientModelEnumName": "MODEL_PLACEHOLDER_M000"}},
+				{"name": "exp-placeholder", "model": {"modelId": "gemini-placeholder"}, "surfaceConfig": {"clientModelEnumName": "MODEL_PLACEHOLDER-M000"}},
 				{"name": "exp-padded", "model": {"modelId": "gemini-padded"}, "surfaceConfig": {"clientModelEnumName": " MODEL_PLACEHOLDER_M18 "}}
 			]
 		}`
@@ -5442,7 +5473,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 			t.Fatalf("valid enum missing: modelEnums=%+v", hints.modelEnums)
 		}
 		if _, leaked := hints.modelEnums["gemini-placeholder"]; leaked {
-			t.Fatalf("MODEL_PLACEHOLDER_M000 leaked into modelEnums: %+v", hints.modelEnums)
+			t.Fatalf("MODEL_PLACEHOLDER-M000 leaked into modelEnums: %+v", hints.modelEnums)
 		}
 		if _, leaked := hints.modelEnums["gemini-padded"]; leaked {
 			t.Fatalf("whitespace-padded enum leaked into modelEnums: %+v", hints.modelEnums)
@@ -5450,8 +5481,8 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		if len(hints.modelEnums) != 1 {
 			t.Fatalf("len(modelEnums) = %d (%+v), want 1", len(hints.modelEnums), hints.modelEnums)
 		}
-		// Valid non-enum model IDs and exact known enum aliases stay intact in aicodeExperiences,
-		// while unknown/whitespace-padded enums MUST NOT produce aliases in aicodeExperiences either.
+		// Valid non-enum model IDs and well-formed enum aliases stay intact in aicodeExperiences,
+		// while malformed/whitespace-padded enums MUST NOT produce aliases in aicodeExperiences either.
 		if got := hints.AICodeExperiences["gemini-3-flash"]; got != "exp-valid" {
 			t.Fatalf("aicodeExperiences[gemini-3-flash] = %q, want exp-valid (%+v)", got, hints.AICodeExperiences)
 		}
@@ -5464,7 +5495,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		if got := hints.AICodeExperiences["gemini-placeholder"]; got != "exp-placeholder" {
 			t.Fatalf("standalone non-enum model ID lost in aicodeExperiences: %+v", hints.AICodeExperiences)
 		}
-		for _, forbidden := range []string{"model_placeholder_m18", "MODEL_PLACEHOLDER_M18", "model_placeholder_m000", "MODEL_PLACEHOLDER_M000"} {
+		for _, forbidden := range []string{"model_placeholder_m18", "MODEL_PLACEHOLDER_M18", "model_placeholder-m000", "MODEL_PLACEHOLDER-M000"} {
 			if _, leaked := hints.AICodeExperiences[forbidden]; leaked {
 				t.Fatalf("invalid/padded enum %q leaked into aicodeExperiences: %+v", forbidden, hints.AICodeExperiences)
 			}

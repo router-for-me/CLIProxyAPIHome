@@ -465,6 +465,7 @@ type antigravityGoogleInBandRPCError struct {
 	DetectedLocation       string
 	HasErrorInfo           bool
 	HasStrictDenial        bool
+	HasUntypedDenial       bool
 	StrictDenialReason     string
 	ErrorInfoReasons       []string
 }
@@ -732,6 +733,8 @@ func parseAntigravityGoogleRPCError(body []byte) (antigravityGoogleInBandRPCErro
 		return antigravityGoogleInBandRPCError{}, false
 	}
 	top := ojson.ParseBytes(trimmed)
+	var out antigravityGoogleInBandRPCError
+	collectAntigravityAICodeErrorInfo(top, &out)
 	var obj ojson.Result
 	switch {
 	case top.IsObject():
@@ -739,7 +742,7 @@ func parseAntigravityGoogleRPCError(body []byte) (antigravityGoogleInBandRPCErro
 	case top.IsArray():
 		arr := top.Array()
 		if len(arr) == 0 || !arr[0].IsObject() {
-			return antigravityGoogleInBandRPCError{}, false
+			return out, out.HasStrictDenial
 		}
 		obj = arr[0]
 	default:
@@ -751,6 +754,9 @@ func parseAntigravityGoogleRPCError(body []byte) (antigravityGoogleInBandRPCErro
 		if respNode := obj.Get("response"); respNode.Exists() && respNode.IsObject() {
 			errNode = respNode.Get("error")
 		}
+	}
+	if !errNode.IsObject() && out.HasStrictDenial {
+		return out, true
 	}
 	if !errNode.Exists() || errNode.Type == ojson.Null {
 		return antigravityGoogleInBandRPCError{}, false
@@ -778,7 +784,6 @@ func parseAntigravityGoogleRPCError(body []byte) (antigravityGoogleInBandRPCErro
 		return antigravityGoogleInBandRPCError{}, false
 	}
 
-	var out antigravityGoogleInBandRPCError
 	if parsedCode, okCode := parseAntigravityExactJSONInt64(errNode.Get("code")); okCode && parsedCode >= 0 && parsedCode <= math.MaxInt {
 		out.Code = int(parsedCode)
 	}
@@ -792,51 +797,93 @@ func parseAntigravityGoogleRPCError(body []byte) (antigravityGoogleInBandRPCErro
 	out.Message = strings.TrimSpace(errNode.Get("message").String())
 	details := errNode.Get("details")
 	hasDetails := details.Exists() && details.IsArray() && len(details.Array()) > 0
-	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails {
+	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails && !out.HasStrictDenial {
 		return antigravityGoogleInBandRPCError{}, false
 	}
-	if hasDetails {
-		for _, detail := range details.Array() {
-			if !detail.IsObject() {
-				continue
-			}
-			detailType := strings.TrimSpace(detail.Get("@type").String())
-			if detailType != "type.googleapis.com/google.rpc.ErrorInfo" {
-				continue
-			}
-			out.HasErrorInfo = true
-			reason := strings.ToUpper(strings.TrimSpace(detail.Get("reason").String()))
-			if reason == "" {
-				continue
-			}
-			out.ErrorInfoReasons = append(out.ErrorInfoReasons, strings.Clone(reason))
-			if isStrictAntigravityAICodeDenialReason(reason) {
-				out.HasStrictDenial = true
-				if out.StrictDenialReason == "" || reason == "TOS_VIOLATION" {
-					out.StrictDenialReason = strings.Clone(reason)
-				}
-			}
-			if reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || reason == "INVALID_SCOPE" {
-				out.IsScopeInsufficient = true
-			}
-			if reason == "LOCATION_NOT_ELIGIBLE" {
-				out.IsLocationNotEligible = true
-				if loc := strings.TrimSpace(detail.Get("metadata.detected_location").String()); loc != "" && out.DetectedLocation == "" {
-					out.DetectedLocation = strings.Clone(loc)
-				}
-			}
-		}
-	}
-	// Structured strict denials always take precedence over scope/location markers.
-	if out.HasStrictDenial {
-		out.IsScopeInsufficient = false
-		out.IsLocationNotEligible = false
-	} else if !out.IsScopeInsufficient && !out.HasErrorInfo &&
+	if !out.HasStrictDenial && !out.IsScopeInsufficient && !out.HasErrorInfo &&
 		(strings.Contains(strings.ToUpper(out.Message), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
 			strings.Contains(strings.ToUpper(out.Status), "ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
 		out.IsScopeInsufficient = true
 	}
 	return out, true
+}
+
+func collectAntigravityAICodeErrorInfo(root ojson.Result, out *antigravityGoogleInBandRPCError) {
+	const errorInfoType = "type.googleapis.com/google.rpc.ErrorInfo"
+	canonicalSeen := false
+	bestDenial := -1
+	visit := func(obj ojson.Result) {
+		if !obj.IsObject() {
+			return
+		}
+		for _, path := range []string{"error.details", "response.error.details"} {
+			details := obj.Get(path)
+			if !details.IsArray() {
+				continue
+			}
+			for _, detail := range details.Array() {
+				reason := strings.ToUpper(strings.TrimSpace(detail.Get("reason").Str))
+				typ := detail.Get("@type")
+				typed := typ.Type == ojson.String && strings.TrimSpace(typ.Str) == errorInfoType
+				strict := isStrictAntigravityAICodeDenialReason(reason)
+				if !typed && (typ.Exists() || !strict) {
+					continue
+				}
+				canonical := typed && detail.Get("domain").Str == "aicode.googleapis.com"
+				if strict {
+					out.HasStrictDenial = true
+					out.HasUntypedDenial = out.HasUntypedDenial || !typed
+					priority := 2
+					switch reason {
+					case "TOS_VIOLATION":
+						priority = 4
+					case "ACCESS_TOKEN_EXPIRED":
+						priority = 0
+					}
+					if canonical {
+						priority++
+					}
+					if priority > bestDenial {
+						bestDenial = priority
+						out.StrictDenialReason = strings.Clone(reason)
+					}
+				}
+				if !typed {
+					continue
+				}
+				out.HasErrorInfo = true
+				if reason != "" {
+					out.ErrorInfoReasons = append(out.ErrorInfoReasons, strings.Clone(reason))
+				}
+				if canonical && !canonicalSeen {
+					canonicalSeen = true
+					out.IsScopeInsufficient, out.IsLocationNotEligible, out.DetectedLocation = false, false, ""
+				}
+				if canonicalSeen && !canonical {
+					continue
+				}
+				switch reason {
+				case "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "INVALID_SCOPE":
+					out.IsScopeInsufficient = true
+				case "LOCATION_NOT_ELIGIBLE":
+					out.IsLocationNotEligible = true
+					if out.DetectedLocation == "" {
+						out.DetectedLocation = strings.Clone(strings.TrimSpace(detail.Get("metadata.detected_location").Str))
+					}
+				}
+			}
+		}
+	}
+	if root.IsArray() {
+		for _, obj := range root.Array() {
+			visit(obj)
+		}
+	} else {
+		visit(root)
+	}
+	if out.HasStrictDenial {
+		out.IsScopeInsufficient, out.IsLocationNotEligible, out.DetectedLocation = false, false, ""
+	}
 }
 
 // mapAntigravityGoogleRPCErrorToHTTPCode preserves explicit HTTP 4xx/5xx error codes and
@@ -945,7 +992,7 @@ func isAntigravityAICodeScopeError(statusCode int, body []byte) bool {
 }
 
 func isOnlyAccessTokenExpiredStrictDenial(rpcErr antigravityGoogleInBandRPCError) bool {
-	if !rpcErr.HasStrictDenial || len(rpcErr.ErrorInfoReasons) == 0 {
+	if !rpcErr.HasStrictDenial || rpcErr.HasUntypedDenial || len(rpcErr.ErrorInfoReasons) == 0 {
 		return false
 	}
 	sawExpired := false
@@ -1081,6 +1128,10 @@ func normalizeAntigravityQuotaProjectID(raw string) string {
 		if r == '/' || unicode.IsSpace(r) || unicode.IsControl(r) {
 			return ""
 		}
+	}
+	switch strings.ToLower(trimmed) {
+	case "outside-of-project", "default-cli-project", "agy-sobi-project":
+		return ""
 	}
 	return trimmed
 }
@@ -2315,130 +2366,25 @@ func validateAntigravityAICodeConfigCatalog(cfg *antigravityAICodeConfigResponse
 		if _, inAgent := agentNames[name]; !inAgent {
 			continue
 		}
-		if isKnownAntigravityAICodeClientModelEnumName(exp.ClientModelEnumName) {
+		if isValidAntigravityAICodeClientModelEnumName(exp.ClientModelEnumName) {
 			return nil
 		}
 	}
-	return fmt.Errorf("aicode fetchConfig response has no enabled agent experiences with known model enum")
+	return fmt.Errorf("aicode fetchConfig response has no enabled agent experiences with valid model enum")
 }
 
-// knownAntigravityModelEnums enumerates the exact case-sensitive Antigravity
-// Model proto enum names shipped in Hub 2.36.0's model descriptor.
-var knownAntigravityModelEnums = map[string]struct{}{
-	"MODEL_GOOGLE_GEMINI_2_0_FLASH":          {},
-	"MODEL_GOOGLE_GEMINI_2_5_PRO":            {},
-	"MODEL_GOOGLE_GEMINI_2_5_FLASH":          {},
-	"MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE":     {},
-	"MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING": {},
-	"MODEL_GOOGLE_GEMINI_3_0_FLASH":          {},
-	"MODEL_GOOGLE_GEMINI_3_0_FLASH_MINIMAL":  {},
-	"MODEL_GOOGLE_GEMINI_3_0_FLASH_LOW":      {},
-	"MODEL_GOOGLE_GEMINI_3_0_FLASH_MEDIUM":   {},
-	"MODEL_GOOGLE_GEMINI_3_0_FLASH_HIGH":     {},
-	"MODEL_GOOGLE_GEMINI_3_0_PRO":            {},
-	"MODEL_GOOGLE_GEMINI_3_0_PRO_LOW":        {},
-	"MODEL_GOOGLE_GEMINI_3_0_PRO_HIGH":       {},
-	"MODEL_GOOGLE_GEMINI_3_0_PRO_IMAGE":      {},
-	"MODEL_GEMINI_2_5_PRO":                   {},
-	"MODEL_GEMINI_2_5_FLASH":                 {},
-	"MODEL_GEMINI_2_5_FLASH_LITE":            {},
-	"MODEL_GEMINI_2_5_FLASH_THINKING":        {},
-	"MODEL_GEMINI_3_FLASH":                   {},
-	"MODEL_GEMINI_3_FLASH_PREVIEW":           {},
-	"MODEL_GEMINI_3_PRO":                     {},
-	"MODEL_GEMINI_3_PRO_LOW":                 {},
-	"MODEL_GEMINI_3_PRO_HIGH":                {},
-	"MODEL_GEMINI_3_PRO_IMAGE":               {},
-	"MODEL_GEMINI_3_1_PRO_LOW":               {},
-	"MODEL_GEMINI_3_1_PRO_HIGH":              {},
-	"MODEL_GEMINI_3_1_PRO_LOW_THINKING":      {},
-	"MODEL_GEMINI_3_1_FLASH_IMAGE":           {},
-	"MODEL_GEMINI_3_1_FLASH_LITE":            {},
-	"MODEL_GEMINI_3_1_FLASH_LITE_PREVIEW":    {},
-	"MODEL_GEMINI_3_5_FLASH_LITE":            {},
-	"MODEL_GEMINI_3_6_FLASH":                 {},
-	"MODEL_GEMINI_3_7_FLASH_MEDIUM":          {},
-	"MODEL_GEMINI_3_8_FLASH_HIGH":            {},
-	"MODEL_GEMINI_3_8_FLASH_TIERED":          {},
-	"MODEL_GEMINI_4_ARGON_LOW":               {},
-	"MODEL_GEMINI_4_ARGON_MEDIUM":            {},
-	"MODEL_GEMINI_4_ARGON_HIGH":              {},
-	"MODEL_GEMINI_4_CARBON_LOW":              {},
-	"MODEL_GEMINI_4_CARBON_MEDIUM":           {},
-	"MODEL_GEMINI_4_CARBON_HIGH":             {},
-	"MODEL_GEMINI_4_HYDROGEN_LOW":            {},
-	"MODEL_GEMINI_4_HYDROGEN_MEDIUM":         {},
-	"MODEL_GEMINI_4_HYDROGEN_HIGH":           {},
-	"MODEL_GEMINI_4_HYDROGEN_XHIGH":          {},
-	"MODEL_GEMINI_4_NEON_LOW":                {},
-	"MODEL_GEMINI_4_NEON_MEDIUM":             {},
-	"MODEL_GEMINI_4_NEON_HIGH":               {},
-	"MODEL_GEMINI_4_NEON_XHIGH":              {},
-	"MODEL_CLAUDE_3_5_SONNET":                {},
-	"MODEL_CLAUDE_3_7_SONNET":                {},
-	"MODEL_CLAUDE_3_7_SONNET_THINKING":       {},
-	"MODEL_CLAUDE_4_SONNET":                  {},
-	"MODEL_CLAUDE_4_SONNET_THINKING":         {},
-	"MODEL_CLAUDE_4_OPUS":                    {},
-	"MODEL_CLAUDE_4_OPUS_THINKING":           {},
-	"MODEL_CLAUDE_4_5_SONNET":                {},
-	"MODEL_CLAUDE_4_5_SONNET_THINKING":       {},
-	"MODEL_CLAUDE_4_5_OPUS":                  {},
-	"MODEL_CLAUDE_4_5_OPUS_THINKING":         {},
-	"MODEL_CLAUDE_4_6_SONNET":                {},
-	"MODEL_CLAUDE_4_6_SONNET_THINKING":       {},
-	"MODEL_CLAUDE_4_6_OPUS":                  {},
-	"MODEL_CLAUDE_4_6_OPUS_THINKING":         {},
-	"MODEL_CLAUDE_SONNET_4_5":                {},
-	"MODEL_CLAUDE_SONNET_4_5_THINKING":       {},
-	"MODEL_CLAUDE_OPUS_4_5":                  {},
-	"MODEL_CLAUDE_OPUS_4_5_THINKING":         {},
-	"MODEL_CLAUDE_SONNET_4_6":                {},
-	"MODEL_CLAUDE_SONNET_4_6_THINKING":       {},
-	"MODEL_CLAUDE_OPUS_4_6":                  {},
-	"MODEL_CLAUDE_OPUS_4_6_THINKING":         {},
-	"MODEL_CLAUDE_SONNET_5_5_LOW":            {},
-	"MODEL_CLAUDE_SONNET_5_5_MEDIUM":         {},
-	"MODEL_CLAUDE_SONNET_5_5_HIGH":           {},
-	"MODEL_CLAUDE_SONNET_5_5_MAX":            {},
-	"MODEL_CLAUDE_OPUS_5_5_LOW":              {},
-	"MODEL_CLAUDE_OPUS_5_5_MEDIUM":           {},
-	"MODEL_CLAUDE_OPUS_5_5_HIGH":             {},
-	"MODEL_CLAUDE_OPUS_5_5_MAX":              {},
-	"MODEL_OPENAI_GPT_OSS_120B_MEDIUM":       {},
-	"MODEL_GPT_OSS_120B_MEDIUM":              {},
-	"MODEL_CHAT_GPT_4_1_2025_04_14":          {},
-	"MODEL_CHAT_20706":                       {},
-	"MODEL_CHAT_23310":                       {},
-	"MODEL_PLACEHOLDER_M18":                  {},
-	"MODEL_PLACEHOLDER_M35":                  {},
-	"MODEL_PLACEHOLDER_M36":                  {},
-	"MODEL_PLACEHOLDER_M37":                  {},
-	"MODEL_PLACEHOLDER_M47":                  {},
-	"MODEL_PLACEHOLDER_M50":                  {},
-	"MODEL_PLACEHOLDER_M99":                  {},
-	"MODEL_PLACEHOLDER_M260":                 {},
-	"MODEL_PLACEHOLDER_M354":                 {},
-	"MODEL_PLACEHOLDER_M417":                 {},
-	"MODEL_PLACEHOLDER_M418":                 {},
-	"MODEL_PLACEHOLDER_M419":                 {},
-	"MODEL_PLACEHOLDER_M422":                 {},
-	"MODEL_PLACEHOLDER_M468":                 {},
-	"MODEL_PLACEHOLDER_M526":                 {},
-	"MODEL_PLACEHOLDER_M650":                 {},
-	"MODEL_PLACEHOLDER_M660":                 {},
-	"MODEL_PLACEHOLDER_M667":                 {},
-	"MODEL_PLACEHOLDER_M669":                 {},
-	"MODEL_PLACEHOLDER_M700":                 {},
-	"MODEL_PLACEHOLDER_M701":                 {},
-}
-
-func isKnownAntigravityAICodeClientModelEnumName(raw string) bool {
-	if raw == "" || raw == "MODEL_UNSPECIFIED" {
+func isValidAntigravityAICodeClientModelEnumName(raw string) bool {
+	const prefix = "MODEL_"
+	if !strings.HasPrefix(raw, prefix) || len(raw) <= len(prefix) || len(raw) > antigravityMaxModelIDBytes || raw == "MODEL_UNSPECIFIED" {
 		return false
 	}
-	_, ok := knownAntigravityModelEnums[raw]
-	return ok
+	for i := len(prefix); i < len(raw); i++ {
+		c := raw[i]
+		if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func filterAntigravityAICodeExperienceGroup(g *antigravityAICodeExperienceGroup, disabledExpNames map[string]struct{}) *antigravityAICodeExperienceGroup {
@@ -2521,7 +2467,7 @@ func mergeAntigravityAICodeConfigIntoHints(base antigravityModelCapabilityHints,
 
 			// Enforce exact case-sensitive Hub 2.36.0 proto enum whitelist per entry
 			// without TrimSpace so padded/unknown/placeholder enums are never published.
-			if isKnownAntigravityAICodeClientModelEnumName(clientEnum) && len(clientEnum) <= antigravityMaxModelIDBytes {
+			if isValidAntigravityAICodeClientModelEnumName(clientEnum) {
 				if out.modelEnums == nil {
 					out.modelEnums = make(map[string]string)
 				}

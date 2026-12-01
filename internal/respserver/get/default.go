@@ -131,8 +131,13 @@ func handleDefaultAICodeToken(ctx context.Context, env dispatch.Env, jsonArg str
 	if errMint != nil {
 		return dispatch.BulkString([]byte(buildAICodeTokenErrorJSON(errMint)))
 	}
-	if strings.TrimSpace(result.AccessToken) == "" || result.ExpiresIn <= 0 || strings.TrimSpace(result.Scope) == "" ||
-		(strings.TrimSpace(result.VerifiedGrantScope) == "" && strings.TrimSpace(result.VerifiedAccessTokenSHA256) == "") {
+	if strings.TrimSpace(result.AccessToken) == "" || result.ExpiresIn <= 0 {
+		return dispatch.BulkString([]byte(buildAICodeTokenErrorJSON(home.ErrInvalidAntigravityAICodeToken)))
+	}
+	if strings.TrimSpace(result.Scope) == "" {
+		return dispatch.BulkString([]byte(buildAICodeTokenErrorJSON(home.ErrAntigravityAICodeScopeInsufficient)))
+	}
+	if strings.TrimSpace(result.VerifiedGrantScope) == "" && strings.TrimSpace(result.VerifiedAccessTokenSHA256) == "" {
 		return dispatch.BulkString([]byte(buildTypedErrorJSON("refresh_temporarily_unavailable", "aicode token mint temporarily unavailable", "", nil)))
 	}
 
@@ -160,6 +165,10 @@ func buildAICodeTokenErrorJSON(errMint error) string {
 	switch {
 	case errors.Is(errMint, home.ErrAntigravityAICodeScopeInsufficient):
 		return buildTypedErrorJSON("scope_insufficient", "credential lacks auth/aicode scope", "", nil)
+	case errors.Is(errMint, home.ErrInvalidAntigravityAICodeToken):
+		return buildTypedErrorJSON("invalid_aicode_token", home.ErrInvalidAntigravityAICodeToken.Error(), "", nil)
+	case errors.Is(errMint, home.ErrAntigravityAICodePolicyDenied):
+		return buildTypedErrorJSON("aicode_policy_denied", home.ErrAntigravityAICodePolicyDenied.Error(), "", nil)
 	case errors.Is(errMint, home.ErrAntigravityAICodeAuthMismatch):
 		return buildTypedErrorJSON("auth_mismatch", "credential replaced; re-dispatch required", "", nil)
 	case errors.Is(errMint, home.ErrAntigravityAICodeAuthNotFound):

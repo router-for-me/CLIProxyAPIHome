@@ -286,17 +286,44 @@ func TestHandleDefaultGETAICodeTokenHandoff(t *testing.T) {
 	home.ResetAntigravityAICodeProbeCachesForTest()
 	t.Cleanup(home.ResetAntigravityAICodeProbeCachesForTest)
 
+	const (
+		tokenOK int32 = iota
+		tokenScopeRejected
+		tokenUnavailable
+		tokenMissing
+		tokenInvalidExpiry
+		tokenExpiredInFlight
+		tokenDuplicateGrant
+		tokenPolicyRejected
+		tokenLatency
+	)
 	var tokenCalls atomic.Int32
-	var tokenMode atomic.Int32 // 0=ok, 1=invalid_scope, 2=transient_503
+	var tokenMode atomic.Int32
+	var exchangeElapsed atomic.Int64
 	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tokenCalls.Add(1)
 		switch tokenMode.Load() {
-		case 1:
+		case tokenScopeRejected:
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = fmt.Fprint(w, `{"error":"invalid_scope","error_description":"missing auth/aicode"}`)
-		case 2:
+		case tokenUnavailable:
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = fmt.Fprint(w, `{"error":"temporarily_unavailable"}`)
+		case tokenMissing:
+			_, _ = fmt.Fprint(w, `{"expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
+		case tokenInvalidExpiry:
+			_, _ = fmt.Fprint(w, `{"access_token":"invalid-expiry","expires_in":"3600","scope":"https://www.googleapis.com/auth/aicode"}`)
+		case tokenExpiredInFlight:
+			exchangeElapsed.Add(int64(2 * time.Second))
+			_, _ = fmt.Fprint(w, `{"access_token":"expired-in-flight","expires_in":2,"scope":"https://www.googleapis.com/auth/aicode"}`)
+		case tokenDuplicateGrant:
+			_, _ = fmt.Fprint(w, `{"access_token":"ambiguous","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode","\u0073cope":"https://www.googleapis.com/auth/cloud-platform"}`)
+		case tokenPolicyRejected:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprint(w, `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"aicode.googleapis.com","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"},{"reason":"VALIDATION_REQUIRED"}]}}`)
+		case tokenLatency:
+			exchangeElapsed.Add(int64(3 * time.Second))
+			_, _ = fmt.Fprint(w, `{"access_token":"short-lived-aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
 		default:
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprint(w, `{"access_token":"short-lived-aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
@@ -313,7 +340,7 @@ func TestHandleDefaultGETAICodeTokenHandoff(t *testing.T) {
 	t.Cleanup(restoreEndpoint)
 
 	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
-	restoreNow := home.SetAntigravityNowFuncForTest(func() time.Time { return now })
+	restoreNow := home.SetAntigravityNowFuncForTest(func() time.Time { return now.Add(time.Duration(exchangeElapsed.Load())) })
 	t.Cleanup(restoreNow)
 
 	ctx := context.Background()
@@ -526,7 +553,7 @@ func TestHandleDefaultGETAICodeTokenHandoff(t *testing.T) {
 	// Transient 503 returns refresh_temporarily_unavailable WITHOUT setting scope cooldown.
 	home.ResetAntigravityAICodeProbeCachesForTest()
 	tokenCalls.Store(0)
-	tokenMode.Store(2)
+	tokenMode.Store(tokenUnavailable)
 	transientReply := handleDefault(ctx, dispatch.Env{Runtime: rt}, []string{"GET", reqJSON})
 	if gotType := gjson.GetBytes(transientReply.BulkString, "error.type").String(); gotType != "refresh_temporarily_unavailable" {
 		t.Fatalf("transient 503 error.type = %q, want refresh_temporarily_unavailable; body=%s", gotType, string(transientReply.BulkString))
@@ -534,7 +561,7 @@ func TestHandleDefaultGETAICodeTokenHandoff(t *testing.T) {
 	if tokenCalls.Load() != 1 {
 		t.Fatalf("tokenCalls on 503 = %d, want 1", tokenCalls.Load())
 	}
-	tokenMode.Store(0)
+	tokenMode.Store(tokenOK)
 	recoveredReply := handleDefault(ctx, dispatch.Env{Runtime: rt}, []string{"GET", reqJSON})
 	if !recoveredReply.Sensitive {
 		t.Fatal("recoveredReply.Sensitive = false, want true (SensitiveBulkString)")
@@ -549,18 +576,45 @@ func TestHandleDefaultGETAICodeTokenHandoff(t *testing.T) {
 		t.Fatalf("tokenCalls after recovery = %d, want 2 (transient 503 must not set cooldown)", tokenCalls.Load())
 	}
 
+	// These responses are unusable, but they are not scope denials. The same
+	// fixture is decoded by CPA, and the next mint must reach OAuth again.
+	const invalidGrantFixture = `{"error":{"type":"invalid_aicode_token","message":"aicode token exchange returned an invalid access token or lifetime"}}`
+	for _, mode := range []int32{tokenMissing, tokenInvalidExpiry, tokenExpiredInFlight, tokenDuplicateGrant} {
+		home.ResetAntigravityAICodeProbeCachesForTest()
+		tokenCalls.Store(0)
+		tokenMode.Store(mode)
+		bad := handleDefault(ctx, dispatch.Env{Runtime: rt}, []string{"GET", reqJSON})
+		if bad.Kind != dispatch.ReplyKindBulkString || bad.Sensitive || string(bad.BulkString) != invalidGrantFixture {
+			t.Fatalf("mode %d: invalid grant reply = %+v, want non-sensitive %s", mode, bad, invalidGrantFixture)
+		}
+		tokenMode.Store(tokenLatency)
+		good := handleDefault(ctx, dispatch.Env{Runtime: rt}, []string{"GET", reqJSON})
+		if ttl := gjson.GetBytes(good.BulkString, "expires_in").Int(); !good.Sensitive || ttl != 3597 || tokenCalls.Load() != 2 {
+			t.Fatalf("mode %d: recovered at TTL %d with %d exchanges, want 3597 and 2", mode, ttl, tokenCalls.Load())
+		}
+	}
+
+	const policyDeniedFixture = `{"error":{"type":"aicode_policy_denied","message":"aicode token denied by upstream policy"}}`
+	home.ResetAntigravityAICodeProbeCachesForTest()
+	tokenMode.Store(tokenPolicyRejected)
+	policyReply := handleDefault(ctx, dispatch.Env{Runtime: rt}, []string{"GET", reqJSON})
+	if policyReply.Kind != dispatch.ReplyKindBulkString || policyReply.Sensitive || string(policyReply.BulkString) != policyDeniedFixture {
+		t.Fatalf("policy denial response = %+v, want non-sensitive %s", policyReply, policyDeniedFixture)
+	}
+
 	// Missing auth/aicode scope (invalid_scope) returns scope_insufficient and enters cooldown.
 	home.ResetAntigravityAICodeProbeCachesForTest()
 	tokenCalls.Store(0)
-	tokenMode.Store(1)
+	tokenMode.Store(tokenScopeRejected)
 	scopeReply1 := handleDefault(ctx, dispatch.Env{Runtime: rt}, []string{"GET", reqJSON})
-	if gotType := gjson.GetBytes(scopeReply1.BulkString, "error.type").String(); gotType != "scope_insufficient" {
-		t.Fatalf("invalid_scope error.type = %q, want scope_insufficient; body=%s", gotType, string(scopeReply1.BulkString))
+	const scopeDeniedFixture = `{"error":{"type":"scope_insufficient","message":"credential lacks auth/aicode scope"}}`
+	if scopeReply1.Sensitive || string(scopeReply1.BulkString) != scopeDeniedFixture {
+		t.Fatalf("invalid_scope reply = %+v, want non-sensitive %s", scopeReply1, scopeDeniedFixture)
 	}
 	if tokenCalls.Load() != 1 {
 		t.Fatalf("tokenCalls after invalid_scope = %d, want 1", tokenCalls.Load())
 	}
-	tokenMode.Store(0)
+	tokenMode.Store(tokenOK)
 	scopeReply2 := handleDefault(ctx, dispatch.Env{Runtime: rt}, []string{"GET", reqJSON})
 	if gotType := gjson.GetBytes(scopeReply2.BulkString, "error.type").String(); gotType != "scope_insufficient" {
 		t.Fatalf("cooldown error.type = %q, want scope_insufficient; body=%s", gotType, string(scopeReply2.BulkString))

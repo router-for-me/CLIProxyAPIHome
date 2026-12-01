@@ -432,7 +432,7 @@ func antigravityExperienceMappings(exps []antigravityAICodeExperience, denied ma
 			}
 			add(validAntigravityCatalogKey(m.BaseModelID), 1)
 		}
-		if isKnownAntigravityAICodeClientModelEnumName(exp.ClientModelEnumName) {
+		if isValidAntigravityAICodeClientModelEnumName(exp.ClientModelEnumName) {
 			add(validAntigravityCatalogKey(exp.ClientModelEnumName), 1)
 		}
 	}

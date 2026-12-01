@@ -43,6 +43,13 @@ var (
 	// or an active scope-insufficient cooldown.
 	ErrAntigravityAICodeScopeInsufficient = errors.New("antigravity aicode scope insufficient")
 
+	// ErrInvalidAntigravityAICodeToken indicates a successful exchange without
+	// a usable access token or lifetime, not an authorization denial.
+	ErrInvalidAntigravityAICodeToken = errors.New("aicode token exchange returned an invalid access token or lifetime")
+
+	// ErrAntigravityAICodePolicyDenied marks an explicit upstream refusal.
+	ErrAntigravityAICodePolicyDenied = errors.New("aicode token denied by upstream policy")
+
 	// ErrAntigravityAICodeAuthNotFound indicates the requested auth_index does not
 	// resolve to an active Antigravity credential.
 	ErrAntigravityAICodeAuthNotFound = errors.New("antigravity aicode auth not found")
@@ -838,6 +845,8 @@ func ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx context.Context, cre
 			}
 			httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
+			// Count exchange latency and host suspension against the grant lifetime.
+			requestedAt := antigravityNowFunc().Round(0)
 			resp, errHTTP := client.Do(httpReq)
 			if errHTTP != nil {
 				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, fmt.Errorf("execute aicode token request: %w", errHTTP)
@@ -864,7 +873,7 @@ func ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx context.Context, cre
 				}
 				rpcErr, hasRPC := parseAntigravityGoogleRPCError(bodyBytes)
 				status := classifyAntigravityAICodeProbeStatus(resp.StatusCode, rpcErr, hasRPC, bodyBytes)
-				if hasRPC && strings.EqualFold(rpcErr.Status, "invalid_grant") {
+				if status != antigravityAICodeHTTPStatusStrictDenial && hasRPC && strings.EqualFold(rpcErr.Status, "invalid_grant") {
 					status = antigravityAICodeHTTPStatusUnauthorized
 				}
 				return aicodeTokenFlightResult{status: status}, fmt.Errorf("aicode token exchange failed with status %d", resp.StatusCode)
@@ -884,34 +893,54 @@ func ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx context.Context, cre
 			if !parsed.IsObject() {
 				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, fmt.Errorf("aicode token exchange returned non-object JSON")
 			}
-			// Hub 2.36.0 strict single-scope /token gate: require non-empty string access_token,
-			// positive expires_in, and exact single scope "https://www.googleapis.com/auth/aicode".
-			accessTokenNode := parsed.Get("access_token")
+			// Read grant fields once so a second spelling of a JSON name cannot
+			// alter the token, scope, expiry, or error interpretation.
+			fields := make(map[string]ojson.Result, 4)
+			duplicate := false
+			parsed.ForEach(func(key, value ojson.Result) bool {
+				switch key.Str {
+				case "access_token", "expires_in", "scope", "error":
+					if _, duplicate = fields[key.Str]; duplicate {
+						return false
+					}
+					fields[key.Str] = value
+				}
+				return true
+			})
+			if duplicate {
+				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, ErrInvalidAntigravityAICodeToken
+			}
+			accessTokenNode := fields["access_token"]
 			accessToken := ""
 			if accessTokenNode.Exists() && accessTokenNode.Type == ojson.String {
 				accessToken = strings.TrimSpace(accessTokenNode.Str)
 			}
-			if accessToken == "" {
-				if errNode := parsed.Get("error"); errNode.Exists() && errNode.Type != ojson.Null {
-					return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, fmt.Errorf("aicode token exchange returned error payload without access_token")
-				}
+			if errNode := fields["error"]; errNode.Exists() && errNode.Type != ojson.Null {
+				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, fmt.Errorf("aicode token exchange returned an in-band error payload")
 			}
-			expiresIn, okExp := parseAntigravityExactJSONInt64(parsed.Get("expires_in"))
-			if accessToken == "" || !okExp || expiresIn <= 0 || !isStrictAntigravityAICodeSingleScope(parsed.Get("scope")) {
+			lifetime := fields["expires_in"]
+			expiresIn, errParse := strconv.ParseInt(lifetime.Raw, 10, 64)
+			if accessToken == "" || lifetime.Type != ojson.Number || errParse != nil || expiresIn <= 0 {
+				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, ErrInvalidAntigravityAICodeToken
+			}
+			if !isStrictAntigravityAICodeSingleScope(fields["scope"]) {
 				markAntigravityAICodeScopeInsufficient(credKey, antigravityNowFunc())
 				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusScopeInsufficient}, fmt.Errorf("aicode token exchange failed strict single-scope gate")
 			}
 			if expiresIn > antigravityAICodeMaxTokenExpiresInSeconds {
 				expiresIn = antigravityAICodeMaxTokenExpiresInSeconds
 			}
-			mintedAt := antigravityNowFunc()
-			expiresAt := mintedAt.Add(time.Duration(expiresIn) * time.Second)
+			expiresAt := requestedAt.Add(time.Duration(expiresIn) * time.Second)
+			commitNow := antigravityNowFunc().Round(0)
+			if !expiresAt.After(commitNow) {
+				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, ErrInvalidAntigravityAICodeToken
+			}
 			repeatedRejected := hasValidRejected && antigravityAICodeTokenMatchesSHA256(accessToken, rejectedSHA256)
 			// Atomically verify the pinned in-flight guard and commit the cache write under one lock.
 			// If cooldown activated mid-flight, discard the token (neither cache nor return success).
-			committed := agauth.DefaultAICodeCooldown().CommitExchange(guard, mintedAt, func() {
+			committed := agauth.DefaultAICodeCooldown().CommitExchange(guard, commitNow, func() {
 				if !repeatedRejected {
-					storeAntigravityAICodeTokenWithGeneration(credKey, accessToken, expiresAt, mintedAt, guard.Generation())
+					storeAntigravityAICodeTokenWithGeneration(credKey, accessToken, expiresAt, commitNow, guard.Generation())
 				}
 			})
 			if !committed {
@@ -1061,10 +1090,10 @@ func (r *Runtime) MintAntigravityAICodeTokenWithForceRefresh(ctx context.Context
 	}
 	cfg := r.Config()
 	if skipAntigravityAICodeProbeForTOS(auth, cfg) {
-		return AntigravityAICodeTokenResult{}, fmt.Errorf("antigravity aicode token mint skipped due to TOS_VIOLATION")
+		return AntigravityAICodeTokenResult{}, ErrAntigravityAICodePolicyDenied
 	}
 	refreshToken := extractAntigravityRefreshToken(auth)
-	if refreshToken == "" {
+	if refreshToken == "" || hasExplicitAntigravityAICodeScopeDenial(auth) {
 		return AntigravityAICodeTokenResult{}, ErrAntigravityAICodeScopeInsufficient
 	}
 	credKey := antigravityAICodeProbeCredentialKey(auth, refreshToken)
@@ -1074,22 +1103,21 @@ func (r *Runtime) MintAntigravityAICodeTokenWithForceRefresh(ctx context.Context
 
 	proxyURL := r.antigravityModelFetchProxyURLWithConfig(auth, cfg)
 	token, expiresAt, tokStatus, errTok := ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx, credKey, refreshToken, proxyURL, forceRefresh, rejectedAICodeTokenSHA256)
-	if errTok != nil || tokStatus != antigravityAICodeHTTPStatusSuccess || strings.TrimSpace(token) == "" {
-		if tokStatus == antigravityAICodeHTTPStatusScopeInsufficient {
+	if errTok != nil || tokStatus != antigravityAICodeHTTPStatusSuccess {
+		switch tokStatus {
+		case antigravityAICodeHTTPStatusScopeInsufficient:
 			return AntigravityAICodeTokenResult{}, ErrAntigravityAICodeScopeInsufficient
+		case antigravityAICodeHTTPStatusStrictDenial:
+			return AntigravityAICodeTokenResult{}, ErrAntigravityAICodePolicyDenied
 		}
 		if errTok != nil {
 			return AntigravityAICodeTokenResult{}, errTok
 		}
 		return AntigravityAICodeTokenResult{}, fmt.Errorf("antigravity aicode token acquisition failed")
 	}
-	if expiresAt.IsZero() {
-		return AntigravityAICodeTokenResult{}, fmt.Errorf("antigravity aicode token response missing positive expires_in")
-	}
-	remaining := expiresAt.Sub(antigravityNowFunc())
-	remainingSeconds := int(remaining / time.Second)
-	if remainingSeconds <= 0 {
-		return AntigravityAICodeTokenResult{}, fmt.Errorf("antigravity aicode token expired before handoff")
+	remainingSeconds := int(expiresAt.Sub(antigravityNowFunc().Round(0)) / time.Second)
+	if strings.TrimSpace(token) == "" || expiresAt.IsZero() || remainingSeconds <= 0 {
+		return AntigravityAICodeTokenResult{}, ErrInvalidAntigravityAICodeToken
 	}
 	if remainingSeconds > antigravityAICodeMaxTokenExpiresInSeconds {
 		remainingSeconds = antigravityAICodeMaxTokenExpiresInSeconds
