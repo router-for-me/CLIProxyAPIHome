@@ -275,22 +275,12 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 			modelType = "openai"
 		}
 		models := buildConfigModels(entry.Models, modelOwner, modelType, now)
-		if provider == "codex" {
-			for _, configured := range entry.Models {
-				alias := strings.TrimSpace(configured.Alias)
-				if alias == "" {
-					alias = strings.TrimSpace(configured.Name)
-				}
-				for _, model := range models {
-					if strings.EqualFold(model.ID, alias) {
-						model.SupportConfigurationUpdate = configured.SupportConfigurationUpdate
-						break
-					}
-				}
-			}
-			models = registry.WithCodexBuiltins(models)
+		if provider == "codex" && len(entry.Models) > 0 {
+			// A nonempty configuration can resolve to zero valid aliases.
+			metadata[homeConfigModelsMetadataKey] = modelInfoMetadataPayload(models)
+		} else {
+			addConfigModelsToMetadata(metadata, models)
 		}
-		addConfigModelsToMetadata(metadata, models)
 		if entry.Priority != 0 {
 			attrs["priority"] = strconv.Itoa(entry.Priority)
 		}
@@ -675,9 +665,6 @@ func addRequestRetryToMetadata(requestRetry *int, metadata map[string]any) {
 
 // modelInfoMetadataPayload handles a model info metadata payload.
 func modelInfoMetadataPayload(models []*registry.ModelInfo) []map[string]any {
-	if len(models) == 0 {
-		return nil
-	}
 	out := make([]map[string]any, 0, len(models))
 	for _, model := range models {
 		if model == nil || strings.TrimSpace(model.ID) == "" {
