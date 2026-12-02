@@ -189,6 +189,7 @@ func sanitizeConfigYAMLForDownstream(payload []byte, continuity ...bool) ([]byte
 		delete(normalized, exclusionsKey)
 	}
 	// Advertise the optional read-only scheduler RPC separately from user config.
+	normalized["home-copilot-decisions"] = true
 	normalized["home-scheduler-protocol"] = 0
 	if len(continuity) > 0 && continuity[0] {
 		normalized["home-scheduler-protocol"] = 1

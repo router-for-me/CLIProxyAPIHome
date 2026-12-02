@@ -55,7 +55,7 @@ func TestCopilotDispatchRechecksCurrentCatalog(t *testing.T) {
 	reg.RegisterClient(auth.ID, "copilot", []*ModelInfo{{ID: route, SourceModelID: route, MetadataModelID: id}})
 	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
 	decision := &coreauth.DispatchDecision{Auth: auth, UpstreamModel: route}
-	if got, _ := rt.copilotDispatchModel(decision, route, time.Now()); got != nil {
+	if got, _ := rt.copilotDispatchModel(decision, route, false, time.Now()); got != nil {
 		t.Fatalf("stale registry entry dispatched outside the catalog: %+v", got)
 	}
 }
@@ -655,4 +655,167 @@ func TestCopilotRefreshInvalidatesOldOrigin(t *testing.T) {
 	if oldModels != 1 || newModels != 1 || refreshes != 1 {
 		t.Fatalf("calls to old models, new models, and refresh: %d, %d, %d", oldModels, newModels, refreshes)
 	}
+}
+
+func TestCopilotDecisionsAccountDispatch(t *testing.T) {
+	const model = "gpt-6-luna-decisions"
+	const chat = "gpt-6-luna"
+	const alias = "ticket-router"
+	cfg := &config.Config{OAuthModelAlias: map[string][]config.OAuthModelAlias{"copilot": {
+		{Name: "copilot/" + model, Alias: alias, Fork: true}, {Name: "copilot/" + chat, Alias: alias, Fork: true},
+	}}}
+	m := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	m.SetConfig(cfg)
+	m.SetOAuthModelAlias(cfg.OAuthModelAlias)
+	rt := &Runtime{cfg: cfg, coreManager: m, copilotAccounts: make(map[string]copilotAccountModels)}
+	directories := map[string]string{
+		"A": `{"id":"gpt-6-luna-decisions","supported_endpoints":["/v1/decisions"],"capabilities":{"type":"decisions"},"model_picker_enabled":false}`,
+		"C": `{"id":"gpt-6-luna","supported_endpoints":["/responses","ws:/responses"],"capabilities":{"type":"chat"}}`,
+	}
+	directories["B"] = directories["A"]
+	m.SetRoundTripperProvider(copilotTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/meta" {
+			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+		}
+		id := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+		if req.URL.Path != "/models" || directories[id] == "" {
+			return nil, fmt.Errorf("unexpected discovery request for %s", id)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[` + directories[id] + `]}`))}, nil
+	}))
+	for _, id := range []string{"A", "B", "C"} {
+		auth := &coreauth.Auth{ID: id, Index: id, Provider: "copilot", Status: coreauth.StatusActive, Metadata: map[string]any{"access_token": id, "base_url": copilotTestBase}}
+		rt.applyCoreAuthAddOrUpdate(t.Context(), auth)
+		rt.discoverCopilotModels(t.Context(), id)
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+
+	// Observe selection before the full credential is retrieved or admitted.
+	lookups := map[string]int{}
+	m.SetFullAuthResolver(&copilotLookupTestAdapter{lookup: func(_ context.Context, id string) (*coreauth.Auth, error) {
+		lookups[id]++
+		auth, _ := m.GetByID(id)
+		return auth, nil
+	}})
+	pop := func(protocol string, excluded ...string) (*DispatchResult, error) {
+		return rt.DispatchForAPIKeyWithConcurrency(t.Context(), alias, nil, "", "", excluded, "", DispatchConcurrencyContext{EntryProtocol: protocol})
+	}
+	for range 2 {
+		got, err := pop(decisionsProtocol)
+		if err != nil || got == nil || got.Model != "copilot/"+model || got.ModelInfo == nil || got.ModelInfo.ID != got.Model || got.CopilotCatalog != nil {
+			t.Fatalf("Decisions: %+v %v", got, err)
+		}
+	}
+	if lookups["A"] != 1 || lookups["B"] != 1 || lookups["C"] != 0 {
+		t.Fatalf("credential lookups: %v", lookups)
+	}
+	if got, err := pop(decisionsProtocol, "A"); err != nil || got.AuthID != "B" {
+		t.Fatalf("failover: %+v %v", got, err)
+	}
+	for _, protocol := range []string{"", "openai-response"} {
+		if got, err := pop(protocol); err != nil || got.AuthID != "C" || got.Model != "copilot/"+chat {
+			t.Fatalf("chat: %+v %v", got, err)
+		}
+	}
+	rt.clusterAdapter = &modelChannelDispatchTestAdapter{allowedAuthIDs: []string{"C"}}
+	if got, err := rt.DispatchForAPIKeyWithConcurrency(t.Context(), alias, nil, "chat-only-key", "", nil, "", DispatchConcurrencyContext{EntryProtocol: decisionsProtocol}); err == nil || got != nil {
+		t.Fatalf("Decisions selected a credential outside the API key's scope: %+v, %v", got, err)
+	}
+	refresh := func(id, directory string) {
+		directories[id] = directory
+		snapshot := rt.copilotAccounts[id]
+		snapshot.nextProbeAt = time.Time{}
+		rt.copilotAccounts[id] = snapshot
+		rt.discoverCopilotModels(t.Context(), id)
+	}
+	const revoked = `{"id":"gpt-6-luna-decisions","supported_endpoints":[]}`
+	refresh("A", revoked)
+	if got, err := pop(decisionsProtocol); err != nil || got.AuthID != "B" {
+		t.Fatalf("after revocation: %+v %v", got, err)
+	}
+	if err := m.MarkResult(t.Context(), coreauth.Result{AuthID: "B", Provider: "copilot", Model: "copilot/" + model,
+		Error: &coreauth.Error{HTTPStatus: 429, Message: "rate limit"}, RetryAfter: new(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pop(decisionsProtocol); err == nil || !strings.Contains(err.Error(), "model_cooldown") {
+		t.Fatalf("rate limited: %v", err)
+	}
+	refresh("B", revoked)
+	if _, err := pop(decisionsProtocol); err == nil || !strings.Contains(err.Error(), copilotDecisionsEndpoint) {
+		t.Fatalf("missing capability: %v", err)
+	}
+
+	// A Decisions override on a chat model is carried by its existing catalog snapshot.
+	refresh("B", fmt.Sprintf(`{"id":%q,"supported_endpoints":["/v1/decisions"],"capabilities":{"type":"decisions"},"model_picker_enabled":false}`, chat))
+	got, err := pop(decisionsProtocol)
+	if err != nil || got == nil || got.AuthID != "B" || got.Model != "copilot/"+chat || got.CopilotCatalog == nil {
+		t.Fatalf("Decisions endpoint override: %+v, %v", got, err)
+	}
+	catalog := got.CopilotCatalog.Restore(got.AuthID, copilotTestBase, got.Model, time.Now())
+	if route, ok := catalog.HomeRoute(chat, nil); !ok || route.Endpoint != copilotDecisionsEndpoint {
+		t.Fatalf("CPA resolved the account override to %q", route.Endpoint)
+	}
+
+	// Keep the alias and upstream ID while revoking Decisions after selection.
+	m.SetFullAuthResolver(&copilotLookupTestAdapter{lookup: func(_ context.Context, id string) (*coreauth.Auth, error) {
+		refresh(id, directories["C"])
+		auth, _ := m.GetByID(id)
+		return auth, nil
+	}})
+	if got, err := pop(decisionsProtocol); err == nil || got != nil {
+		t.Fatalf("dispatched after Decisions permission changed during lookup: %+v, %v", got, err)
+	}
+}
+
+func TestCopilotDecisionsAndFusionSnapshotExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+		rt := &Runtime{cfg: &config.Config{}, coreManager: manager, copilotAccounts: make(map[string]copilotAccountModels)}
+		auth := &coreauth.Auth{ID: t.Name(), Index: t.Name(), Provider: "copilot", Status: coreauth.StatusActive,
+			Metadata: map[string]any{"access_token": "fixture", "base_url": copilotTestBase}}
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+		rt.applyCoreAuthAddOrUpdate(t.Context(), auth)
+		modelsStatus := http.StatusOK
+		manager.SetRoundTripperProvider(copilotTestTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/meta" {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"auto":{"tiers":[{"id":"hydrafusion","enabled":true}]}}`))}, nil
+			}
+			body := `{"data":[{"id":"gpt-6-luna-decisions","model_picker_enabled":false,"capabilities":{"type":"decisions"},"supported_endpoints":["/v1/decisions"]}]}`
+			return &http.Response{StatusCode: modelsStatus, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}))
+		rt.discoverCopilotModels(t.Context(), auth.ID)
+		checkDispatch := func() {
+			t.Helper()
+			got, err := rt.DispatchForAPIKeyWithConcurrency(t.Context(), "copilot/"+copilotDecisionsModel, nil, "", "", nil, "", DispatchConcurrencyContext{EntryProtocol: decisionsProtocol})
+			if err != nil || got == nil || got.ModelInfo == nil || got.ModelInfo.ID != "copilot/"+copilotDecisionsModel || got.CopilotCatalog != nil {
+				t.Fatalf("Decisions dispatch = %+v, %v", got, err)
+			}
+			fusion, errFusion := rt.dispatchWithOptions(t.Context(), fixtureFusionHigh, coreauth.Options{}, DispatchConcurrencyContext{})
+			if errFusion != nil || fusion == nil || fusion.CopilotCatalog == nil || fusion.CopilotCatalog.Fusion == nil {
+				t.Fatalf("Fusion dispatch = %+v, %v", fusion, errFusion)
+			}
+		}
+		checkDispatch()
+		snapshot := rt.copilotAccounts[auth.ID]
+		snapshot.nextProbeAt = time.Time{}
+		rt.copilotAccounts[auth.ID] = snapshot
+		modelsStatus = http.StatusServiceUnavailable
+		rt.discoverCopilotModels(t.Context(), auth.ID)
+		if rt.copilotAccounts[auth.ID].catalog != snapshot.catalog {
+			t.Fatal("transient failure changed the catalog lifetime")
+		}
+		checkDispatch()
+		// synctest advances virtual time without a wall-clock sleep.
+		time.Sleep(copilotauth.CatalogMaxAge)
+		if _, err := rt.DispatchForAPIKeyWithConcurrency(t.Context(), "copilot/"+copilotDecisionsModel, nil, "", "", nil, "", DispatchConcurrencyContext{EntryProtocol: decisionsProtocol}); err == nil {
+			t.Fatal("expired Decisions permission was dispatched")
+		}
+		rt.PruneCopilotModels()
+		if rt.copilotAccounts[auth.ID].catalog != nil {
+			t.Fatal("expired account retained discovery permissions")
+		}
+		if len(registry.GetGlobalRegistry().GetModelsForClient(auth.ID)) != 0 {
+			t.Fatal("expired account retained published routes")
+		}
+	})
 }
