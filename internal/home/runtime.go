@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -173,8 +174,9 @@ func (f ConcurrencyAdmitterFunc) AdmitCredentialConcurrency(ctx context.Context,
 // DispatchResponsePreparer prebuilds both dispatch response variants before admission.
 type DispatchResponsePreparer func(*DispatchResult) (unaccounted []byte, accounted []byte, err error)
 
-// DispatchConcurrencyContext carries the RESP connection identity required for admission.
+// DispatchConcurrencyContext carries the request's entry protocol and admission context.
 type DispatchConcurrencyContext struct {
+	EntryProtocol      string
 	Stream             bool
 	RequestID          string
 	TraceID            string
@@ -960,6 +962,19 @@ func (r *Runtime) dispatchForAPIKey(ctx context.Context, reqModel string, header
 	if errAllowed != nil {
 		return nil, r.withModelAliasHint(ctx, errAllowed, reqModel, apiKey)
 	}
+	decisions := concurrencyCtx.EntryProtocol == decisionsProtocol
+	decisionAccounts := r.copilotDecisionAccounts(reqModel, decisions, time.Now())
+	if decisions {
+		if allowedAuthIDs != nil {
+			decisionAccounts = slices.DeleteFunc(decisionAccounts, func(id string) bool { return !slices.Contains(allowedAuthIDs, id) })
+		}
+		if len(decisionAccounts) == 0 {
+			return nil, &coreauth.Error{Code: homeerrors.TypeModelNotFound, Message: "no account supports /v1/decisions for the requested model"}
+		}
+		allowedAuthIDs = decisionAccounts
+	} else if len(decisionAccounts) > 0 {
+		excludedAuthIDs = append(slices.Clone(excludedAuthIDs), decisionAccounts...)
+	}
 	metadata := make(map[string]any)
 	for key, value := range map[string]string{
 		"request_id": concurrencyCtx.RequestID, "trace_id": concurrencyCtx.TraceID,
@@ -1018,6 +1033,10 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 	}
 
 	providers := r.availableProviderKeys()
+	decisions := concurrencyCtx.EntryProtocol == decisionsProtocol
+	if decisions {
+		providers = []string{copilotauth.Provider}
+	}
 	if len(providers) == 0 {
 		return nil, fmt.Errorf("home runtime: no providers available")
 	}
@@ -1107,15 +1126,15 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 		}
 		var modelInfo *DispatchModelInfo
 		var copilotCatalog *copilotauth.CatalogSnapshot
-		if decision.Provider == "copilot" {
-			modelInfo, copilotCatalog = r.copilotDispatchModel(decision, reqModel, time.Now())
+		if decision.Provider == copilotauth.Provider {
+			modelInfo, copilotCatalog = r.copilotDispatchModel(decision, reqModel, decisions, time.Now())
 			if modelInfo == nil {
 				// The full credential can have changed since the scheduler read the registry.
 				if opts.Metadata == nil {
 					opts.Metadata = make(map[string]any)
 				}
 				excluded, _ := opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey].([]string)
-				opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey] = append(append([]string(nil), excluded...), auth.ID)
+				opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey] = append(slices.Clone(excluded), auth.ID)
 				r.wakeCopilotDiscovery()
 				continue
 			}

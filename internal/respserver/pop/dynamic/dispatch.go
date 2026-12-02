@@ -231,6 +231,7 @@ func dispatchRequest(ctx context.Context, env dispatch.Env, args []string) (*hom
 	}
 
 	var schedulerContext struct {
+		EntryProtocol      string `json:"entry_protocol"`
 		Stream             bool   `json:"stream"`
 		RequestID          string `json:"request_id"`
 		TraceID            string `json:"trace_id"`
@@ -282,7 +283,7 @@ func dispatchRequest(ctx context.Context, env dispatch.Env, args []string) (*hom
 
 	concurrencyReq := dispatchConcurrencyRequest{Protocol: int(gjson.Get(jsonArg, "concurrency_protocol").Int())}
 	result, errDispatch := env.Runtime.DispatchForAPIKeyWithConcurrency(ctx, model, headers, userAPIKey, credentialPolicy, excludedAuthIDs, pinnedAuthID, home.DispatchConcurrencyContext{
-		Stream: schedulerContext.Stream, RequestID: schedulerContext.RequestID,
+		EntryProtocol: schedulerContext.EntryProtocol, Stream: schedulerContext.Stream, RequestID: schedulerContext.RequestID,
 		TraceID: schedulerContext.TraceID, ExecutionSessionID: schedulerContext.ExecutionSessionID,
 		RequestedModel:    schedulerContext.RequestedModel,
 		SessionAliases:    sessionAliases,
