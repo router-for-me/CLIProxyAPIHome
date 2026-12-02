@@ -188,19 +188,22 @@ func TestAntigravityModelEnumPublicationIncludesAuthorizedCatalogCapabilities(t 
 	}
 }
 
-func TestAntigravityHub2360VersionAndChangelist(t *testing.T) {
-	if antigravityHubFallbackVersion != "2.36.0" {
-		t.Fatalf("antigravityHubFallbackVersion = %q, want 2.36.0", antigravityHubFallbackVersion)
+func TestAntigravityHub2370VersionAndChangelist(t *testing.T) {
+	if antigravityHubFallbackVersion != "2.37.0" {
+		t.Fatalf("antigravityHubFallbackVersion = %q, want 2.37.0", antigravityHubFallbackVersion)
+	}
+	if got := antigravityHubChangelists["2.37.0"]; got != "1033035865" {
+		t.Fatalf("antigravityHubChangelists[2.37.0] = %q, want 1033035865", got)
 	}
 	if got := antigravityHubChangelists["2.36.0"]; got != "1031268331" {
-		t.Fatalf("antigravityHubChangelists[2.36.0] = %q, want 1031268331", got)
+		t.Fatalf("antigravityHubChangelists[2.36.0] = %q, want historical 1031268331 preserved", got)
 	}
 	if got := antigravityHubChangelists["2.35.2"]; got != "1029311855" {
 		t.Fatalf("antigravityHubChangelists[2.35.2] = %q, want historical 1029311855 preserved", got)
 	}
 	ua := AntigravityRequestUserAgent("")
-	if !strings.Contains(ua, "antigravity/hub/2.36.0") || !strings.Contains(ua, "cl=1031268331") {
-		t.Fatalf("AntigravityRequestUserAgent(empty) = %q, want Hub 2.36.0 with cl=1031268331", ua)
+	if !strings.Contains(ua, "antigravity/hub/2.37.0") || !strings.Contains(ua, "cl=1033035865") {
+		t.Fatalf("AntigravityRequestUserAgent(empty) = %q, want Hub 2.37.0 with cl=1033035865", ua)
 	}
 }
 
