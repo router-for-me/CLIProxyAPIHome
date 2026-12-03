@@ -231,6 +231,67 @@ func TestDecisionsSuffixedAliasUsesSelectedUpstream(t *testing.T) {
 	}
 }
 
+func TestCodexDecisionsDispatchUsesOptedInCredential(t *testing.T) {
+	const model = "gpt-6-luna"
+	const alias = "codex-home-router"
+	cfg := &config.Config{OAuthModelAlias: map[string][]config.OAuthModelAlias{"codex": {
+		{Name: model, Alias: alias, Fork: true, ForceMapping: true},
+		{Name: "gpt-6-astra", Alias: "codex-other-route", Fork: true, ForceMapping: true},
+	}}}
+	m := coreauth.NewManager(nil, nil, nil)
+	m.SetConfig(cfg)
+	m.SetOAuthModelAlias(cfg.OAuthModelAlias)
+	rt := &Runtime{cfg: cfg, coreManager: m}
+	for _, tc := range []struct {
+		id, kind string
+		flag     any
+	}{
+		{"enabled", "oauth", true}, {"unset", "oauth", nil}, {"disabled", "oauth", false},
+		{"string", "oauth", "true"}, {"api-key", "apikey", true},
+	} {
+		id := t.Name() + "-" + tc.id
+		rt.applyCoreAuthAddOrUpdate(t.Context(), &coreauth.Auth{ID: id, Provider: "codex", Status: coreauth.StatusActive,
+			Attributes: map[string]string{"auth_kind": tc.kind}, Metadata: map[string]any{"access_token": "token-fixture", "decisions_enabled": tc.flag}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+	for _, tc := range []struct {
+		route, pinned, protocol string
+		want                    bool
+	}{
+		{model, "", decisionsProtocol, true}, {alias, "", decisionsProtocol, true},
+		{alias, "unset", decisionsProtocol, false}, {alias, "disabled", decisionsProtocol, false},
+		{alias, "string", decisionsProtocol, false}, {alias, "api-key", decisionsProtocol, false},
+		{"codex-other-route", "enabled", decisionsProtocol, false}, {alias, "unset", "openai", true},
+	} {
+		pinned := ""
+		if tc.pinned != "" {
+			pinned = t.Name() + "-" + tc.pinned
+		}
+		got, err := rt.DispatchForAPIKeyWithConcurrency(t.Context(), tc.route, nil, "", "", nil, pinned, DispatchConcurrencyContext{EntryProtocol: tc.protocol})
+		if !tc.want {
+			if got != nil || err == nil {
+				t.Errorf("%s / %s: expected rejection", tc.route, tc.pinned)
+			}
+			continue
+		}
+		if err != nil || got == nil || got.Model != model || tc.protocol == decisionsProtocol && (got.ModelInfo == nil || !got.ModelInfo.SupportsDecisions) {
+			if got == nil {
+				t.Errorf("%s / %s / %s: no dispatch, err=%v", tc.route, tc.pinned, tc.protocol, err)
+			} else {
+				t.Errorf("%s / %s / %s: model=%q info=%+v err=%v", tc.route, tc.pinned, tc.protocol, got.Model, got.ModelInfo, err)
+			}
+			continue
+		}
+		if tc.protocol == decisionsProtocol && got.Auth.ID != t.Name()+"-enabled" {
+			t.Errorf("Decisions selected %q", got.Auth.ID)
+		}
+	}
+	rt.clusterAdapter = &modelChannelDispatchTestAdapter{allowedAuthIDs: []string{t.Name() + "-unset"}}
+	if got, err := rt.DispatchForAPIKeyWithConcurrency(t.Context(), alias, nil, "restricted", "", nil, "", DispatchConcurrencyContext{EntryProtocol: decisionsProtocol}); err == nil || got != nil {
+		t.Error("restricted caller reached opted-in credential")
+	}
+}
+
 func TestV8ClaudeNativeToolSearchOption(t *testing.T) {
 	synthesize := func(enabled bool) *coreauth.Auth {
 		t.Helper()
