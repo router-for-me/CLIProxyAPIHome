@@ -855,6 +855,11 @@ func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 	if raw, ok := auth.Metadata[antigravityCapabilityHintsMetadataKey]; ok && raw != nil {
 		metadata[antigravityCapabilityHintsMetadataKey] = cloneMetadataValue(raw)
 	}
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") && auth.AuthKind() == coreauth.AuthKindOAuth {
+		if enabled, _ := auth.Metadata["decisions_enabled"].(bool); enabled {
+			metadata["decisions_enabled"] = true
+		}
+	}
 	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 		if value, exists := auth.Metadata["aicode_scope_granted"]; exists {
 			granted, _ := value.(bool)

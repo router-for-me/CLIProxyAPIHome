@@ -403,6 +403,13 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 		default:
 			models = registry.GetCodexProModels()
 		}
+
+		decisionsEnabled, _ := a.Metadata["decisions_enabled"].(bool)
+		for _, model := range models {
+			if model != nil {
+				model.SupportsDecisions = authKind == "oauth" && decisionsEnabled && model.ID == "gpt-6-luna"
+			}
+		}
 	case "kimi", "kimi-ai":
 		models = registry.GetKimiModels()
 	case "xai":

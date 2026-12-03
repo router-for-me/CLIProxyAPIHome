@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -29,6 +30,47 @@ func TestHandleAuthDecisionsUsesPublishedCapability(t *testing.T) {
 		if reply.AccountedAdmission != supported {
 			t.Errorf("supports_decisions=%t: admission=%t, reply=%s", supported, reply.AccountedAdmission, reply.BulkString)
 		}
+	}
+}
+
+func TestHandleAuthCodexDecisionsPublishesCapability(t *testing.T) {
+	repo, runtime := newAliasHintRESPRuntime(t)
+	if _, err := repo.CreateAPIKey(t.Context(), cluster.APIKeyEntryUpdate{APIKey: "dispatch-client-key"}); err != nil {
+		t.Fatal(err)
+	}
+	auth := &coreauth.Auth{ID: t.Name(), Index: t.Name(), Provider: "codex", Status: coreauth.StatusActive,
+		Attributes: map[string]string{"auth_kind": "oauth"},
+		Metadata:   map[string]any{"type": "codex", "access_token": "fixture", "refresh_token": "refresh-fixture", "decisions_enabled": true}}
+	record, err := repo.UpsertAuth(t.Context(), auth, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(record.UUID) })
+	if err := runtime.ReloadAuths(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	runtime.SetConcurrencyAdmitter(&concurrencyDispatchAdmitter{defaultAccounted: true})
+	const request = `{"type":"auth","model":"gpt-6-luna","concurrency_protocol":1,"scheduler_context":{"entry_protocol":"openai-decisions"},"headers":{"x-api-key":"dispatch-client-key"}}`
+	reply := handleAuth(t.Context(), protocolOneDispatchEnv(runtime, "codex-decisions-wire"), []string{"RPOP", "auth", request})
+	wire := gjson.ParseBytes(reply.BulkString)
+	if !reply.AccountedAdmission || wire.Get("model").String() != "gpt-6-luna" || !wire.Get("model_info.supports_decisions").Bool() || !wire.Get("auth.metadata.decisions_enabled").Bool() {
+		t.Fatalf("Decisions dispatch missing opted-in Luna capability (admitted: %t)", reply.AccountedAdmission)
+	}
+	if wire.Get("auth.metadata.refresh_token").Exists() {
+		t.Fatal("dispatch exposed refresh token")
+	}
+
+	auth.ID, auth.Index = record.UUID, record.UUID
+	delete(auth.Metadata, "decisions_enabled")
+	if _, err := repo.UpsertAuth(t.Context(), auth, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.ReloadAuths(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	reply = handleAuth(t.Context(), protocolOneDispatchEnv(runtime, "codex-decisions-wire-disabled"), []string{"RPOP", "auth", request})
+	if reply.AccountedAdmission || gjson.GetBytes(reply.BulkString, "model_info.supports_decisions").Exists() {
+		t.Fatal("dispatch admitted a credential after Decisions was disabled")
 	}
 }
 
