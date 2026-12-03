@@ -50,6 +50,7 @@ api-keys:
           max-context-length: 32768
           is-compat: true
           use-max-completion-tokens: true
+          decisions: true
           thinking: {levels: [" HIGH ", "none", "AUTO", "high"]}
       keys: [{api-key: compat-key}]
 `)
@@ -97,6 +98,9 @@ api-keys:
 			if wire["context_length"] != float64(32768) {
 				t.Fatalf("missing wire capabilities: %s", encoded)
 			}
+			if _, exists := wire["supports_decisions"]; exists {
+				t.Fatalf("unexpected Decisions declaration for %s: %s", auth.Provider, encoded)
+			}
 			if _, exists := wire["max_context_length"]; exists {
 				t.Fatalf("unexpected dispatch max_context_length: %s", encoded)
 			}
@@ -140,6 +144,90 @@ api-keys:
 	legacy := buildConfigModels([]config.CodexModel{{Name: "legacy-custom"}}, "openai", "codex")
 	if len(legacy) != 1 || !legacy[0].UserDefined || legacy[0].Thinking != nil || legacy[0].ContextLength != 0 {
 		t.Fatalf("legacy defaults changed: %+v", legacy)
+	}
+}
+
+func TestDecisionsDispatchUsesPublishedProviderCapability(t *testing.T) {
+	const alias = "home-decisions-alias"
+	const compatModel = "gpt-6-luna-decisions"
+	cfg := &config.Config{OpenAICompatibility: []config.OpenAICompatibility{
+		{Name: "partner", BaseURL: "https://partner.test/v1", Models: []config.OpenAICompatibilityModel{{Name: compatModel, Alias: alias}}},
+	}}
+	m := coreauth.NewManager(nil, nil, nil)
+	m.SetConfig(cfg)
+	rt := &Runtime{cfg: cfg, coreManager: m}
+	auths, err := synthesizer.NewConfigSynthesizer().Synthesize(&synthesizer.SynthesisContext{Config: cfg, Now: time.Now(), IDGenerator: synthesizer.NewStableIDGenerator()})
+	if err != nil || len(auths) != 1 {
+		t.Fatalf("synthesize providers: %d credentials, %v", len(auths), err)
+	}
+	compat := auths[0]
+	// Model snapshots written by earlier builds may still contain the old declaration.
+	compat.Metadata[homeConfigModelsMetadataKey] = []map[string]any{{
+		"id": alias, "name": compatModel, "type": "openai-compatibility", "supports_decisions": true,
+	}}
+	rt.applyCoreAuthAddOrUpdate(t.Context(), compat)
+	reg := registry.GetGlobalRegistry()
+	t.Cleanup(func() { reg.UnregisterClient(compat.ID) })
+
+	native := &coreauth.Auth{ID: t.Name(), Provider: "test-native", Status: coreauth.StatusActive}
+	if _, errRegister := m.Register(t.Context(), native); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg.RegisterClient(native.ID, native.Provider, []*ModelInfo{{ID: alias, SupportsDecisions: true}})
+	t.Cleanup(func() { reg.UnregisterClient(native.ID) })
+	m.RefreshSchedulerEntry(native.ID)
+	for _, tc := range []struct {
+		name, protocol, pinned, wantModel string
+	}{
+		{name: "capable route", protocol: decisionsProtocol, wantModel: alias},
+		{name: "pinned chat-only route", protocol: decisionsProtocol, pinned: compat.ID},
+		{name: "normal chat on compatible route", protocol: "openai", pinned: compat.ID, wantModel: compatModel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, errDispatch := rt.DispatchForAPIKeyWithConcurrency(t.Context(), alias, nil, "", "", nil, tc.pinned, DispatchConcurrencyContext{EntryProtocol: tc.protocol})
+			if tc.wantModel == "" {
+				if got != nil || errDispatch == nil {
+					t.Fatalf("expected no eligible route, got %+v, %v", got, errDispatch)
+				}
+				return
+			}
+			if errDispatch != nil || got == nil || got.Model != tc.wantModel || got.ModelInfo == nil || got.ModelInfo.SupportsDecisions != (tc.protocol == decisionsProtocol) {
+				t.Fatalf("dispatch for %s: %+v, %v", tc.name, got, errDispatch)
+			}
+		})
+	}
+	rt.clusterAdapter = &modelChannelDispatchTestAdapter{allowedAuthIDs: []string{compat.ID}}
+	if result, errDispatch := rt.DispatchForAPIKeyWithConcurrency(t.Context(), alias, nil, "chat-only", "", nil, "", DispatchConcurrencyContext{EntryProtocol: decisionsProtocol}); errDispatch == nil || result != nil {
+		t.Fatalf("restricted key reached Decisions: %+v, %v", result, errDispatch)
+	}
+}
+
+func TestDecisionsSuffixedAliasUsesSelectedUpstream(t *testing.T) {
+	auth := &coreauth.Auth{ID: t.Name(), Provider: "partner"}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, auth.Provider, []*ModelInfo{
+		{ID: "public", MetadataModelID: "base"},
+		{ID: "public(high)", MetadataModelID: "alternate", SupportsDecisions: true},
+		{ID: "base", SupportsDecisions: true},
+	})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+
+	rt := &Runtime{}
+	for _, tc := range []struct {
+		route, upstream   string
+		catalog, dispatch bool
+	}{
+		{"public(high)", "alternate", true, true},
+		{"public(high)", "base", true, false},
+		{"public(low)", "base", false, false},
+	} {
+		if got := rt.SupportsDecisionsModel(auth, tc.route, nil, time.Time{}); got != tc.catalog {
+			t.Errorf("catalog %q: supports_decisions = %t, want %t", tc.route, got, tc.catalog)
+		}
+		info := dispatchModelInfoForAuth(auth.ID, tc.upstream, tc.route)
+		if info == nil || info.ID != tc.upstream || info.SupportsDecisions != tc.dispatch {
+			t.Errorf("dispatch %q to %q: %+v, want supports_decisions = %t", tc.route, tc.upstream, info, tc.dispatch)
+		}
 	}
 }
 

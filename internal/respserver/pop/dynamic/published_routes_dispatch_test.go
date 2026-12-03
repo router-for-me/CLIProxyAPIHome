@@ -12,6 +12,26 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestHandleAuthDecisionsUsesPublishedCapability(t *testing.T) {
+	runtime, _ := newConcurrencyDispatchRuntime(t, nil)
+	t.Cleanup(runtime.Stop)
+	auth := &coreauth.Auth{ID: t.Name(), Provider: "test-native", Status: coreauth.StatusActive}
+	if _, errRegister := runtime.CoreManager().Register(t.Context(), auth); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+	const request = `{"type":"auth","model":"decision-router","concurrency_protocol":1,"scheduler_context":{"entry_protocol":"openai-decisions"},"headers":{"x-api-key":"dispatch-client-key"}}`
+	for _, supported := range []bool{false, true} {
+		reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "decision-router", SupportsDecisions: supported}})
+		runtime.CoreManager().RefreshSchedulerEntry(auth.ID)
+		reply := handleAuth(t.Context(), protocolOneDispatchEnv(runtime, "decisions-wire"), []string{"RPOP", "auth", request})
+		if reply.AccountedAdmission != supported {
+			t.Errorf("supports_decisions=%t: admission=%t, reply=%s", supported, reply.AccountedAdmission, reply.BulkString)
+		}
+	}
+}
+
 func TestHandleAuthDevinAndCopilotWireFormat(t *testing.T) {
 	const (
 		devinSource   = "devin/swe-2"
