@@ -1147,7 +1147,8 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 			modelInfo = dispatchModelInfoForAuth(auth.ID, upstreamModel, reqModel)
 		}
 		// Recheck the selected route in case its publication changed during credential lookup.
-		if (decision.Provider == copilotauth.Provider && modelInfo == nil) || (decisions && (modelInfo == nil || !modelInfo.SupportsDecisions)) {
+		if (decision.Provider == copilotauth.Provider && modelInfo == nil) ||
+			(decisions && (modelInfo == nil || !modelInfo.SupportsDecisions || decision.Provider == "codex" && !allowsCodexDecisions(auth, upstreamModel))) {
 			if opts.Metadata == nil {
 				opts.Metadata = make(map[string]any)
 			}
@@ -1170,6 +1171,12 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 			ModelInfo: modelInfo, CopilotCatalog: copilotCatalog,
 			AuthID: auth.ID, Provider: decision.Provider, Auth: auth.Clone(),
 			Concurrency: ConcurrencyAdmissionResult{CredentialID: auth.ID, Model: concurrencyModel},
+		}
+		if decisions && decision.Provider == "codex" {
+			// Home refreshes and fingerprints the outer OAuth token.
+			delete(result.Auth.Attributes, "use_siwc")
+			delete(result.Auth.Metadata, "use_siwc")
+			delete(result.Auth.Metadata, "siwc")
 		}
 		if concurrencyCtx.PrepareResponse != nil {
 			unaccounted, accounted, errPrepare := concurrencyCtx.PrepareResponse(result)

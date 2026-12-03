@@ -550,7 +550,7 @@ func (r *Repository) ListAuthIndex(ctx context.Context) ([]AuthIndex, error) {
 			BaseURL:        record.BaseURL,
 			ProxyURL:       strings.TrimSpace(auth.ProxyURL),
 			ModelsHash:     record.ModelsHash,
-			Attributes:     auth.Attributes,
+			Attributes:     authIndexAttributes(auth),
 			ModelMetadata:  modelMetadataFromAuth(auth),
 			DisableCooling: cloneOptionalBool(auth.DisableCoolingOverride()),
 

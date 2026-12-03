@@ -1,6 +1,7 @@
 package dynamic
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -39,8 +40,10 @@ func TestHandleAuthCodexDecisionsPublishesCapability(t *testing.T) {
 		t.Fatal(err)
 	}
 	auth := &coreauth.Auth{ID: t.Name(), Index: t.Name(), Provider: "codex", Status: coreauth.StatusActive,
-		Attributes: map[string]string{"auth_kind": "oauth"},
-		Metadata:   map[string]any{"type": "codex", "access_token": "fixture", "refresh_token": "refresh-fixture", "decisions_enabled": true}}
+		Metadata: map[string]any{
+			"type": "codex", "access_token": "fixture", "refresh_token": "refresh-fixture", "decisions_enabled": true,
+			"use_siwc": true, "siwc": map[string]any{"access_token": "nested-fixture", "refresh_token": "nested-refresh-fixture"},
+		}}
 	record, err := repo.UpsertAuth(t.Context(), auth, "test")
 	if err != nil {
 		t.Fatal(err)
@@ -59,9 +62,18 @@ func TestHandleAuthCodexDecisionsPublishesCapability(t *testing.T) {
 	if wire.Get("auth.metadata.refresh_token").Exists() {
 		t.Fatal("dispatch exposed refresh token")
 	}
+	if wire.Get("auth.metadata.siwc").Exists() || wire.Get("auth.metadata.use_siwc").Exists() || wire.Get("auth.metadata.access_token").String() != "fixture" {
+		t.Fatal("Decisions dispatch must use the outer token tracked by Home")
+	}
 
 	auth.ID, auth.Index = record.UUID, record.UUID
 	delete(auth.Metadata, "decisions_enabled")
+	runtime.CoreManager().SetFullAuthResolver(decisionsFullAuthFixture{auth: auth})
+	reply = handleAuth(t.Context(), protocolOneDispatchEnv(runtime, "codex-decisions-wire-stale"), []string{"RPOP", "auth", request})
+	if reply.AccountedAdmission || gjson.GetBytes(reply.BulkString, "model_info.supports_decisions").Exists() {
+		t.Fatal("stale model publication overrode the hydrated credential's opt-in")
+	}
+	runtime.SetClusterAdapter(cluster.NewRuntimeAdapter(repo, ""))
 	if _, err := repo.UpsertAuth(t.Context(), auth, "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -72,6 +84,12 @@ func TestHandleAuthCodexDecisionsPublishesCapability(t *testing.T) {
 	if reply.AccountedAdmission || gjson.GetBytes(reply.BulkString, "model_info.supports_decisions").Exists() {
 		t.Fatal("dispatch admitted a credential after Decisions was disabled")
 	}
+}
+
+type decisionsFullAuthFixture struct{ auth *coreauth.Auth }
+
+func (f decisionsFullAuthFixture) GetFullAuth(context.Context, string) (*coreauth.Auth, error) {
+	return f.auth.Clone(), nil
 }
 
 func TestHandleAuthDevinAndCopilotWireFormat(t *testing.T) {

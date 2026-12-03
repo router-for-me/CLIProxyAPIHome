@@ -778,15 +778,7 @@ func authIndexFromRecord(record *AuthRecord, auth *coreauth.Auth) AuthIndex {
 		item.NextRetryAfter = auth.NextRetryAfter
 		item.Quota = auth.Quota
 		item.ModelStates = auth.ModelStates
-		item.Attributes = cloneStringMap(auth.Attributes)
-		if kind := auth.AuthKind(); kind != "" {
-			if item.Attributes == nil {
-				item.Attributes = make(map[string]string, 1)
-			}
-			if strings.TrimSpace(item.Attributes["auth_kind"]) == "" {
-				item.Attributes["auth_kind"] = kind
-			}
-		}
+		item.Attributes = authIndexAttributes(auth)
 		item.ModelMetadata = modelMetadataFromAuth(auth)
 		item.DisableCooling = disableCooling
 		if item.Version == 0 {
@@ -797,6 +789,17 @@ func authIndexFromRecord(record *AuthRecord, auth *coreauth.Auth) AuthIndex {
 }
 
 // authFromIndex derives auth from index.
+func authIndexAttributes(auth *coreauth.Auth) map[string]string {
+	attrs := cloneStringMap(auth.Attributes)
+	if kind := auth.AuthKind(); kind != "" && strings.TrimSpace(attrs["auth_kind"]) == "" {
+		if attrs == nil {
+			attrs = make(map[string]string, 1)
+		}
+		attrs["auth_kind"] = kind
+	}
+	return attrs
+}
+
 func authFromIndex(item AuthIndex) *coreauth.Auth {
 	// Normalize auth state before updating runtime indexes.
 	uuid := strings.TrimSpace(item.UUID)
