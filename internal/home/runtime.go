@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -937,6 +938,7 @@ type DispatchModelInfo struct {
 	MaxCompletionTokens        int                          `json:"max_completion_tokens,omitempty"`
 	Thinking                   *registry.ThinkingSupport    `json:"thinking,omitempty"`
 	NativeCapabilities         *registry.NativeCapabilities `json:"native_capabilities,omitempty"`
+	SupportsDecisions          bool                         `json:"supports_decisions,omitempty"`
 	SupportConfigurationUpdate bool                         `json:"support_configuration_update"`
 	UserDefined                bool                         `json:"user_defined"`
 }
@@ -962,18 +964,10 @@ func (r *Runtime) dispatchForAPIKey(ctx context.Context, reqModel string, header
 	if errAllowed != nil {
 		return nil, r.withModelAliasHint(ctx, errAllowed, reqModel, apiKey)
 	}
-	decisions := concurrencyCtx.EntryProtocol == decisionsProtocol
-	decisionAccounts := r.copilotDecisionAccounts(reqModel, decisions, time.Now())
-	if decisions {
-		if allowedAuthIDs != nil {
-			decisionAccounts = slices.DeleteFunc(decisionAccounts, func(id string) bool { return !slices.Contains(allowedAuthIDs, id) })
+	if concurrencyCtx.EntryProtocol != decisionsProtocol {
+		if dedicated := r.copilotDecisionsOnlyAccounts(reqModel); len(dedicated) > 0 {
+			excludedAuthIDs = append(slices.Clone(excludedAuthIDs), dedicated...)
 		}
-		if len(decisionAccounts) == 0 {
-			return nil, &coreauth.Error{Code: homeerrors.TypeModelNotFound, Message: "no account supports /v1/decisions for the requested model"}
-		}
-		allowedAuthIDs = decisionAccounts
-	} else if len(decisionAccounts) > 0 {
-		excludedAuthIDs = append(slices.Clone(excludedAuthIDs), decisionAccounts...)
 	}
 	metadata := make(map[string]any)
 	for key, value := range map[string]string{
@@ -1032,10 +1026,28 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 		ctx = context.Background()
 	}
 
-	providers := r.availableProviderKeys()
+	var providers []string
 	decisions := concurrencyCtx.EntryProtocol == decisionsProtocol
 	if decisions {
-		providers = []string{copilotauth.Provider}
+		allowedIDs, _ := opts.Metadata[coreauth.AllowedAuthIDsMetadataKey].([]string)
+		modelIDs, _ := opts.Metadata[coreauth.AllowedModelIDsMetadataKey].([]string)
+		accounts := r.decisionsAccounts(reqModel, coreauth.NewModelAccess(allowedIDs, modelIDs, nil))
+		if len(accounts) == 0 {
+			return nil, &coreauth.Error{Code: homeerrors.TypeModelNotFound, Message: "no account supports /v1/decisions for the requested model"}
+		}
+		ids := make([]string, 0, len(accounts))
+		for _, account := range accounts {
+			ids = append(ids, account.ID)
+			if !slices.Contains(providers, account.Provider) {
+				providers = append(providers, account.Provider)
+			}
+		}
+		metadata := make(map[string]any, len(opts.Metadata)+1)
+		maps.Copy(metadata, opts.Metadata)
+		metadata[coreauth.AllowedAuthIDsMetadataKey] = ids
+		opts.Metadata = metadata
+	} else {
+		providers = r.availableProviderKeys()
 	}
 	if len(providers) == 0 {
 		return nil, fmt.Errorf("home runtime: no providers available")
@@ -1058,7 +1070,7 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 		break
 	}
 
-	if !r.supportsRequestedModel(reqModel) {
+	if !decisions && !r.supportsRequestedModel(reqModel) {
 		trimmedModel := strings.TrimSpace(reqModel)
 		if trimmedModel == "" {
 			trimmedModel = "requested model"
@@ -1129,17 +1141,19 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 		if decision.Provider == copilotauth.Provider {
 			modelInfo, copilotCatalog = r.copilotDispatchModel(decision, reqModel, decisions, time.Now())
 			if modelInfo == nil {
-				// The full credential can have changed since the scheduler read the registry.
-				if opts.Metadata == nil {
-					opts.Metadata = make(map[string]any)
-				}
-				excluded, _ := opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey].([]string)
-				opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey] = append(slices.Clone(excluded), auth.ID)
 				r.wakeCopilotDiscovery()
-				continue
 			}
 		} else {
 			modelInfo = dispatchModelInfoForAuth(auth.ID, upstreamModel, reqModel)
+		}
+		// Recheck the selected route in case its publication changed during credential lookup.
+		if (decision.Provider == copilotauth.Provider && modelInfo == nil) || (decisions && (modelInfo == nil || !modelInfo.SupportsDecisions)) {
+			if opts.Metadata == nil {
+				opts.Metadata = make(map[string]any)
+			}
+			excluded, _ := opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey].([]string)
+			opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey] = append(slices.Clone(excluded), auth.ID)
+			continue
 		}
 		accessToken := extractAccessToken(auth)
 		baseURL := ""

@@ -3,8 +3,10 @@ package get
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
@@ -26,7 +28,7 @@ func handleModels(ctx context.Context, env dispatch.Env, args []string) dispatch
 	if errRoutes != nil {
 		return dispatch.Err(errRoutes.Error())
 	}
-	payload, errBuild := buildModelsJSON(env, nil, routes)
+	payload, errBuild := buildModelsJSON(env, nil, routes, false)
 	if errBuild != nil {
 		return dispatch.Err(errBuild.Error())
 	}
@@ -35,7 +37,7 @@ func handleModels(ctx context.Context, env dispatch.Env, args []string) dispatch
 
 // buildModelsJSON assembles the models payload grouped by provider bucket.
 // Authentication is the caller's responsibility.
-func buildModelsJSON(env dispatch.Env, policy *coreauth.ModelAccess, localRoutes map[string]home.LocalExecutorRoute) (string, error) {
+func buildModelsJSON(env dispatch.Env, policy *coreauth.ModelAccess, localRoutes map[string]home.LocalExecutorRoute, includeDecisions bool) (string, error) {
 	if env.Runtime == nil || env.Runtime.CoreManager() == nil {
 		return "", errRuntimeNotReady
 	}
@@ -116,6 +118,7 @@ func buildModelsJSON(env dispatch.Env, policy *coreauth.ModelAccess, localRoutes
 	env.Runtime.PruneCopilotModels()
 	reg := registry.GetGlobalRegistry()
 	auths := manager.List()
+	var decisionsAuths []*coreauth.Auth
 	for _, auth := range auths {
 		if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled || auth.ID == "" {
 			continue
@@ -125,6 +128,9 @@ func buildModelsJSON(env dispatch.Env, policy *coreauth.ModelAccess, localRoutes
 			continue
 		}
 		models := reg.GetModelsForClient(auth.ID)
+		if includeDecisions && slices.ContainsFunc(models, func(m *registry.ModelInfo) bool { return m != nil && m.SupportsDecisions }) {
+			decisionsAuths = append(decisionsAuths, auth)
+		}
 		for _, model := range models {
 			if model != nil && policy.Allows(auth.ID, model.ID) {
 				addModel(groupKey, auth, model)
@@ -139,6 +145,8 @@ func buildModelsJSON(env dispatch.Env, policy *coreauth.ModelAccess, localRoutes
 	}
 
 	out := make(map[string][]*registry.ModelInfo, len(buckets))
+	now := time.Now()
+	decisionsByID := make(map[string]bool)
 	for key, b := range buckets {
 		if b == nil || len(b.byID) == 0 {
 			continue
@@ -148,6 +156,15 @@ func buildModelsJSON(env dispatch.Env, policy *coreauth.ModelAccess, localRoutes
 			if toolSearch, computed := b.toolSearch[idKey]; computed {
 				model = withToolSearchCapability(model, toolSearch)
 			}
+			decisions, seen := decisionsByID[model.ID]
+			if !seen && len(decisionsAuths) != 0 {
+				decisions = slices.ContainsFunc(decisionsAuths, func(auth *coreauth.Auth) bool {
+					return env.Runtime.SupportsDecisionsModel(auth, model.ID, policy, now)
+				})
+				decisionsByID[model.ID] = decisions
+			}
+			// Both registry models and local routes are request-owned copies.
+			model.SupportsDecisions = decisions
 			models = append(models, model)
 		}
 		sort.Slice(models, func(i, j int) bool {

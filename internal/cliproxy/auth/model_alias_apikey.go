@@ -35,15 +35,20 @@ func rewriteModelForAuth(model string, auth *Auth) string {
 	return strings.TrimPrefix(model, needle)
 }
 
-// applyAPIKeyModelAlias applies an api key model alias.
+// Keyless OpenAI-compatible groups use the same configured aliases as API-key groups.
+func usesConfiguredModelAliases(auth *Auth) bool {
+	return auth.AuthKind() == AuthKindAPIKey ||
+		(strings.HasPrefix(authAttributeValue(auth, "source"), "config:") && authAttributeValue(auth, "compat_name") != "")
+}
+
+// applyAPIKeyModelAlias applies the selected credential's configured alias.
 func (m *Manager) applyAPIKeyModelAlias(auth *Auth, requestedModel string) string {
 	// Normalize source data before building the derived payload.
 	if m == nil || auth == nil {
 		return requestedModel
 	}
 
-	kind, _ := auth.AccountInfo()
-	if !strings.EqualFold(strings.TrimSpace(kind), "api_key") {
+	if !usesConfiguredModelAliases(auth) {
 		return requestedModel
 	}
 
@@ -363,8 +368,7 @@ func forceMappingFromAuthConfigModels(auth *Auth, requestedModel string) (bool, 
 	if auth == nil {
 		return false, ""
 	}
-	kind, _ := auth.AccountInfo()
-	if !strings.EqualFold(strings.TrimSpace(kind), "api_key") || auth.Metadata == nil {
+	if auth.Metadata == nil || !usesConfiguredModelAliases(auth) {
 		return false, ""
 	}
 	entries := modelAliasEntriesFromMetadata(auth.Metadata[homeConfigModelsMetadataKey])

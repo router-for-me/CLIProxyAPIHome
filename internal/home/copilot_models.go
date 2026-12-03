@@ -116,7 +116,8 @@ func (r *Runtime) registerCopilotModelsLocked(auth *coreauth.Auth) {
 		if model == nil {
 			continue
 		}
-		if catalog.AdvertisesDecisions(model.ID) || (model.ID != copilotDecisionsModel && catalog.AllowsPublicModel(model.ID)) {
+		model.SupportsDecisions = catalog.AdvertisesDecisions(model.ID)
+		if model.SupportsDecisions || (model.ID != copilotDecisionsModel && catalog.AllowsPublicModel(model.ID)) {
 			setCopilotModelDisplayName(model, model.ID)
 			applyModelNamespace(model, copilotauth.Provider, model.ID, model.ID)
 			models = append(models, model)
@@ -168,7 +169,7 @@ func (r *Runtime) copilotDispatchModel(decision *coreauth.DispatchDecision, rout
 	}
 	// Check the current publication under the same lock as the account permissions.
 	modelRegistry := registry.GetGlobalRegistry()
-	published := copilotPublishedModel(auth.ID, route)
+	published, _ := publishedModelsForRoute(auth.ID, route)
 	if published == nil || published.SourceModelID != upstream || published.MetadataModelID != nativeID || published.ResponseModelAlias != decision.OriginalAlias {
 		return nil, nil
 	}
@@ -213,18 +214,8 @@ func (r *Runtime) copilotDispatchModel(decision *coreauth.DispatchDecision, rout
 	return info, execution
 }
 
-func copilotPublishedModel(authID, route string) *ModelInfo {
-	reg := registry.GetGlobalRegistry()
-	canonical := coreauth.CanonicalModelID(route)
-	info := reg.GetModelInfoForClient(authID, canonical)
-	if exact := strings.TrimSpace(route); info == nil && exact != canonical {
-		info = reg.GetModelInfoForClient(authID, exact)
-	}
-	return info
-}
-
-// copilotDecisionAccounts resolves each published alias against the same account's discovery.
-func (r *Runtime) copilotDecisionAccounts(route string, requireUsable bool, now time.Time) []string {
+// copilotDecisionsOnlyAccounts excludes dedicated endpoints from ordinary requests.
+func (r *Runtime) copilotDecisionsOnlyAccounts(route string) []string {
 	if r == nil || r.coreManager == nil {
 		return nil
 	}
@@ -235,20 +226,21 @@ func (r *Runtime) copilotDecisionAccounts(route string, requireUsable bool, now 
 		if snapshot.catalog == nil {
 			continue
 		}
-		info := copilotPublishedModel(id, route)
+		info, _ := publishedModelsForRoute(id, route)
 		if info == nil || info.SourceModelID != copilotauth.ModelPrefix+info.MetadataModelID || !snapshot.catalog.AdvertisesDecisions(info.MetadataModelID) {
 			continue
-		}
-		if requireUsable {
-			auth, _ := r.coreManager.GetByID(id)
-			if !copilotTokenUsable(auth, now) || snapshot.identity != copilotIdentity(auth) ||
-				snapshot.identity.base == "" || snapshot.catalog.Active(now) == nil {
-				continue
-			}
 		}
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+func (r *Runtime) copilotDecisionsGranted(auth *coreauth.Auth, info *ModelInfo, now time.Time) bool {
+	r.copilotMu.RLock()
+	defer r.copilotMu.RUnlock()
+	snapshot := r.copilotAccounts[auth.ID]
+	return copilotTokenUsable(auth, now) && snapshot.identity.base != "" && snapshot.identity == copilotIdentity(auth) &&
+		info.SourceModelID == copilotauth.ModelPrefix+info.MetadataModelID && snapshot.catalog.Active(now).AdvertisesDecisions(info.MetadataModelID)
 }
 
 // PruneCopilotModels removes expired or otherwise ineligible account models from the published registry.

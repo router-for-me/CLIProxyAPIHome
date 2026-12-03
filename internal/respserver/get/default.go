@@ -69,7 +69,8 @@ func handleDefaultModels(ctx context.Context, env dispatch.Env, jsonArg string) 
 		return dispatch.BulkString([]byte(buildErrorJSON(errReq.Error())))
 	}
 	req.Header = parseHeaders(jsonArg)
-	req.URL.RawQuery = parseQuery(jsonArg).Encode()
+	query := parseQuery(jsonArg)
+	req.URL.RawQuery = query.Encode()
 
 	authResult, authErr := env.Runtime.AuthenticateHTTPRequest(ctx, req)
 	if authErr != nil {
@@ -90,7 +91,7 @@ func handleDefaultModels(ctx context.Context, env dispatch.Env, jsonArg string) 
 	if errRoutes != nil {
 		return dispatch.BulkString([]byte(buildErrorJSON(homeerrors.MessageError)))
 	}
-	payload, errBuild := buildModelsJSON(env, policy, routes)
+	payload, errBuild := buildModelsJSON(env, policy, routes, query.Get("client_version") == "pi")
 	if errBuild != nil {
 		return dispatch.BulkString([]byte(buildErrorJSON(errBuild.Error())))
 	}

@@ -49,6 +49,7 @@ func modelInfosFromAuthMetadata(a *coreauth.Auth, key string) []*ModelInfo {
 	if items != nil && len(items) == 0 {
 		return []*ModelInfo{}
 	}
+	_, _, openAICompat := openAICompatInfoFromAuth(a)
 	var out []*ModelInfo
 	for _, item := range items {
 		if len(item) == 0 {
@@ -77,6 +78,9 @@ func modelInfosFromAuthMetadata(a *coreauth.Auth, key string) []*ModelInfo {
 		model.UserDefined = boolFromMetadataValue(item["user_defined"])
 		model.ConfigDisplayName = strings.TrimSpace(stringFromMetadataValue(item["config_display_name"]))
 		model.ForceMapping = boolFromMetadataValue(item["force_mapping"])
+		// Recompute endpoint support even when an older credential snapshot contains a declaration.
+		preset := registry.LookupStaticModelInfoByChannel(model.Name, a.Provider)
+		model.SupportsDecisions = !openAICompat && preset != nil && preset.SupportsDecisions
 		out = append(out, &model)
 	}
 	return out
@@ -145,33 +149,64 @@ func (r *Runtime) registerResolvedModelsForAuth(a *coreauth.Auth, providerKey st
 	}
 }
 
+// publishedModelsForRoute returns the preferred public route and an optional base
+// route. Dispatch can use the base when a literal suffixed alias has a different upstream.
+func publishedModelsForRoute(authID, route string) (preferred, fallback *ModelInfo) {
+	reg := registry.GetGlobalRegistry()
+	canonical := coreauth.CanonicalModelID(route)
+	base := reg.GetModelInfoForClient(authID, canonical)
+	// Namespaced sources use the base route selected by the scheduler.
+	if exact := strings.TrimSpace(route); exact != canonical && (base == nil || base.SourceModelID == "") {
+		if suffixed := reg.GetModelInfoForClient(authID, exact); suffixed != nil {
+			return suffixed, base
+		}
+	}
+	return base, nil
+}
+
+// SupportsDecisionsModel checks the credential's published route and the caller's model policy.
+func (r *Runtime) SupportsDecisionsModel(auth *coreauth.Auth, model string, policy *coreauth.ModelAccess, now time.Time) bool {
+	if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled || !policy.Allows(auth.ID, model) {
+		return false
+	}
+	info, _ := publishedModelsForRoute(auth.ID, model)
+	return info != nil && info.SupportsDecisions && (!activeCopilotAccount(auth) || r.copilotDecisionsGranted(auth, info, now))
+}
+
+func (r *Runtime) decisionsAccounts(model string, policy *coreauth.ModelAccess) []*coreauth.Auth {
+	if r == nil || r.coreManager == nil {
+		return nil
+	}
+	now := time.Now()
+	var accounts []*coreauth.Auth
+	for _, auth := range r.coreManager.List() {
+		if r.SupportsDecisionsModel(auth, model, policy, now) {
+			accounts = append(accounts, auth)
+		}
+	}
+	return accounts
+}
+
 func dispatchModelInfoForAuth(authID, upstreamModel, routeModel string) *DispatchModelInfo {
 	modelRegistry := registry.GetGlobalRegistry()
+	modelID := coreauth.CanonicalModelID(upstreamModel)
 	candidates := []string{
 		strings.TrimSpace(upstreamModel),
 		strings.TrimSpace(routeModel),
-		coreauth.CanonicalModelID(upstreamModel),
+		modelID,
 		coreauth.CanonicalModelID(routeModel),
 	}
 	seen := make(map[string]struct{}, len(candidates))
 	var selected *ModelInfo
 	// OAuth aliases can override capabilities independently of their upstream.
 	// API-key pools retain the upstream-first lookup below.
-	upstreamCanonical := coreauth.CanonicalModelID(upstreamModel)
-	baseID := coreauth.CanonicalModelID(routeModel)
-	base := modelRegistry.GetModelInfoForClient(authID, baseID)
-	route := base
-	// Namespaced sources follow the base route selected by the scheduler.
-	// Other OAuth providers can configure a literal suffixed alias independently.
-	if exact := strings.TrimSpace(routeModel); exact != baseID && (base == nil || base.SourceModelID == "") {
-		route = modelRegistry.GetModelInfoForClient(authID, exact)
-	}
-	for _, info := range []*ModelInfo{route, base} {
+	route, fallback := publishedModelsForRoute(authID, routeModel)
+	for _, info := range []*ModelInfo{route, fallback} {
 		if info == nil {
 			continue
 		}
-		if (info.SourceModelID != "" && strings.EqualFold(coreauth.CanonicalModelID(info.SourceModelID), upstreamCanonical)) ||
-			(info.MetadataModelID != "" && strings.EqualFold(coreauth.CanonicalModelID(info.MetadataModelID), upstreamCanonical)) {
+		if (info.SourceModelID != "" && strings.EqualFold(coreauth.CanonicalModelID(info.SourceModelID), modelID)) ||
+			(info.MetadataModelID != "" && strings.EqualFold(coreauth.CanonicalModelID(info.MetadataModelID), modelID)) {
 			selected = info
 			break
 		}
@@ -196,7 +231,6 @@ func dispatchModelInfoForAuth(authID, upstreamModel, routeModel string) *Dispatc
 		return nil
 	}
 
-	modelID := coreauth.CanonicalModelID(upstreamModel)
 	if modelID == "" {
 		modelID = coreauth.CanonicalModelID(selected.ID)
 	}
@@ -213,6 +247,7 @@ func newDispatchModelInfo(modelID string, selected *ModelInfo) *DispatchModelInf
 		MaxCompletionTokens:        selected.MaxCompletionTokens,
 		Thinking:                   selected.Thinking,
 		NativeCapabilities:         selected.NativeCapabilities,
+		SupportsDecisions:          selected.SupportsDecisions && (selected.SourceModelID == "" || strings.EqualFold(coreauth.CanonicalModelID(selected.SourceModelID), modelID)),
 		SupportConfigurationUpdate: selected.SupportConfigurationUpdate,
 		UserDefined:                selected.UserDefined,
 	}

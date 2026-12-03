@@ -690,6 +690,27 @@ func TestCopilotDecisionsAccountDispatch(t *testing.T) {
 		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
 	}
 
+	onlyA := coreauth.NewModelAccess([]string{"A"}, nil, nil)
+	onlyC := coreauth.NewModelAccess([]string{"C"}, nil, nil)
+	for _, tc := range []struct {
+		route  string
+		policy *coreauth.ModelAccess
+		want   bool
+	}{
+		{alias, nil, true},
+		{strings.ToUpper(alias), onlyA, true},
+		{alias + "(high)", onlyA, true},
+		{"tenant/" + alias, onlyA, false},
+		{alias, onlyC, false},
+		{alias, coreauth.NewModelAccess(nil, nil, map[string][]string{alias: {"C"}}), false},
+		{alias, coreauth.NewModelAccess(nil, []string{"other"}, nil), false},
+		{"copilot/" + chat, nil, false},
+	} {
+		if got := len(rt.decisionsAccounts(tc.route, tc.policy)) > 0; got != tc.want {
+			t.Errorf("catalog Decisions for %q = %t, want %t", tc.route, got, tc.want)
+		}
+	}
+
 	// Observe selection before the full credential is retrieved or admitted.
 	lookups := map[string]int{}
 	m.SetFullAuthResolver(&copilotLookupTestAdapter{lookup: func(_ context.Context, id string) (*coreauth.Auth, error) {
@@ -730,6 +751,9 @@ func TestCopilotDecisionsAccountDispatch(t *testing.T) {
 	}
 	const revoked = `{"id":"gpt-6-luna-decisions","supported_endpoints":[]}`
 	refresh("A", revoked)
+	if len(rt.decisionsAccounts(alias, onlyA)) != 0 || len(rt.decisionsAccounts(alias, nil)) == 0 {
+		t.Fatal("catalog did not account for revocation on one of the shared routes")
+	}
 	if got, err := pop(decisionsProtocol); err != nil || got.AuthID != "B" {
 		t.Fatalf("after revocation: %+v %v", got, err)
 	}
@@ -807,6 +831,9 @@ func TestCopilotDecisionsAndFusionSnapshotExpiry(t *testing.T) {
 		checkDispatch()
 		// synctest advances virtual time without a wall-clock sleep.
 		time.Sleep(copilotauth.CatalogMaxAge)
+		if len(rt.decisionsAccounts("copilot/"+copilotDecisionsModel, nil)) != 0 {
+			t.Fatal("catalog advertised expired Decisions permission")
+		}
 		if _, err := rt.DispatchForAPIKeyWithConcurrency(t.Context(), "copilot/"+copilotDecisionsModel, nil, "", "", nil, "", DispatchConcurrencyContext{EntryProtocol: decisionsProtocol}); err == nil {
 			t.Fatal("expired Decisions permission was dispatched")
 		}
