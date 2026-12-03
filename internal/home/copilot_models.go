@@ -116,7 +116,8 @@ func (r *Runtime) registerCopilotModelsLocked(auth *coreauth.Auth) {
 		if model == nil {
 			continue
 		}
-		if catalog.AdvertisesDecisions(model.ID) || (model.ID != copilotDecisionsModel && catalog.AllowsPublicModel(model.ID)) {
+		model.SupportsDecisions = catalog.AdvertisesDecisions(model.ID)
+		if model.SupportsDecisions || (model.ID != copilotDecisionsModel && catalog.AllowsPublicModel(model.ID)) {
 			setCopilotModelDisplayName(model, model.ID)
 			applyModelNamespace(model, copilotauth.Provider, model.ID, model.ID)
 			models = append(models, model)

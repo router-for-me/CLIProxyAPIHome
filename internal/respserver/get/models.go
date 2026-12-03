@@ -148,6 +148,8 @@ func buildModelsJSON(env dispatch.Env, policy *coreauth.ModelAccess, localRoutes
 			if toolSearch, computed := b.toolSearch[idKey]; computed {
 				model = withToolSearchCapability(model, toolSearch)
 			}
+			// Both registry models and local routes are request-owned copies.
+			model.SupportsDecisions = false
 			models = append(models, model)
 		}
 		sort.Slice(models, func(i, j int) bool {

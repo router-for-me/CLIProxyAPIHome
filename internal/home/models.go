@@ -49,6 +49,7 @@ func modelInfosFromAuthMetadata(a *coreauth.Auth, key string) []*ModelInfo {
 	if items != nil && len(items) == 0 {
 		return []*ModelInfo{}
 	}
+	_, _, openAICompat := openAICompatInfoFromAuth(a)
 	var out []*ModelInfo
 	for _, item := range items {
 		if len(item) == 0 {
@@ -77,6 +78,9 @@ func modelInfosFromAuthMetadata(a *coreauth.Auth, key string) []*ModelInfo {
 		model.UserDefined = boolFromMetadataValue(item["user_defined"])
 		model.ConfigDisplayName = strings.TrimSpace(stringFromMetadataValue(item["config_display_name"]))
 		model.ForceMapping = boolFromMetadataValue(item["force_mapping"])
+		// Recompute endpoint support even when an older credential snapshot contains a declaration.
+		preset := registry.LookupStaticModelInfoByChannel(model.Name, a.Provider)
+		model.SupportsDecisions = !openAICompat && preset != nil && preset.SupportsDecisions
 		out = append(out, &model)
 	}
 	return out

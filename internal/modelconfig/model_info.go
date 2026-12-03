@@ -39,6 +39,12 @@ func NormalizeThinkingSupport(raw *registry.ThinkingSupport) *registry.ThinkingS
 
 // ApplyConfiguredCapabilities applies explicit overrides without changing legacy defaults.
 func ApplyConfiguredCapabilities(info *registry.ModelInfo, model any) {
+	channel := info.Type
+	if channel == "openai" {
+		channel = "codex"
+	}
+	preset := registry.LookupStaticModelInfoByChannel(info.Name, channel)
+	info.SupportsDecisions = preset != nil && preset.SupportsDecisions
 	if entry, ok := model.(config.CodexModel); ok && info.Type == "openai" {
 		info.SupportConfigurationUpdate = entry.SupportConfigurationUpdate
 	}
