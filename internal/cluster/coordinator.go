@@ -268,6 +268,7 @@ func (c *Coordinator) Start(ctx context.Context) error {
 
 	heartbeatTicker := time.NewTicker(c.heartbeatInterval)
 	defer heartbeatTicker.Stop()
+	lastHeartbeat := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -279,22 +280,42 @@ func (c *Coordinator) Start(ctx context.Context) error {
 				return nil
 			}
 			incarnation, errHeartbeat := c.heartbeatHomeIncarnation(ctx)
+			if errHeartbeat == nil {
+				errHeartbeat = c.heartbeatAndElect(ctx, incarnation)
+			}
 			if errHeartbeat != nil {
-				c.setMaster(false)
 				if ctx.Err() != nil {
+					c.setMaster(false)
 					return nil
 				}
+				// Another process (for example a backup replicator) can briefly hold the
+				// SQLite write lock. Retry within half the heartbeat timeout, while the
+				// last recorded heartbeat still keeps this incarnation and its lease valid.
+				if isSQLiteLockContention(errHeartbeat) && time.Since(lastHeartbeat) < c.heartbeatTimeout/2 {
+					log.WithError(errHeartbeat).Warn("cluster heartbeat hit SQLite lock contention; retrying")
+					continue
+				}
+				c.setMaster(false)
 				return errHeartbeat
 			}
-			if errBeat := c.heartbeatAndElect(ctx, incarnation); errBeat != nil {
-				c.setMaster(false)
-				if ctx.Err() != nil {
-					return nil
-				}
-				return errBeat
-			}
+			lastHeartbeat = time.Now()
 			c.requestCPANodeSnapshotRefresh()
 		}
+	}
+}
+
+// isSQLiteLockContention reports whether err is SQLITE_BUSY or SQLITE_LOCKED, including
+// extended codes such as SQLITE_BUSY_SNAPSHOT.
+func isSQLiteLockContention(err error) bool {
+	var coded interface{ Code() int }
+	if !errors.As(err, &coded) {
+		return false
+	}
+	switch coded.Code() & 0xff {
+	case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED
+		return true
+	default:
+		return false
 	}
 }
 
