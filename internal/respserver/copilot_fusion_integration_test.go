@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,7 +55,8 @@ const (
 )
 
 type fusionUpstreamCall struct {
-	path, token, grant, body string
+	path, token, grant, body   string
+	session, interaction, task string
 }
 
 type fusionWireDispatch struct {
@@ -84,7 +86,7 @@ func (p fusionTestTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return http.DefaultTransport.RoundTrip(local)
 }
 
-func fusionTestUpstream(t *testing.T, calls chan<- fusionUpstreamCall) *httptest.Server {
+func fusionTestUpstream(t *testing.T, calls chan<- fusionUpstreamCall, pauseRetry <-chan struct{}) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -101,6 +103,8 @@ func fusionTestUpstream(t *testing.T, calls chan<- fusionUpstreamCall) *httptest
 			if token == fusionAPITokenA {
 				entries += `,{"id":"claude-opus-5","supported_endpoints":["/v1/messages"]},{"id":"gpt-5.3-codex"},
 					{"id":"gpt-6-luna","default_reasoning_effort":"high"}`
+			} else if pauseRetry != nil {
+				entries += `,{"id":"gpt-6-luna","supported_endpoints":["/responses"]}`
 			}
 			fmt.Fprintf(w, `{"data":[%s]}`, entries)
 			return
@@ -109,7 +113,11 @@ func fusionTestUpstream(t *testing.T, calls chan<- fusionUpstreamCall) *httptest
 			if token == fusionAPITokenB {
 				other = "hydrafusion-max"
 			}
-			fmt.Fprintf(w, `{"auto":{"default_tier":"unknown","tiers":[{"id":"hydrafusion","enabled":true},{"id":%q,"status":{"state":"enabled"}}]}}`, other)
+			extra := ""
+			if pauseRetry != nil && token == fusionAPITokenA {
+				extra = `,{"id":"hydrafusion-max","enabled":true}`
+			}
+			fmt.Fprintf(w, `{"auto":{"default_tier":"unknown","tiers":[{"id":"hydrafusion","enabled":true},{"id":%q,"status":{"state":"enabled"}}%s]}}`, other, extra)
 			return
 		case "/copilot_internal/user":
 			if token != "fixture-github-a" && token != "fixture-github-b" {
@@ -125,8 +133,18 @@ func fusionTestUpstream(t *testing.T, calls chan<- fusionUpstreamCall) *httptest
 			return
 		}
 		body := string(raw)
-		call := fusionUpstreamCall{r.URL.Path, token, r.Header.Get("Copilot-Session-Token"), body}
+		call := fusionUpstreamCall{
+			path: r.URL.Path, token: token, grant: r.Header.Get("Copilot-Session-Token"), body: body,
+			session: r.Header.Get("X-Client-Session-Id"), interaction: r.Header.Get("X-Interaction-Id"), task: r.Header.Get("X-Agent-Task-Id"),
+		}
 		calls <- call
+		if pauseRetry != nil && strings.Contains(body, "duplicate-result") {
+			select {
+			case <-pauseRetry:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if r.Method != http.MethodPost || (token != fusionAPITokenA && token != fusionAPITokenB) {
 			t.Errorf("unexpected inference method or credential")
 		}
@@ -148,7 +166,7 @@ func fusionTestUpstream(t *testing.T, calls chan<- fusionUpstreamCall) *httptest
 			pattern := "solo"
 			steps := `[{"role":"generation","model_id":"phase-draft"}]`
 			switch prompt {
-			case "three phases", "reuse inventory result":
+			case "three phases", "reuse inventory result", "cross cascade":
 				pattern = "cascade"
 				steps = `[{"role":"draft","model_id":"phase-draft"},{"role":"escalation","model_id":"phase-review"},{"role":"repair","model_id":"phase-final"}]`
 			case "keep draft", "judge exhausted":
@@ -156,11 +174,35 @@ func fusionTestUpstream(t *testing.T, calls chan<- fusionUpstreamCall) *httptest
 				steps = `[{"role":"draft","model_id":"phase-draft"},{"role":"critic","model_id":"phase-review"},{"role":"revision","model_id":"phase-final"}]`
 			case "start a tool", "start a reference", "follow previous":
 				steps = `[{"role":"generation","model_id":"tools-native"}]`
+			case "cross cold startup", "cross previous", "cross item reference", "cross parallel retry", "cross after stop":
+				steps = `[{"role":"generation","model_id":"gpt-6-luna"}]`
 			}
-			w.Header().Set("Copilot-Session-Token", "fixture-plan")
-			fmt.Fprintf(w, `{"plan_version":"2","fusion_mode":%q,"fusion_pattern":%q,"session":{"token":"fixture-plan","expires_at":%d},"steps":%s}`, mode, pattern, time.Now().Add(time.Hour).Unix(), steps)
+			grant := "fixture-plan"
+			if strings.HasPrefix(prompt, "cross ") {
+				grant += "-" + strings.ReplaceAll(prompt, " ", "-")
+			}
+			w.Header().Set("Copilot-Session-Token", grant)
+			fmt.Fprintf(w, `{"plan_version":"2","fusion_mode":%q,"fusion_pattern":%q,"session":{"token":%q,"expires_at":%d},"steps":%s}`, mode, pattern, grant, time.Now().Add(time.Hour).Unix(), steps)
 		case "/chat/completions":
 			text := model + " answer"
+			if strings.Contains(body, "cross cascade") {
+				const tool = `{"id":"chat_cascade","object":"chat.completion","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":%q,"tool_calls":[{"type":"function","id":%q,"function":{"name":"lookup","arguments":%q}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`
+				switch model {
+				case "phase-draft":
+					if !gjson.Get(body, `messages.#(role=="tool")`).Exists() {
+						fmt.Fprintf(w, tool, model, "private draft text", "draft-cross-call", `{"query":"draft"}`)
+						return
+					}
+					if !strings.Contains(body, "private draft text") {
+						t.Error("resumed draft did not receive its private replay")
+					}
+				case "phase-final":
+					if !gjson.Get(body, `messages.#(tool_call_id=="repair-cross-call")`).Exists() {
+						fmt.Fprintf(w, tool, model, "", "repair-cross-call", `{"query":"repair"}`)
+						return
+					}
+				}
+			}
 			if strings.Contains(body, "reuse inventory result") {
 				id := ""
 				switch model {
@@ -197,6 +239,8 @@ func fusionTestUpstream(t *testing.T, calls chan<- fusionUpstreamCall) *httptest
 		case "/responses":
 			id, output := "resp_finished", `[{"id":"msg_finished","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"responses answer","annotations":[]}]}]`
 			switch {
+			case pauseRetry != nil && model == "gpt-6-luna" && !strings.Contains(body, "function_call_output"):
+				id, output = "resp_cross_tools", `[{"type":"function_call","id":"fc_cross_a","call_id":"call-cross-a","name":"lookup","arguments":"{}","status":"completed"},{"type":"function_call","id":"fc_cross_b","call_id":"call-cross-b","name":"lookup","arguments":"{\"second\":true}","status":"completed"}]`
 			case model == "tools-native" && strings.Contains(body, "follow previous"):
 				if !strings.Contains(body, "start a reference") {
 					t.Error("previous_response_id did not replay the original input")
@@ -209,6 +253,12 @@ func fusionTestUpstream(t *testing.T, calls chan<- fusionUpstreamCall) *httptest
 			reply := fmt.Sprintf(`{"id":%q,"model":%q,"object":"response","status":"completed","output":%s,"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}`, id, model, output)
 			if gjson.Get(body, "stream").Bool() {
 				w.Header().Set("Content-Type", "text/event-stream")
+				if id == "resp_cross_tools" {
+					for i, item := range gjson.Parse(output).Array() {
+						fmt.Fprintf(w, "data: {\"type\":\"response.output_item.added\",\"output_index\":%d,\"item\":%s}\n\n", i, item.Raw)
+						fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"output_index\":%d,\"item\":%s}\n\n", i, item.Raw)
+					}
+				}
 				fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":%s}\n\n", reply)
 			} else {
 				fmt.Fprint(w, reply)
@@ -260,10 +310,26 @@ func fusionTestTLS(t *testing.T) (tls.Certificate, *x509.CertPool, string, strin
 	return pair, roots, certFile, keyFile
 }
 
-func TestCopilotFusionHomeHTTP(t *testing.T) {
+type fusionHomeFixture struct {
+	pair          tls.Certificate
+	cpaConfig     cpacfg.Config
+	upstream      *url.URL
+	upstreamCalls chan fusionUpstreamCall
+	dispatches    chan fusionWireDispatch
+	usageByCPA    chan string
+	repo          *cluster.Repository
+	runtime       *home.Runtime
+	userID        uint
+	accountIDs    map[string]string
+	handlers      *dispatch.Registry
+	failFusionKV  *atomic.Bool
+}
+
+func newFusionHomeFixture(t *testing.T, pauseRetry <-chan struct{}) fusionHomeFixture {
+	t.Helper()
 	ctx := t.Context()
 	upstreamCalls := make(chan fusionUpstreamCall, 64)
-	upstream := fusionTestUpstream(t, upstreamCalls)
+	upstream := fusionTestUpstream(t, upstreamCalls, pauseRetry)
 	t.Cleanup(upstream.Close)
 	upstreamURL, errURL := url.Parse(upstream.URL)
 	if errURL != nil {
@@ -280,7 +346,7 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 		}
 		catalogs[key] = path
 	}
-	if errConfig := repo.ReplaceConfigSnapshot(ctx, map[string]any{
+	snapshot := map[string]any{
 		"models": catalogs, "request-retry": 0,
 		"remote-management": map[string]any{"disable-control-panel": true},
 		"oauth-model-alias": map[string]any{"copilot": []map[string]any{
@@ -291,7 +357,14 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 			{"name": fusionMax, "alias": fusionLiteralMax, "fork": true},
 			{"name": fusionHigh, "alias": "legacy-fusion", "fork": true},
 		}},
-	}); errConfig != nil {
+	}
+	if pauseRetry != nil {
+		snapshot["payload"] = map[string]any{"filter": []map[string]any{{
+			"models": []map[string]any{{"name": "gpt-6-luna", "headers": map[string]string{"X-Client-Session-ID": "previous"}}},
+			"params": []string{"input.0"},
+		}}}
+	}
+	if errConfig := repo.ReplaceConfigSnapshot(ctx, snapshot); errConfig != nil {
 		t.Fatal(errConfig)
 	}
 	cfg, _, errConfig := repo.LoadConfigAsRuntimeConfig(ctx)
@@ -356,6 +429,9 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 			tier = fusionMax
 		}
 		awaitFusionFixture(t, func() bool { return registry.GetGlobalRegistry().ClientSupportsModel(authID, tier) }, "Home model discovery")
+		if pauseRetry != nil {
+			awaitFusionFixture(t, func() bool { return registry.GetGlobalRegistry().ClientSupportsModel(authID, fusionMax) }, "Home Fusion Max discovery")
+		}
 	}
 
 	pair, roots, certFile, keyFile := fusionTestTLS(t)
@@ -388,6 +464,17 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 	usageByCPA := make(chan string, 64)
 	realHandlers := server.registry
 	server.registry = buildRegistry()
+	failFusionKV := new(atomic.Bool)
+	if pauseRetry != nil {
+		if errHandler := server.registry.SetDirectDefault("GET", func(ctx context.Context, env dispatch.Env, args []string) dispatch.Reply {
+			if len(args) == 2 && strings.HasPrefix(args[1], "copilot:fusion:") && failFusionKV.Load() {
+				return dispatch.Err("fixture KV temporarily unavailable")
+			}
+			return realHandlers.Execute(ctx, env, args)
+		}); errHandler != nil {
+			t.Fatal(errHandler)
+		}
+	}
 	if errHandler := server.registry.RegisterDynamic("RPOP", "auth", func(ctx context.Context, env dispatch.Env, args []string) dispatch.Reply {
 		reply := realHandlers.Execute(ctx, env, args)
 		dispatches <- fusionWireDispatch{args[1], string(reply.BulkString)}
@@ -432,6 +519,20 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 		}
 	}()
 
+	cpaConfig := cpacfg.Config{Host: "127.0.0.1", Models: cpacfg.ModelCatalogs{Catalog: catalogs["catalog"], CodexCatalog: catalogs["codex-catalog"], DevinCatalog: catalogs["devin-catalog"]}}
+	cpaConfig.Home.Host, cpaConfig.Home.Port, cpaConfig.Home.Enabled = "127.0.0.1", homePort, true
+	cpaConfig.Home.DisableClusterDiscovery = true
+	cpaConfig.Home.TLS.Enable, cpaConfig.Home.TLS.CACert = true, certFile
+	cpaConfig.Home.TLS.ClientCert, cpaConfig.Home.TLS.ClientKey = certFile, keyFile
+	return fusionHomeFixture{
+		pair: pair, cpaConfig: cpaConfig, upstream: upstreamURL, upstreamCalls: upstreamCalls, dispatches: dispatches,
+		usageByCPA: usageByCPA, repo: repo, runtime: rt, userID: user.ID, accountIDs: accountIDs, handlers: realHandlers,
+		failFusionKV: failFusionKV,
+	}
+}
+
+func fusionCPAPort(t *testing.T) int {
+	t.Helper()
 	reserved, errReserve := net.Listen("tcp", "127.0.0.1:0")
 	if errReserve != nil {
 		t.Fatal(errReserve)
@@ -440,17 +541,24 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 	if errClose := reserved.Close(); errClose != nil {
 		t.Fatal(errClose)
 	}
-	cpaConfig := &cpacfg.Config{Host: "127.0.0.1", Port: cpaPort, Models: cpacfg.ModelCatalogs{Catalog: catalogs["catalog"], CodexCatalog: catalogs["codex-catalog"], DevinCatalog: catalogs["devin-catalog"]}}
-	cpaConfig.Home.Host, cpaConfig.Home.Port, cpaConfig.Home.Enabled = "127.0.0.1", homePort, true
-	cpaConfig.Home.DisableClusterDiscovery = true
-	cpaConfig.Home.TLS.Enable, cpaConfig.Home.TLS.CACert = true, certFile
-	cpaConfig.Home.TLS.ClientCert, cpaConfig.Home.TLS.ClientKey = certFile, keyFile
+	return cpaPort
+}
+
+func TestCopilotFusionHomeHTTP(t *testing.T) {
+	ctx := t.Context()
+	fixture := newFusionHomeFixture(t, nil)
+	repo, rt, userID := fixture.repo, fixture.runtime, fixture.userID
+	dispatches, upstreamCalls, usageByCPA := fixture.dispatches, fixture.upstreamCalls, fixture.usageByCPA
+	accountIDs, realHandlers := fixture.accountIDs, fixture.handlers
+	cpaConfig := fixture.cpaConfig
+	cpaPort := fusionCPAPort(t)
+	cpaConfig.Port = cpaPort
 	cpaManager := cpaauth.NewManager(nil, nil, nil)
-	cpa, errBuild := cliproxy.NewBuilder().WithConfig(cpaConfig).WithConfigPath(filepath.Join(t.TempDir(), "cpa.yaml")).WithCoreAuthManager(cpaManager).Build()
+	cpa, errBuild := cliproxy.NewBuilder().WithConfig(&cpaConfig).WithConfigPath(filepath.Join(t.TempDir(), "cpa.yaml")).WithCoreAuthManager(cpaManager).Build()
 	if errBuild != nil {
 		t.Fatal(errBuild)
 	}
-	cpaManager.SetRoundTripperProvider(fusionCPATransport{transport})
+	cpaManager.SetRoundTripperProvider(fusionCPATransport{fusionTestTransport{fixture.upstream}})
 	cpaCtx, cancelCPA := context.WithCancel(ctx)
 	cpaDone := make(chan error, 1)
 	go func() { cpaDone <- cpa.Run(cpaCtx) }()
@@ -642,7 +750,7 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 		}
 		readCharges := func() cluster.BillingChargeResult {
 			t.Helper()
-			charges, errCharges := repo.ListBillingCharges(ctx, cluster.BillingChargeQuery{UserID: &user.ID, Limit: 64})
+			charges, errCharges := repo.ListBillingCharges(ctx, cluster.BillingChargeQuery{UserID: &userID, Limit: 64})
 			if errCharges != nil {
 				t.Fatal(errCharges)
 			}
@@ -686,7 +794,7 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 		if found != 3 {
 			t.Fatalf("matched %d phase charges", found)
 		}
-		usageEnv := dispatch.Env{Runtime: rt, NodeID: pair.Leaf.Subject.CommonName, ClientIP: "127.0.0.1",
+		usageEnv := dispatch.Env{Runtime: rt, NodeID: fixture.pair.Leaf.Subject.CommonName, ClientIP: "127.0.0.1",
 			ConnectionLifetime: cluster.ConnectionLifetime{Controlled: true}}
 		for _, payload := range phases {
 			reply := realHandlers.Execute(ctx, usageEnv, []string{"LPUSH", "usage", payload})
@@ -697,7 +805,7 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 		if after := readCharges(); after.Total != charges.Total {
 			t.Fatalf("redelivery made %d new charges", after.Total-charges.Total)
 		}
-		creditsAfter, errAfter := repo.GetUser(ctx, user.ID)
+		creditsAfter, errAfter := repo.GetUser(ctx, userID)
 		if errAfter != nil {
 			t.Fatal(errAfter)
 		}
@@ -726,7 +834,7 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 				t.Errorf("weighted compensation for additional=%t, pending=%t", additional, pending)
 			}
 		}
-		creditsReplayed, errReplay := repo.GetUser(ctx, user.ID)
+		creditsReplayed, errReplay := repo.GetUser(ctx, userID)
 		if errReplay != nil {
 			t.Fatal(errReplay)
 		}
