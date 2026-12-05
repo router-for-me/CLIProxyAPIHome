@@ -114,3 +114,90 @@ func TestGetStaticModelDefinitionsNamespacesCopilotAndDevin(t *testing.T) {
 		t.Fatal("expected a native Claude catalog ID")
 	}
 }
+
+func TestGetStaticModelDefinitionsIncludesDynamicCandidates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler := NewHandler(nil, nil, "", 0)
+	engine := gin.New()
+	engine.GET("/v8/management/routing/model-definitions/:channel", handler.GetStaticModelDefinitions)
+
+	modelRegistry := registry.GetGlobalRegistry()
+	const (
+		agAuthID      = "issue-8839-home-ag"
+		claudeAuthID  = "issue-8839-home-claude-apikey"
+		copilotAuthID = "issue-8839-home-copilot"
+	)
+	t.Cleanup(func() {
+		modelRegistry.UnregisterClient(agAuthID)
+		modelRegistry.UnregisterClient(claudeAuthID)
+		modelRegistry.UnregisterClient(copilotAuthID)
+	})
+
+	fetch := func(channel string) map[string]registry.ModelInfo {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v8/management/routing/model-definitions/"+channel, nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", channel, recorder.Code, recorder.Body.String())
+		}
+		var body struct {
+			Models []registry.ModelInfo `json:"models"`
+		}
+		if errDecode := json.Unmarshal(recorder.Body.Bytes(), &body); errDecode != nil {
+			t.Fatalf("decode %s: %v", channel, errDecode)
+		}
+		byID := make(map[string]registry.ModelInfo, len(body.Models))
+		for _, m := range body.Models {
+			if _, dup := byID[m.ID]; dup {
+				t.Fatalf("channel %s returned duplicate model ID %q", channel, m.ID)
+			}
+			byID[m.ID] = m
+		}
+		return byID
+	}
+
+	// Active Antigravity credential with dynamically discovered models (even when routed list is empty via wildcard exclusion).
+	modelRegistry.RegisterClientWithCandidates(agAuthID, "antigravity", nil, []*registry.ModelInfo{
+		{ID: "gemini-4-hydrogen-xhigh", DisplayName: "Upstream Override Should Not Clobber Static"},
+		{ID: "gemini-4-hydrogen-low", DisplayName: "Gemini 4 Hydrogen (Low)", Type: "antigravity", OwnedBy: "antigravity"},
+		{ID: "gemini-4-hydrogen-sonar", DisplayName: "Gemini 4 Hydrogen Sonar", Type: "antigravity", OwnedBy: "antigravity"},
+	})
+
+	agModels := fetch("antigravity")
+	for _, id := range []string{"gemini-4-hydrogen-low", "gemini-4-hydrogen-sonar"} {
+		info, ok := agModels[id]
+		if !ok {
+			t.Fatalf("antigravity model-definitions missing dynamic candidate %q", id)
+		}
+		if len(info.Providers) != 1 || info.Providers[0] != "antigravity" {
+			t.Fatalf("dynamic candidate %q providers = %v, want [antigravity]", id, info.Providers)
+		}
+	}
+	if got := agModels["gemini-4-hydrogen-xhigh"].DisplayName; got != "Gemini 4 Hydrogen" {
+		t.Fatalf("static display_name clobbered: got %q, want %q", got, "Gemini 4 Hydrogen")
+	}
+
+	// Non-Antigravity channels must not mix per-credential API-key aliases or unpruned Copilot snapshots into static definitions.
+	modelRegistry.RegisterClientWithCandidates(claudeAuthID, "claude", nil, []*registry.ModelInfo{
+		{ID: "private-apikey-alias", DisplayName: "Private API Key Alias"},
+	})
+	claudeModels := fetch("claude")
+	if _, exists := claudeModels["private-apikey-alias"]; exists {
+		t.Fatal("claude model-definitions unexpectedly exposed per-credential candidate private-apikey-alias")
+	}
+
+	modelRegistry.RegisterClientWithCandidates(copilotAuthID, "copilot", nil, []*registry.ModelInfo{
+		{ID: "copilot/expired-fusion-tier", DisplayName: "Expired Fusion Tier"},
+	})
+	copilotModels := fetch("copilot")
+	if _, exists := copilotModels["copilot/expired-fusion-tier"]; exists {
+		t.Fatal("copilot model-definitions unexpectedly exposed unpruned candidate copilot/expired-fusion-tier")
+	}
+
+	// Unregistering cleans up dynamic candidates.
+	modelRegistry.UnregisterClient(agAuthID)
+	agAfterUnreg := fetch("antigravity")
+	if _, exists := agAfterUnreg["gemini-4-hydrogen-low"]; exists {
+		t.Fatal("antigravity model-definitions retained candidate after UnregisterClient")
+	}
+}

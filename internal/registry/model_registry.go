@@ -129,6 +129,11 @@ type ModelRegistration struct {
 	SuspendedClients map[string]string
 }
 
+type clientModelCandidateEntry struct {
+	provider string
+	models   []*ModelInfo
+}
+
 // ModelRegistry manages the global registry of available models
 type ModelRegistry struct {
 	// models maps model ID to registration information
@@ -142,7 +147,7 @@ type ModelRegistry struct {
 	clientModelInfos map[string]map[string]*ModelInfo
 	// clientModelCandidates holds IDs before exclusions, OAuth aliases, and prefixes.
 	// These definitions are for management only, never for routing or dispatch.
-	clientModelCandidates map[string][]*ModelInfo
+	clientModelCandidates map[string]clientModelCandidateEntry
 	// clientProviders maps client ID to its provider identifier
 	clientProviders map[string]string
 	// mutex ensures thread-safe access to the registry
@@ -218,22 +223,31 @@ func (r *ModelRegistry) registerClient(clientID, clientProvider string, models, 
 			return
 		}
 		if r.clientModelCandidates == nil {
-			r.clientModelCandidates = make(map[string][]*ModelInfo)
+			r.clientModelCandidates = make(map[string]clientModelCandidateEntry)
 		}
 		copied := make([]*ModelInfo, 0, len(candidates))
 		seen := make(map[string]struct{}, len(candidates))
 		for _, model := range candidates {
-			if model == nil || strings.TrimSpace(model.ID) == "" {
+			if model == nil {
 				continue
 			}
-			key := strings.ToLower(model.ID)
+			id := strings.TrimSpace(model.ID)
+			if id == "" {
+				continue
+			}
+			key := strings.ToLower(id)
 			if _, exists := seen[key]; exists {
 				continue
 			}
 			seen[key] = struct{}{}
-			copied = append(copied, cloneModelInfo(model))
+			cloned := cloneModelInfo(model)
+			cloned.ID = id
+			copied = append(copied, cloned)
 		}
-		r.clientModelCandidates[clientID] = copied
+		r.clientModelCandidates[clientID] = clientModelCandidateEntry{
+			provider: strings.ToLower(strings.TrimSpace(clientProvider)),
+			models:   copied,
+		}
 	}()
 
 	provider := strings.ToLower(clientProvider)
@@ -675,15 +689,64 @@ func (r *ModelRegistry) LocalExecutorRouteOwners(requested string) map[string][]
 func (r *ModelRegistry) GetModelCandidatesForClient(clientID string) []*ModelInfo {
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
-	models, exists := r.clientModelCandidates[clientID]
+	entry, exists := r.clientModelCandidates[clientID]
 	if !exists {
 		return nil
 	}
-	copied := make([]*ModelInfo, 0, len(models))
-	for _, model := range models {
+	copied := make([]*ModelInfo, 0, len(entry.models))
+	for _, model := range entry.models {
 		copied = append(copied, cloneModelInfo(model))
 	}
 	return copied
+}
+
+// GetModelCandidatesByProvider returns deduplicated pre-exclusion native model
+// candidates recorded across active clients for the given provider, sorted by ID.
+func (r *ModelRegistry) GetModelCandidatesByProvider(provider string) []*ModelInfo {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "" {
+		return nil
+	}
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	if len(r.clientModelCandidates) == 0 {
+		return nil
+	}
+	merged := make(map[string]*ModelInfo)
+	for _, clientID := range slices.Sorted(maps.Keys(r.clientModelCandidates)) {
+		entry := r.clientModelCandidates[clientID]
+		if entry.provider != provider {
+			continue
+		}
+		for _, model := range entry.models {
+			if model == nil {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(model.ID))
+			if key == "" {
+				continue
+			}
+			if _, exists := merged[key]; !exists {
+				merged[key] = cloneModelInfo(model)
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	result := make([]*ModelInfo, 0, len(merged))
+	for _, model := range merged {
+		result = append(result, model)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		li := strings.ToLower(result[i].ID)
+		lj := strings.ToLower(result[j].ID)
+		if li != lj {
+			return li < lj
+		}
+		return result[i].ID < result[j].ID
+	})
+	return result
 }
 
 // SetModelQuotaExceeded marks a model as quota exceeded for a specific client

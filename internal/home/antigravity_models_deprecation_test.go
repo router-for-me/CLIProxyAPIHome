@@ -108,6 +108,47 @@ func TestAntigravityOrchestratorRequiresBusinessAndExactCatalogID(t *testing.T) 
 	}
 }
 
+func TestAntigravityDeprecatedCandidatesSurviveExclusion(t *testing.T) {
+	hints, ok := parseAntigravityModelCapabilityHints([]byte(`{
+		"models": {
+			"gemini-4-hydrogen-high": {"model":"MODEL_PLACEHOLDER_M401","description":"Catalog target"}
+		},
+		"deprecatedModelIds": {
+			"gemini-3.8-flash": {"newModelId":"gemini-4-hydrogen-high"}
+		}
+	}`))
+	if !ok {
+		t.Fatal("invalid fixture catalog")
+	}
+	for _, excludedPattern := range []string{"gemini-3.8-flash", "gemini-4-hydrogen-high"} {
+		t.Run("exclude_"+excludedPattern, func(t *testing.T) {
+			cfg := &config.Config{
+				OAuthExcludedModels: map[string][]string{
+					"antigravity": {excludedPattern},
+				},
+			}
+			rt := &Runtime{cfg: cfg}
+			auth := &coreauth.Auth{ID: "ag-dep-excl", Provider: "antigravity", Status: coreauth.StatusActive}
+			models, candidates := rt.antigravityModelsAndCandidatesForHintsWithConfig(auth, hints, cfg)
+			for _, m := range models {
+				if m.ID == "gemini-3.8-flash" {
+					t.Fatalf("excluded deprecated alias unexpectedly present in routable models: %+v", models)
+				}
+			}
+			foundCandidate := false
+			for _, c := range candidates {
+				if c.ID == "gemini-3.8-flash" {
+					foundCandidate = true
+					break
+				}
+			}
+			if !foundCandidate {
+				t.Fatalf("deprecated alias gemini-3.8-flash missing from pre-exclusion candidates: %+v", candidates)
+			}
+		})
+	}
+}
+
 func TestAntigravityModelEnumPublicationIncludesAuthorizedCatalogCapabilities(t *testing.T) {
 	resetAntigravityCapabilityCache()
 	t.Cleanup(resetAntigravityCapabilityCache)

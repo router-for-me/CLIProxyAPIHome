@@ -2589,6 +2589,16 @@ func cloneAntigravityModelInfo(src *ModelInfo) *ModelInfo {
 	return &cp
 }
 
+func cloneAntigravityModelInfos(models []*ModelInfo) []*ModelInfo {
+	out := make([]*ModelInfo, 0, len(models))
+	for _, model := range models {
+		if cloned := cloneAntigravityModelInfo(model); cloned != nil {
+			out = append(out, cloned)
+		}
+	}
+	return out
+}
+
 func setAntigravityModelWebSearch(model *ModelInfo, enabled bool) {
 	if model == nil || !enabled {
 		return
@@ -2710,6 +2720,7 @@ func (r *Runtime) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 	business := isAntigravityBusinessAuth(auth)
 	staticModels := registry.GetAntigravityModels()
 	baseModels := staticModels
+	var candidateModels []*ModelInfo
 	if hints.ModelIDs != nil {
 		baseModels = filterAntigravityModels(staticModels, hints)
 		baseModels = slices.DeleteFunc(baseModels, func(model *ModelInfo) bool {
@@ -2717,11 +2728,18 @@ func (r *Runtime) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 			return isAntigravityBusinessModel(id) && (!business || hints.catalogModels[id] == nil)
 		})
 		baseModels = appendDistinctModels(baseModels, hints.publicCatalogModels(business))
+		candidateModels = cloneAntigravityModelInfos(baseModels)
+		candidateModels = synthesizeAntigravityDeprecatedModelInfos(candidateModels, staticModels, hints, nil, business)
 		baseModels = synthesizeAntigravityDeprecatedModelInfos(baseModels, staticModels, hints, excluded, business)
+	} else {
+		candidateModels = cloneAntigravityModelInfos(baseModels)
 	}
 	baseModels = applyAntigravityFetchedModelCapabilities(baseModels, hints)
 	baseModels = appendDistinctModels(baseModels, r.pluginModelsForProvider("antigravity"))
-	models, candidates := applyOAuthModelConfig(cfg, "antigravity", authKind, baseModels, excluded)
+	models, _ := applyOAuthModelConfig(cfg, "antigravity", authKind, baseModels, excluded)
+	candidateModels = applyAntigravityFetchedModelCapabilities(candidateModels, hints)
+	candidateModels = appendDistinctModels(candidateModels, r.pluginModelsForProvider("antigravity"))
+	_, candidates := applyOAuthModelConfig(cfg, "antigravity", authKind, candidateModels, nil)
 	var prefix string
 	if auth != nil {
 		prefix = auth.Prefix

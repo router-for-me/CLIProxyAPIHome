@@ -166,7 +166,11 @@ func (h *Handler) GetStaticModelDefinitions(c *gin.Context) {
 
 	normalizedChannel := strings.ToLower(channel)
 	models := registry.GetStaticModelDefinitionsByChannel(normalizedChannel)
-	if models == nil {
+	var candidates []*registry.ModelInfo
+	if normalizedChannel == "antigravity" {
+		candidates = registry.GetGlobalRegistry().GetModelCandidatesByProvider("antigravity")
+	}
+	if models == nil && len(candidates) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "unknown channel", "channel": channel})
 		return
 	}
@@ -175,11 +179,50 @@ func (h *Handler) GetStaticModelDefinitions(c *gin.Context) {
 			model.ID = catalogRouteModelID(normalizedChannel, model.ID)
 		}
 	}
+	if len(candidates) > 0 {
+		models = mergeModelDefinitionCandidates("antigravity", models, candidates)
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"channel": normalizedChannel,
 		"models":  models,
 	})
+}
+
+func mergeModelDefinitionCandidates(provider string, base, candidates []*registry.ModelInfo) []*registry.ModelInfo {
+	if len(candidates) == 0 {
+		return base
+	}
+	seen := make(map[string]struct{}, len(base)+len(candidates))
+	for _, model := range base {
+		if model == nil {
+			continue
+		}
+		if key := strings.ToLower(strings.TrimSpace(model.ID)); key != "" {
+			seen[key] = struct{}{}
+		}
+	}
+	merged := append([]*registry.ModelInfo(nil), base...)
+	for _, candidate := range candidates {
+		if candidate == nil {
+			continue
+		}
+		id := strings.TrimSpace(candidate.ID)
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		candidate.ID = id
+		if len(candidate.Providers) == 0 && provider != "" {
+			candidate.Providers = []string{provider}
+		}
+		merged = append(merged, candidate)
+	}
+	return merged
 }
 
 func catalogRouteModelID(channel, id string) string {
