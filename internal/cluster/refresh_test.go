@@ -389,6 +389,68 @@ func TestRefreshControllerMasterFailureFailsClosedWhenIndexSyncFails(t *testing.
 	requireDisabledRefreshAuth(t, inMemory)
 }
 
+func TestAutomaticRefreshRechecksSuspensionAndRevocationInStorage(t *testing.T) {
+	for _, revoked := range []bool{false, true} {
+		name := "TOS suspension"
+		if revoked {
+			name = "explicit revocation"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			repo := newRefreshTestRepository(t)
+			auth := newInvalidGrantRefreshAuth("antigravity-stale-refresh")
+			auth.Metadata["expired"] = time.Unix(1, 0).UTC().Format(time.RFC3339)
+			if _, errUpsert := repo.UpsertAuth(ctx, auth, "register"); errUpsert != nil {
+				t.Fatal(errUpsert)
+			}
+			cfg := &config.Config{Antigravity: config.AntigravityConfig{SkipRefreshOnTOSViolation: true}}
+			runtime, errRuntime := home.NewRuntime(cfg)
+			if errRuntime != nil {
+				t.Fatal(errRuntime)
+			}
+			t.Cleanup(runtime.Stop)
+			runtime.SetClusterAdapter(NewRuntimeAdapter(repo, ""))
+			transport := &refreshTestRoundTripper{body: `{"error":"invalid_grant"}`}
+			core := runtime.CoreManager()
+			core.SetRoundTripperProvider(refreshTestRoundTripperProvider{rt: transport})
+			if _, errRegister := core.Register(coreauth.WithSkipPersist(ctx), auth.Clone()); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			if !core.ShouldRefreshCredential(auth, time.Now().UTC()) {
+				t.Fatal("fixture must have a due refresh before the database update")
+			}
+			if _, _, changed, errMutate := repo.MutateAuth(ctx, auth.ID, "pause", func(latest *coreauth.Auth) bool {
+				if revoked {
+					coreauth.ApplyRefreshFailureState(latest, &coreauth.Error{Code: "refresh_token_revoked", HTTPStatus: http.StatusUnauthorized}, time.Now().UTC())
+				} else {
+					latest.Status = coreauth.StatusError
+					latest.Metadata["disabled_reason"] = "TOS_VIOLATION"
+				}
+				return true
+			}); errMutate != nil || !changed {
+				t.Fatalf("failed to persist pause: changed=%v err=%v", changed, errMutate)
+			}
+			controller := NewRefreshController(nil, runtime, repo, nil)
+			_, errRefresh := controller.refreshLocal(ctx, auth.ID, coreauth.AccessTokenSHA256(auth), true)
+			if revoked {
+				requireTerminalRefreshError(t, errRefresh)
+			} else if errRefresh != nil {
+				t.Fatal(errRefresh)
+			}
+			if transport.calls != 0 {
+				t.Fatalf("blocked automatic refresh called upstream %d times", transport.calls)
+			}
+			latest, _, errLoad := repo.GetAuth(ctx, auth.ID)
+			if errLoad != nil {
+				t.Fatal(errLoad)
+			}
+			if latest.Attributes[refreshLeaseAttribute] != "" || !latest.NextRefreshAfter.IsZero() || core.ShouldRefreshCredential(latest, time.Now().UTC()) {
+				t.Fatalf("paused credential acquired a refresh lease or remained eligible: %s", latest.Status)
+			}
+		})
+	}
+}
+
 func TestRefreshControllerMasterInvalidGrantPersistsDisabledAuth(t *testing.T) {
 	const authID = "antigravity-master"
 	const responseBody = `{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`

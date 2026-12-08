@@ -134,6 +134,7 @@ var downstreamExcludedConfigKeys = []string{
 	"openai-compatibility",
 	"vertex-api-key",
 	"oauth-model-alias",
+	"home-copilot-decisions",
 }
 
 // sanitizeConfigYAMLForDownstream sanitizes a config yaml for downstream.
@@ -188,6 +189,7 @@ func sanitizeConfigYAMLForDownstream(payload []byte, continuity ...bool) ([]byte
 	if len(exclusions) == 0 {
 		delete(normalized, exclusionsKey)
 	}
+	normalized["home-decisions"] = true
 	// Advertise the optional read-only scheduler RPC separately from user config.
 	normalized["home-scheduler-protocol"] = 0
 	if len(continuity) > 0 && continuity[0] {

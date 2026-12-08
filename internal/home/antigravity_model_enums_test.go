@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 type antigravityEnumTestAdapter struct {
 	*fakeAntigravityClusterAdapter
 	kvStore
+	kvMu         sync.Mutex
 	key          string
 	raw          []byte
 	writes       int
@@ -35,8 +37,10 @@ type antigravityEnumTestAdapter struct {
 }
 
 func (a *antigravityEnumTestAdapter) KVGet(_ context.Context, key string) ([]byte, bool, error) {
+	a.kvMu.Lock()
+	defer a.kvMu.Unlock()
 	a.readAttempts++
-	return a.raw, key == a.key, nil
+	return bytes.Clone(a.raw), key == a.key, nil
 }
 
 func (a *antigravityEnumTestAdapter) KVIncrBy(_ context.Context, _ string, delta int64) (int64, error) {
@@ -47,6 +51,8 @@ func (a *antigravityEnumTestAdapter) KVIncrBy(_ context.Context, _ string, delta
 }
 
 func (a *antigravityEnumTestAdapter) KVExpire(_ context.Context, key string, ttl time.Duration) (bool, error) {
+	a.kvMu.Lock()
+	defer a.kvMu.Unlock()
 	if key != a.key || ttl != antigravityModelEnumTTL {
 		return false, nil
 	}
@@ -55,6 +61,8 @@ func (a *antigravityEnumTestAdapter) KVExpire(_ context.Context, key string, ttl
 }
 
 func (a *antigravityEnumTestAdapter) KVCompareAndSwap(_ context.Context, key string, previous []byte, found bool, raw []byte, ttl time.Duration) (bool, error) {
+	a.kvMu.Lock()
+	defer a.kvMu.Unlock()
 	if a.failWrite {
 		return false, fmt.Errorf("snapshot write unavailable")
 	}
@@ -68,7 +76,7 @@ func (a *antigravityEnumTestAdapter) KVCompareAndSwap(_ context.Context, key str
 	if ttl != antigravityModelEnumTTL {
 		return false, fmt.Errorf("unexpected enum snapshot TTL: %v", ttl)
 	}
-	a.key, a.raw = key, raw
+	a.key, a.raw = key, bytes.Clone(raw)
 	a.writes++
 	return true, nil
 }
@@ -102,7 +110,8 @@ func TestAntigravityModelEnumPublicationRecoversOnScan(t *testing.T) {
 			t.Cleanup(srv.Close)
 			const id = "enum-publication-recovery"
 			full := &coreauth.Auth{ID: id, Provider: "antigravity", Status: coreauth.StatusActive, CreatedAt: time.Unix(100, 0),
-				Metadata: map[string]any{"access_token": "access", "refresh_token": "grant", "base_url": srv.URL}}
+				Attributes: map[string]string{"base_url": srv.URL},
+				Metadata:   map[string]any{"access_token": "access", "refresh_token": "grant"}}
 			minimal := full.Clone()
 			minimal.RuntimeProjection = true
 			delete(minimal.Metadata, "access_token")
@@ -236,8 +245,9 @@ func TestAntigravityModelEnumsFromRefresh(t *testing.T) {
 	t.Cleanup(srv.Close)
 	const id = "antigravity-model-enums-home"
 	full := &coreauth.Auth{ID: id, Index: id, Provider: "antigravity", Status: coreauth.StatusActive,
-		CreatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		Metadata:  map[string]any{"access_token": "access-value", "refresh_token": "refresh-value", "project_id": "project", "base_url": srv.URL}}
+		CreatedAt:  time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Attributes: map[string]string{"base_url": srv.URL},
+		Metadata:   map[string]any{"access_token": "access-value", "refresh_token": "refresh-value", "project_id": "project"}}
 	minimal := full.Clone()
 	minimal.RuntimeProjection = true
 	delete(minimal.Metadata, "access_token")

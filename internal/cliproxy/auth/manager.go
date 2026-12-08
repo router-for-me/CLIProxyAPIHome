@@ -7,13 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -238,11 +242,24 @@ func (m *Manager) SetConfig(cfg *internalconfig.Config) {
 		cfg = &internalconfig.Config{}
 	}
 	m.mu.Lock()
+	previousCfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
 	m.runtimeConfig.Store(cfg)
-	if m.refreshLoop != nil {
-		m.refreshLoop.resizeWorkers(m.refreshWorkers())
+	loop := m.refreshLoop
+	var rescheduleIDs []string
+	if loop != nil {
+		loop.resizeWorkers(m.refreshWorkers())
+		if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) {
+			for id, auth := range m.auths {
+				if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+					rescheduleIDs = append(rescheduleIDs, id)
+				}
+			}
+		}
 	}
 	m.mu.Unlock()
+	for _, id := range rescheduleIDs {
+		loop.queueReschedule(id)
+	}
 	if m.scheduler != nil {
 		m.scheduler.resetModelShards()
 	}
@@ -383,10 +400,315 @@ func (m *Manager) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
+// PublishIfRegistrationCurrent runs publish under the per-auth update lock only
+// when the auth record still exists and matches predicate.
+func (m *Manager) PublishIfRegistrationCurrent(id string, matches func(current *Auth) bool, publish func() bool) bool {
+	if m == nil || publish == nil {
+		return false
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	unlockUpdate := m.updateLocks.lock(id)
+	defer unlockUpdate()
+	m.mu.RLock()
+	current, exists := m.auths[id]
+	if current != nil {
+		current = current.Clone()
+	}
+	m.mu.RUnlock()
+	if !exists || current == nil || (matches != nil && !matches(current)) {
+		return false
+	}
+	return publish()
+}
+
 // Update updates the value.
 func (m *Manager) Update(ctx context.Context, auth *Auth) (*Auth, error) {
 	updated, _, errUpdate := m.updateWithAcceptance(ctx, auth)
 	return updated, errUpdate
+}
+
+// MutateByID atomically reads, validates/mutates, persists, and commits the auth
+// record for id under the per-auth update lock so concurrent updates cannot
+// interleave between the guard check and persistence. The mutate callback
+// receives a clone of the current auth record and returns (changed, err);
+// returning changed=false or a non-nil error leaves storage and memory untouched.
+func (m *Manager) MutateByID(ctx context.Context, id string, mutate func(current *Auth) (bool, error)) (*Auth, bool, error) {
+	if m == nil {
+		return nil, false, fmt.Errorf("auth manager: nil manager")
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, false, fmt.Errorf("auth manager: missing auth id")
+	}
+	if mutate == nil {
+		return nil, false, fmt.Errorf("auth manager: nil mutate callback")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unlockUpdate := m.updateLocks.lock(id)
+	defer unlockUpdate()
+
+	m.mu.RLock()
+	current, ok := m.auths[id]
+	if !ok || current == nil {
+		m.mu.RUnlock()
+		return nil, false, fmt.Errorf("auth manager: auth not found")
+	}
+	candidate := current.Clone()
+	if current.Attributes != nil && len(current.Attributes) == 0 {
+		candidate.Attributes = make(map[string]string)
+	}
+	clonedMetadata, errClone := deepCloneMetadataMap(current.Metadata)
+	currentID := current.ID
+	m.mu.RUnlock()
+	if errClone != nil {
+		return nil, false, fmt.Errorf("auth manager: clone metadata: %w", errClone)
+	}
+	candidate.Metadata = clonedMetadata
+
+	changed, errMutate := mutate(candidate)
+	if errMutate != nil {
+		return nil, false, errMutate
+	}
+	if !changed {
+		m.mu.RLock()
+		var snapshot *Auth
+		if latest := m.auths[id]; latest != nil {
+			snapshot = latest.Clone()
+		}
+		m.mu.RUnlock()
+		return snapshot, false, nil
+	}
+	candidate.ID = currentID
+	return m.applyUpdateLocked(ctx, candidate)
+}
+
+var metadataCloneTimeType = reflect.TypeOf(time.Time{})
+
+type metadataCloneVisitKey struct {
+	ptr    uintptr
+	typ    reflect.Type
+	length int
+}
+
+func deepCloneMetadataMap(in map[string]any) (map[string]any, error) {
+	if in == nil {
+		return nil, nil
+	}
+	out := make(map[string]any, len(in))
+	for key, value := range in {
+		cloned, errClone := deepCloneAny(value)
+		if errClone != nil {
+			return nil, fmt.Errorf("key %q: %w", key, errClone)
+		}
+		out[key] = cloned
+	}
+	return out, nil
+}
+
+func deepCloneAny(value any) (any, error) {
+	if value == nil {
+		return nil, nil
+	}
+	switch typed := value.(type) {
+	case string, bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64, complex64, complex128,
+		time.Time, json.Number:
+		return value, nil
+	case map[string]any:
+		return deepCloneMetadataMap(typed)
+	case []any:
+		if typed == nil {
+			return []any(nil), nil
+		}
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			cloned, errClone := deepCloneAny(item)
+			if errClone != nil {
+				return nil, fmt.Errorf("index %d: %w", i, errClone)
+			}
+			out[i] = cloned
+		}
+		return out, nil
+	case map[string]string:
+		return maps.Clone(typed), nil
+	case map[string]bool:
+		return maps.Clone(typed), nil
+	case []string:
+		return slices.Clone(typed), nil
+	case []byte:
+		return slices.Clone(typed), nil
+	default:
+		cloned, errClone := deepCloneReflectValue(reflect.ValueOf(value), nil)
+		if errClone != nil {
+			return nil, errClone
+		}
+		return cloned.Interface(), nil
+	}
+}
+
+func isImmutableReflectType(t reflect.Type) bool {
+	if t == nil || t == metadataCloneTimeType {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Complex64, reflect.Complex128,
+		reflect.String:
+		return true
+	case reflect.Array:
+		return isImmutableReflectType(t.Elem())
+	case reflect.Struct:
+		for i := 0; i < t.NumField(); i++ {
+			if !isImmutableReflectType(t.Field(i).Type) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func deepCloneReflectValue(rv reflect.Value, seen map[metadataCloneVisitKey]reflect.Value) (reflect.Value, error) {
+	if !rv.IsValid() {
+		return rv, nil
+	}
+	switch rv.Kind() {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Complex64, reflect.Complex128,
+		reflect.String:
+		return rv, nil
+	case reflect.Interface:
+		if rv.IsNil() {
+			return rv, nil
+		}
+		clonedElem, errClone := deepCloneReflectValue(rv.Elem(), seen)
+		if errClone != nil {
+			return reflect.Value{}, errClone
+		}
+		out := reflect.New(rv.Type()).Elem()
+		if clonedElem.IsValid() {
+			out.Set(clonedElem)
+		}
+		return out, nil
+	case reflect.Map:
+		if rv.IsNil() {
+			return rv, nil
+		}
+		if rv.Len() == 0 {
+			return reflect.MakeMap(rv.Type()), nil
+		}
+		key := metadataCloneVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if seen == nil {
+			seen = make(map[metadataCloneVisitKey]reflect.Value)
+		} else if existing, ok := seen[key]; ok {
+			return existing, nil
+		}
+		out := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		seen[key] = out
+		iter := rv.MapRange()
+		for iter.Next() {
+			clonedKey, errKey := deepCloneReflectValue(iter.Key(), seen)
+			if errKey != nil {
+				return reflect.Value{}, errKey
+			}
+			clonedVal, errVal := deepCloneReflectValue(iter.Value(), seen)
+			if errVal != nil {
+				return reflect.Value{}, errVal
+			}
+			out.SetMapIndex(clonedKey, clonedVal)
+		}
+		return out, nil
+	case reflect.Slice:
+		if rv.IsNil() {
+			return rv, nil
+		}
+		if rv.Len() == 0 {
+			return reflect.MakeSlice(rv.Type(), 0, 0), nil
+		}
+		key := metadataCloneVisitKey{ptr: rv.Pointer(), typ: rv.Type(), length: rv.Len()}
+		if seen == nil {
+			seen = make(map[metadataCloneVisitKey]reflect.Value)
+		} else if existing, ok := seen[key]; ok {
+			return existing, nil
+		}
+		out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		seen[key] = out
+		for i := 0; i < rv.Len(); i++ {
+			clonedElem, errElem := deepCloneReflectValue(rv.Index(i), seen)
+			if errElem != nil {
+				return reflect.Value{}, errElem
+			}
+			out.Index(i).Set(clonedElem)
+		}
+		return out, nil
+	case reflect.Array:
+		out := reflect.New(rv.Type()).Elem()
+		for i := 0; i < rv.Len(); i++ {
+			clonedElem, errElem := deepCloneReflectValue(rv.Index(i), seen)
+			if errElem != nil {
+				return reflect.Value{}, errElem
+			}
+			out.Index(i).Set(clonedElem)
+		}
+		return out, nil
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return rv, nil
+		}
+		key := metadataCloneVisitKey{ptr: rv.Pointer(), typ: reflect.PointerTo(rv.Type().Elem())}
+		if seen == nil {
+			seen = make(map[metadataCloneVisitKey]reflect.Value)
+		} else if existing, ok := seen[key]; ok {
+			return existing.Convert(rv.Type()), nil
+		}
+		clonedPtr := reflect.New(rv.Type().Elem())
+		seen[key] = clonedPtr
+		clonedElem, errClone := deepCloneReflectValue(rv.Elem(), seen)
+		if errClone != nil {
+			return reflect.Value{}, errClone
+		}
+		clonedPtr.Elem().Set(clonedElem)
+		return clonedPtr.Convert(rv.Type()), nil
+	case reflect.Struct:
+		if rv.Type() == metadataCloneTimeType {
+			return rv, nil
+		}
+		out := reflect.New(rv.Type()).Elem()
+		out.Set(rv)
+		for i := 0; i < rv.NumField(); i++ {
+			field := out.Field(i)
+			if field.CanSet() {
+				clonedField, errField := deepCloneReflectValue(rv.Field(i), seen)
+				if errField != nil {
+					return reflect.Value{}, errField
+				}
+				field.Set(clonedField)
+				continue
+			}
+			fieldSpec := rv.Type().Field(i)
+			if !isImmutableReflectType(fieldSpec.Type) {
+				return reflect.Value{}, fmt.Errorf("cannot deep-clone struct %s with unexported mutable field %s (%s)", rv.Type(), fieldSpec.Name, fieldSpec.Type)
+			}
+		}
+		return out, nil
+	default:
+		// Reject reflect.Chan, reflect.Func, reflect.UnsafePointer, and any other unsupported kinds.
+		return reflect.Value{}, fmt.Errorf("cannot deep-clone unsupported type %s (%s)", rv.Type(), rv.Kind())
+	}
 }
 
 func (m *Manager) updateWithAcceptance(ctx context.Context, auth *Auth) (*Auth, bool, error) {
@@ -402,7 +724,10 @@ func (m *Manager) updateWithAcceptance(ctx context.Context, auth *Auth) (*Auth, 
 	}
 	unlockUpdate := m.updateLocks.lock(auth.ID)
 	defer unlockUpdate()
+	return m.applyUpdateLocked(ctx, auth)
+}
 
+func (m *Manager) applyUpdateLocked(ctx context.Context, auth *Auth) (*Auth, bool, error) {
 	now := time.Now().UTC()
 
 	m.mu.Lock()
@@ -950,6 +1275,14 @@ func (m *Manager) List() []*Auth {
 	return out
 }
 
+// CredentialEnabled checks routing eligibility without copying the credential.
+func (m *Manager) CredentialEnabled(id string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	a := m.auths[id]
+	return a != nil && !a.Disabled && a.Status != StatusDisabled
+}
+
 // ListByProvider returns snapshots only for credentials from the specified provider.
 func (m *Manager) ListByProvider(provider string) []*Auth {
 	if m == nil {
@@ -1472,7 +1805,6 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		selector := m.selector
 		affinity, _ := selector.(*SessionAffinitySelector)
 		pluginScheduler := m.pluginScheduler
-		var concurrencyBlocked map[string]struct{}
 		// Match CPA eligibility before priority scoping, independently of plugin accounting.
 		weighted := isWeightedSelector(selector)
 		trackPinnedAccounting := pinnedAuthID != "" && allowPinnedAccounting && weighted
@@ -1548,12 +1880,6 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 				continue
 			}
 			if concurrencyCandidateExcluded(opts, candidate.ID, dispatchCandidate.upstreamKey) {
-				if affinity != nil && affinity.rebindOn == "never" && pinnedAllowed {
-					if concurrencyBlocked == nil {
-						concurrencyBlocked = make(map[string]struct{})
-					}
-					concurrencyBlocked[candidate.ID] = struct{}{}
-				}
 				continue
 			}
 			// Pinning restricts selection, not the eligible pool used for accounting.
@@ -1569,12 +1895,12 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		m.mu.RUnlock()
 
 		if len(availableAuths) == 0 {
-			if len(concurrencyBlocked) > 0 {
-				bound, errBinding := affinity.activeNeverBinding(ctx, opts, selectionArgForSelector(selector, routeModel))
+			if affinity != nil && affinity.rebindOn == "never" {
+				bound, errBinding := affinity.activeNeverBinding(ctx, opts, selectionArgForSelector(selector, routeModel), requestedProviders...)
 				if errBinding != nil {
 					return nil, errBinding
 				}
-				if _, blocked := concurrencyBlocked[bound]; blocked {
+				if bound != "" {
 					return nil, sessionAuthUnavailableError(bound)
 				}
 			}
@@ -1582,11 +1908,12 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 			return nil, m.finalizeDispatchUnavailableError(errUnavailable, normalizedProviders, routeModel, opts, excludedAuthIDs, tried, nil, defaultRequestRetry)
 		}
 
+		selectorBaseCtx := context.WithValue(ctx, sessionAffinityRequestedProvidersKey{}, requestedProviders)
 		var auth *Auth
 		var pluginExcluded map[string]struct{}
 		var delegated bool
 		if pluginScheduler != nil {
-			pluginAuth, excluded, delegateBuiltin, errPluginPick := m.pickViaPluginScheduler(ctx, pluginScheduler, providerForSelector, normalizedProviders, routeModel, opts, tried, availableAuths, affinity)
+			pluginAuth, excluded, delegateBuiltin, errPluginPick := m.pickViaPluginScheduler(selectorBaseCtx, pluginScheduler, providerForSelector, normalizedProviders, routeModel, opts, tried, availableAuths, affinity)
 			if errPluginPick != nil {
 				return nil, errPluginPick
 			}
@@ -1602,7 +1929,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 					availableAuths = positiveWeightAuths(availableAuths)
 				}
 				if len(availableAuths) == 0 {
-					bound, errBinding := affinity.activeNeverBinding(ctx, opts, selectionArgForSelector(selector, routeModel))
+					bound, errBinding := affinity.activeNeverBinding(ctx, opts, selectionArgForSelector(selector, routeModel), requestedProviders...)
 					if errBinding != nil {
 						return nil, errBinding
 					}
@@ -1627,7 +1954,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 				}
 			}
 			if auth == nil {
-				selectorCtx := ctx
+				selectorCtx := selectorBaseCtx
 				if transientAuthIDs != nil {
 					selectorCtx = context.WithValue(selectorCtx, sessionAffinityTransientAuthIDsKey{}, transientAuthIDs)
 				}
@@ -1928,7 +2255,7 @@ func (m *Manager) executionModelCandidates(auth *Auth, routeModel string) []stri
 // shouldRefresh reports whether should refresh.
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	// Resolve credential context before calling upstream OAuth services.
-	if authRefreshDisabled(a) {
+	if authRefreshDisabled(a) || m.shouldSkipAntigravityTOSRefresh(a) {
 		return false
 	}
 	if !a.NextRefreshAfter.IsZero() && now.Before(a.NextRefreshAfter) {
@@ -2004,6 +2331,176 @@ func (m *Manager) ShouldRefreshCredential(auth *Auth, now time.Time) bool {
 // authRefreshDisabled reports whether auth should be absent from auto-refresh scheduling.
 func authRefreshDisabled(auth *Auth) bool {
 	return auth == nil || auth.Disabled || auth.Status == StatusDisabled
+}
+
+func skipAntigravityTOSRefreshEnabled(cfg *internalconfig.Config) bool {
+	return cfg != nil && cfg.Antigravity.SkipRefreshOnTOSViolation
+}
+
+func (m *Manager) skipAntigravityTOSRefresh() bool {
+	if m == nil {
+		return false
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return skipAntigravityTOSRefreshEnabled(cfg)
+}
+
+const (
+	antigravityTOSDisabledReasonKey = "disabled_reason"
+	antigravityTOSDisabledReason    = "TOS_VIOLATION"
+	antigravityTOSViolationMetaKey  = "tos_violation"
+	antigravityTOSAppealURLMetaKey  = "tos_appeal_url"
+	antigravityTOSAppealTextMetaKey = "tos_appeal_url_text"
+)
+
+func metaBoolValue(meta map[string]any, key string) bool {
+	if meta == nil {
+		return false
+	}
+	switch value := meta[key].(type) {
+	case bool:
+		return value
+	case string:
+		return strings.EqualFold(strings.TrimSpace(value), "true")
+	default:
+		return false
+	}
+}
+
+// isStructuredAntigravityTOSPayload reports whether raw contains a structured
+// Google RPC 403 PERMISSION_DENIED error (HTTP 403 or gRPC code 7) carrying
+// a google.rpc.ErrorInfo detail with reason=TOS_VIOLATION. Non-403 HTTP
+// statuses and unstructured text mentioning "TOS_VIOLATION" return false.
+func isStructuredAntigravityTOSPayload(httpStatus int, raw string) bool {
+	if httpStatus != 0 && httpStatus != http.StatusForbidden {
+		return false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if idx := strings.IndexAny(trimmed, "{["); idx > 0 {
+		trimmed = strings.TrimSpace(trimmed[idx:])
+	}
+	if !ojson.Valid(trimmed) {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		first := ojson.Get(trimmed, "0")
+		if !first.Exists() || !first.IsObject() || first.Raw == "" {
+			return false
+		}
+		trimmed = first.Raw
+	}
+	errObj := ojson.Get(trimmed, "error")
+	if !errObj.Exists() || !errObj.IsObject() {
+		return false
+	}
+	codeRes := errObj.Get("code")
+	if !codeRes.Exists() || codeRes.Type != ojson.Number {
+		return false
+	}
+	rpcCode := int(codeRes.Int())
+	if (rpcCode != http.StatusForbidden && rpcCode != 7) || float64(rpcCode) != codeRes.Float() {
+		return false
+	}
+	statusRes := errObj.Get("status")
+	if !statusRes.Exists() || statusRes.Type != ojson.String {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(statusRes.String()), "PERMISSION_DENIED") {
+		return false
+	}
+	details := errObj.Get("details")
+	if !details.Exists() || !details.IsArray() {
+		return false
+	}
+	matched := false
+	details.ForEach(func(_, detail ojson.Result) bool {
+		if !detail.IsObject() {
+			return true
+		}
+		if strings.TrimSpace(detail.Get("@type").String()) != "type.googleapis.com/google.rpc.ErrorInfo" {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), antigravityTOSDisabledReason) {
+			matched = true
+			return false
+		}
+		return true
+	})
+	return matched
+}
+
+// HasAntigravityTOSViolation reports whether an Antigravity credential is
+// currently suspended or in error due to 403 TOS_VIOLATION. Classification
+// relies strictly on explicit persisted metadata, canonical tos_violation
+// error/status markers, or a structured Google RPC 403 PERMISSION_DENIED
+// ErrorInfo payload with reason=TOS_VIOLATION.
+func HasAntigravityTOSViolation(auth *Auth) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		return false
+	}
+	isDisabled := auth.Disabled || auth.Status == StatusDisabled
+	if !isDisabled && auth.Status == StatusActive {
+		return false
+	}
+	if strings.EqualFold(metaStringValue(auth.Metadata, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) ||
+		metaBoolValue(auth.Metadata, antigravityTOSViolationMetaKey) {
+		return true
+	}
+	if isDisabled {
+		if metaStringValue(auth.Metadata, antigravityTOSAppealURLMetaKey) != "" || metaStringValue(auth.Metadata, antigravityTOSAppealTextMetaKey) != "" {
+			return true
+		}
+	}
+	lastErrHTTPStatus := 0
+	if auth.LastError != nil {
+		lastErrHTTPStatus = auth.LastError.HTTPStatus
+		if strings.EqualFold(strings.TrimSpace(auth.LastError.Code), "tos_violation") && (lastErrHTTPStatus == 0 || lastErrHTTPStatus == http.StatusForbidden) {
+			return true
+		}
+		if isStructuredAntigravityTOSPayload(lastErrHTTPStatus, auth.LastError.Message) {
+			return true
+		}
+	}
+	statusMsg := strings.TrimSpace(auth.StatusMessage)
+	if strings.EqualFold(statusMsg, "tos_violation") && (lastErrHTTPStatus == 0 || lastErrHTTPStatus == http.StatusForbidden) {
+		return true
+	}
+	if isStructuredAntigravityTOSPayload(lastErrHTTPStatus, statusMsg) {
+		return true
+	}
+	return false
+}
+
+func hasAntigravityTOSViolation(auth *Auth) bool {
+	return HasAntigravityTOSViolation(auth)
+}
+
+func clearTOSViolationMetadata(auth *Auth) bool {
+	if auth == nil || auth.Metadata == nil {
+		return false
+	}
+	changed := false
+	if strings.EqualFold(metaStringValue(auth.Metadata, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) {
+		delete(auth.Metadata, antigravityTOSDisabledReasonKey)
+		changed = true
+	}
+	for _, key := range []string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey} {
+		if _, exists := auth.Metadata[key]; exists {
+			delete(auth.Metadata, key)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (m *Manager) shouldSkipAntigravityTOSRefresh(auth *Auth) bool {
+	if !m.skipAntigravityTOSRefresh() {
+		return false
+	}
+	return hasAntigravityTOSViolation(auth)
 }
 
 // ApplyRefreshFailureState backs off credential acquisition after a transient
@@ -2361,12 +2858,44 @@ func copyUpstreamResponse(target *Error, errRefresh error) bool {
 // isTerminalRefreshAuthError reports whether retrying the same refresh token
 // cannot restore the credential. Generic HTTP 401 responses are not enough:
 // proxies and provider edges can return them for transient failures.
+func hasNonTerminalRefreshHTTPStatus(err error) bool {
+	if err == nil {
+		return false
+	}
+	if scErr, okSC := err.(interface{ StatusCode() int }); okSC {
+		if sc := scErr.StatusCode(); sc == http.StatusRequestTimeout || sc == http.StatusTooManyRequests {
+			return true
+		}
+	}
+	if single, okSingle := err.(interface{ Unwrap() error }); okSingle {
+		if hasNonTerminalRefreshHTTPStatus(single.Unwrap()) {
+			return true
+		}
+	}
+	if multi, okMulti := err.(interface{ Unwrap() []error }); okMulti {
+		for _, child := range multi.Unwrap() {
+			if hasNonTerminalRefreshHTTPStatus(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isTerminalRefreshAuthError(errRefresh error) bool {
 	if errRefresh == nil || errors.Is(errRefresh, context.Canceled) || errors.Is(errRefresh, context.DeadlineExceeded) {
 		return false
 	}
+	// Hub 2.36.0 protection: HTTP 408 Request Timeout and HTTP 429 Too Many Requests
+	// must never classify as terminal credential revocation regardless of body text.
+	if hasNonTerminalRefreshHTTPStatus(errRefresh) {
+		return false
+	}
 	var authErr *Error
 	if errors.As(errRefresh, &authErr) && authErr != nil {
+		if authErr.HTTPStatus == http.StatusRequestTimeout || authErr.HTTPStatus == http.StatusTooManyRequests {
+			return false
+		}
 		switch strings.ToLower(strings.TrimSpace(authErr.Code)) {
 		case refreshAuthErrorCode:
 			return strings.EqualFold(strings.TrimSpace(authErr.Message), refreshAuthErrorMsg)
@@ -2383,6 +2912,11 @@ func isTerminalRefreshAuthError(errRefresh error) bool {
 	}
 	var upstream oauthResponseDiagnostics
 	if errors.As(errRefresh, &upstream) && upstream != nil {
+		if scErr, okSC := upstream.(interface{ StatusCode() int }); okSC {
+			if sc := scErr.StatusCode(); sc == http.StatusRequestTimeout || sc == http.StatusTooManyRequests {
+				return false
+			}
+		}
 		code := strings.ToLower(strings.TrimSpace(upstream.OAuthError()))
 		if code == "" {
 			code = strings.ToLower(strings.TrimSpace(upstream.Code()))

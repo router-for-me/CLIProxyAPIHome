@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
@@ -1386,5 +1389,682 @@ func TestRefreshNowObservedReturnsUnsupportedRefreshWhenStoreRejectsUpdateWithEx
 	var authErr *Error
 	if !errors.As(errRefresh, &authErr) || authErr == nil || authErr.Code != refreshUnsupportedCode {
 		t.Fatalf("RefreshNowObserved() error = %#v, want code %q", errRefresh, refreshUnsupportedCode)
+	}
+}
+
+type blockingNonVersionedUpdateStore struct {
+	mu        sync.Mutex
+	persisted *Auth
+	saved     []*Auth
+	onSave    func(ctx context.Context, auth *Auth)
+}
+
+func (s *blockingNonVersionedUpdateStore) List(context.Context) ([]*Auth, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.persisted == nil {
+		return nil, nil
+	}
+	return []*Auth{s.persisted.Clone()}, nil
+}
+
+func (s *blockingNonVersionedUpdateStore) Save(ctx context.Context, auth *Auth) (string, error) {
+	s.mu.Lock()
+	hook := s.onSave
+	s.mu.Unlock()
+	if hook != nil {
+		hook(ctx, auth.Clone())
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cloned := auth.Clone()
+	s.persisted = cloned
+	s.saved = append(s.saved, cloned)
+	return auth.ID, nil
+}
+
+func (s *blockingNonVersionedUpdateStore) Delete(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.persisted != nil && s.persisted.ID == id {
+		s.persisted = nil
+	}
+	return nil
+}
+
+func (s *blockingNonVersionedUpdateStore) snapshot() (*Auth, []*Auth) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*Auth, len(s.saved))
+	for i, item := range s.saved {
+		out[i] = item.Clone()
+	}
+	return s.persisted.Clone(), out
+}
+
+func waitForUpdateLockRefs(t *testing.T, m *Manager, id string, want int) {
+	t.Helper()
+	ctx := t.Context()
+	for {
+		m.updateLocks.mu.Lock()
+		refs := 0
+		if entry := m.updateLocks.entries[id]; entry != nil {
+			refs = entry.refs
+		}
+		m.updateLocks.mu.Unlock()
+		if refs >= want {
+			return
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("timed out waiting for updateLocks[%q].refs >= %d (got %d)", id, want, refs)
+		}
+		runtime.Gosched()
+	}
+}
+
+func TestManagerMutateByIDAtomicWithConcurrentUnversionedUpdate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("concurrent_unversioned_update_blocks_mutate_and_guard_aborts", func(t *testing.T) {
+		const authID = "mutate-by-id-unversioned-abort"
+		v1 := &Auth{
+			ID:       authID,
+			Index:    authID,
+			Provider: "antigravity",
+			Status:   StatusActive,
+			Metadata: map[string]any{"ver": "v1"},
+		}
+		v3 := v1.Clone()
+		v3.Metadata["ver"] = "v3"
+
+		v3SaveStarted := make(chan struct{})
+		releaseV3Save := make(chan struct{})
+		var startOnce sync.Once
+		var releaseOnce sync.Once
+		unblockV3 := func() { releaseOnce.Do(func() { close(releaseV3Save) }) }
+		t.Cleanup(unblockV3)
+
+		store := &blockingNonVersionedUpdateStore{
+			persisted: v1.Clone(),
+			onSave: func(ctx context.Context, auth *Auth) {
+				if auth != nil && auth.Metadata["ver"] == "v3" {
+					startOnce.Do(func() { close(v3SaveStarted) })
+					select {
+					case <-releaseV3Save:
+					case <-ctx.Done():
+					}
+				}
+			},
+		}
+		manager := NewManager(store, nil, nil)
+		if _, errReg := manager.Register(WithSkipPersist(t.Context()), v1.Clone()); errReg != nil {
+			t.Fatalf("Register() error = %v", errReg)
+		}
+
+		updateErrCh := make(chan error, 1)
+		go func() {
+			_, errUpd := manager.Update(t.Context(), v3.Clone())
+			updateErrCh <- errUpd
+		}()
+
+		<-v3SaveStarted
+
+		var seenVer string
+		mutateDone := make(chan struct{})
+		var mutateChanged bool
+		var mutateErr error
+		go func() {
+			defer close(mutateDone)
+			_, mutateChanged, mutateErr = manager.MutateByID(t.Context(), authID, func(current *Auth) (bool, error) {
+				seenVer, _ = current.Metadata["ver"].(string)
+				if seenVer != "v1" {
+					return false, nil
+				}
+				current.Metadata["ver"] = "v2-stripped"
+				return true, nil
+			})
+		}()
+
+		waitForUpdateLockRefs(t, manager, authID, 2)
+		unblockV3()
+
+		if errUpd := <-updateErrCh; errUpd != nil {
+			t.Fatalf("Update(v3) error = %v", errUpd)
+		}
+		<-mutateDone
+		if mutateErr != nil {
+			t.Fatalf("MutateByID() error = %v", mutateErr)
+		}
+		if mutateChanged {
+			t.Fatal("MutateByID() changed = true, want false after observing concurrent v3")
+		}
+		if seenVer != "v3" {
+			t.Fatalf("MutateByID() observed ver = %q, want %q", seenVer, "v3")
+		}
+
+		persisted, saved := store.snapshot()
+		if len(saved) != 1 || persisted == nil || persisted.Metadata["ver"] != "v3" || persisted.StateVersion != 0 {
+			t.Fatalf("store snapshot = (%#v, %d saves), want 1 save holding unversioned v3", persisted, len(saved))
+		}
+		got, ok := manager.GetByID(authID)
+		if !ok || got == nil || got.Metadata["ver"] != "v3" || got.StateVersion != 0 {
+			t.Fatalf("GetByID() = (%#v, %v), want unversioned v3", got, ok)
+		}
+	})
+
+	t.Run("concurrent_unversioned_update_waits_for_in_flight_mutate", func(t *testing.T) {
+		const authID = "mutate-by-id-unversioned-serialize"
+		v1 := &Auth{
+			ID:       authID,
+			Index:    authID,
+			Provider: "antigravity",
+			Status:   StatusActive,
+			Metadata: map[string]any{"ver": "v1"},
+		}
+		v3 := v1.Clone()
+		v3.Metadata["ver"] = "v3"
+
+		store := &blockingNonVersionedUpdateStore{persisted: v1.Clone()}
+		manager := NewManager(store, nil, nil)
+		if _, errReg := manager.Register(WithSkipPersist(t.Context()), v1.Clone()); errReg != nil {
+			t.Fatalf("Register() error = %v", errReg)
+		}
+
+		mutateEntered := make(chan struct{})
+		releaseMutate := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockMutate := func() { releaseOnce.Do(func() { close(releaseMutate) }) }
+		t.Cleanup(unblockMutate)
+
+		mutateErrCh := make(chan error, 1)
+		go func() {
+			_, _, errMutate := manager.MutateByID(t.Context(), authID, func(current *Auth) (bool, error) {
+				close(mutateEntered)
+				select {
+				case <-releaseMutate:
+				case <-t.Context().Done():
+					return false, t.Context().Err()
+				}
+				current.Metadata["ver"] = "v2-stripped"
+				return true, nil
+			})
+			mutateErrCh <- errMutate
+		}()
+
+		<-mutateEntered
+
+		updateErrCh := make(chan error, 1)
+		go func() {
+			_, errUpd := manager.Update(t.Context(), v3.Clone())
+			updateErrCh <- errUpd
+		}()
+
+		waitForUpdateLockRefs(t, manager, authID, 2)
+		unblockMutate()
+
+		if errMutate := <-mutateErrCh; errMutate != nil {
+			t.Fatalf("MutateByID() error = %v", errMutate)
+		}
+		if errUpd := <-updateErrCh; errUpd != nil {
+			t.Fatalf("Update(v3) error = %v", errUpd)
+		}
+
+		persisted, saved := store.snapshot()
+		if len(saved) != 2 || saved[0].Metadata["ver"] != "v2-stripped" || saved[1].Metadata["ver"] != "v3" {
+			t.Fatalf("unexpected save order: len=%d saved=%#v, want [v2-stripped, v3]", len(saved), saved)
+		}
+		if persisted == nil || persisted.Metadata["ver"] != "v3" || persisted.StateVersion != 0 {
+			t.Fatalf("persisted = %#v, want unversioned v3", persisted)
+		}
+		got, ok := manager.GetByID(authID)
+		if !ok || got == nil || got.Metadata["ver"] != "v3" || got.StateVersion != 0 {
+			t.Fatalf("GetByID() = (%#v, %v), want unversioned v3", got, ok)
+		}
+	})
+}
+
+type failingSaveNonVersionedStore struct {
+	*blockingNonVersionedUpdateStore
+	saveErr error
+}
+
+func (s *failingSaveNonVersionedStore) Save(ctx context.Context, auth *Auth) (string, error) {
+	if s.saveErr != nil {
+		return "", s.saveErr
+	}
+	return s.blockingNonVersionedUpdateStore.Save(ctx, auth)
+}
+
+func TestManagerMutateByIDDeepClonesMetadataOnAbort(t *testing.T) {
+	t.Parallel()
+
+	type Limit *int
+	type immutableStamp struct {
+		createdAt time.Time
+		code      [2]int
+	}
+	type nestedMeta struct {
+		Tier       string
+		Tags       []string
+		Extra      map[string]any
+		unexported int
+		stamp      immutableStamp
+	}
+
+	seedTime := time.Date(2026, time.November, 30, 10, 0, 0, 0, time.UTC)
+
+	newSeedAuth := func(id string) *Auth {
+		limitVal := 10
+		timeCopy := seedTime
+		return &Auth{
+			ID:         id,
+			Index:      id,
+			Provider:   "antigravity",
+			Status:     StatusActive,
+			Attributes: map[string]string{},
+			Metadata: map[string]any{
+				"top": "orig-top",
+				"hints": map[string]any{
+					"tier": "g1-v1-tier",
+					"flags": map[string]any{
+						"jetski": true,
+					},
+					"models": []any{
+						"gemini-3-flash",
+						map[string]any{"id": "nested-model"},
+					},
+				},
+				"models": []map[string]string{
+					{"id": "gemini-3-flash", "tier": "g1-v1"},
+				},
+				"model_array": [2]map[string]string{
+					{"id": "arr-0"},
+					{"id": "arr-1"},
+				},
+				"ptr_meta": &nestedMeta{
+					Tier:       "ptr-v1",
+					Tags:       []string{"p1", "p2"},
+					Extra:      map[string]any{"nil_val": nil, "nested": "orig"},
+					unexported: 7,
+					stamp:      immutableStamp{createdAt: seedTime, code: [2]int{3, 4}},
+				},
+				"limit":          Limit(&limitVal),
+				"updated_at":     seedTime,
+				"updated_at_ptr": &timeCopy,
+				"tags":           []string{"alpha", "beta"},
+				"string_map":     map[string]string{"k": "orig-v"},
+				"bool_map":       map[string]bool{"enabled": true},
+				"int_slice":      []int{1, 2},
+				"empty_map":      map[string]any{},
+			},
+		}
+	}
+
+	mutateNested := func(working *Auth) {
+		working.Attributes["injected_attr"] = "mutated"
+		working.Metadata["top"] = "corrupted-top"
+		working.Metadata["extra"] = "injected"
+
+		hints := working.Metadata["hints"].(map[string]any)
+		hints["tier"] = "corrupted-tier"
+		flags := hints["flags"].(map[string]any)
+		flags["jetski"] = false
+		flags["injected_flag"] = true
+		models := hints["models"].([]any)
+		models[0] = "corrupted-model"
+		models[1].(map[string]any)["id"] = "corrupted-nested-model"
+
+		typedModels := working.Metadata["models"].([]map[string]string)
+		typedModels[0]["id"] = "corrupted-typed-model"
+		typedModels[0]["extra"] = "injected"
+
+		modelArr := working.Metadata["model_array"].([2]map[string]string)
+		modelArr[0]["id"] = "corrupted-arr-0"
+
+		ptrMeta := working.Metadata["ptr_meta"].(*nestedMeta)
+		ptrMeta.Tier = "corrupted-ptr-tier"
+		ptrMeta.Tags[0] = "corrupted-p1"
+		ptrMeta.Extra["nested"] = "corrupted-nested"
+		ptrMeta.Extra["nil_val"] = "non-nil"
+
+		limit := working.Metadata["limit"].(Limit)
+		*limit = 999
+		working.Metadata["updated_at"] = seedTime.Add(time.Hour)
+		*working.Metadata["updated_at_ptr"].(*time.Time) = seedTime.Add(2 * time.Hour)
+
+		working.Metadata["tags"].([]string)[0] = "corrupted-tag"
+		working.Metadata["string_map"].(map[string]string)["k"] = "corrupted-v"
+		working.Metadata["bool_map"].(map[string]bool)["enabled"] = false
+		working.Metadata["int_slice"].([]int)[0] = 99
+		working.Metadata["empty_map"].(map[string]any)["leaked"] = true
+	}
+
+	assertUntouched := func(t *testing.T, manager *Manager, id string) {
+		t.Helper()
+		got, ok := manager.GetByID(id)
+		if !ok || got == nil {
+			t.Fatalf("GetByID(%q) = (%v, %v), want existing auth", id, got, ok)
+		}
+		if len(got.Attributes) != 0 {
+			t.Fatalf("Attributes mutated: got %#v, want empty", got.Attributes)
+		}
+		if got.Metadata["top"] != "orig-top" {
+			t.Fatalf("Metadata[top] = %v, want orig-top", got.Metadata["top"])
+		}
+		if _, leaked := got.Metadata["extra"]; leaked {
+			t.Fatalf("Metadata[extra] leaked into memory: %#v", got.Metadata)
+		}
+		hints, okHints := got.Metadata["hints"].(map[string]any)
+		if !okHints || hints["tier"] != "g1-v1-tier" {
+			t.Fatalf("Metadata[hints][tier] mutated: %#v", got.Metadata["hints"])
+		}
+		flags, okFlags := hints["flags"].(map[string]any)
+		if !okFlags || flags["jetski"] != true || len(flags) != 1 {
+			t.Fatalf("Metadata[hints][flags] mutated: %#v", hints["flags"])
+		}
+		models, okModels := hints["models"].([]any)
+		if !okModels || len(models) != 2 || models[0] != "gemini-3-flash" {
+			t.Fatalf("Metadata[hints][models] mutated: %#v", hints["models"])
+		}
+		if nestedObj, okObj := models[1].(map[string]any); !okObj || nestedObj["id"] != "nested-model" {
+			t.Fatalf("Metadata[hints][models][1] mutated: %#v", models[1])
+		}
+		typedModels, okTypedModels := got.Metadata["models"].([]map[string]string)
+		if !okTypedModels || len(typedModels) != 1 || typedModels[0]["id"] != "gemini-3-flash" || typedModels[0]["tier"] != "g1-v1" || len(typedModels[0]) != 2 {
+			t.Fatalf("Metadata[models] ([]map[string]string) mutated: %#v", got.Metadata["models"])
+		}
+		modelArr, okModelArr := got.Metadata["model_array"].([2]map[string]string)
+		if !okModelArr || modelArr[0]["id"] != "arr-0" || modelArr[1]["id"] != "arr-1" {
+			t.Fatalf("Metadata[model_array] ([2]map[string]string) mutated: %#v", got.Metadata["model_array"])
+		}
+		ptrMeta, okPtrMeta := got.Metadata["ptr_meta"].(*nestedMeta)
+		if !okPtrMeta || ptrMeta == nil || ptrMeta.Tier != "ptr-v1" || ptrMeta.unexported != 7 ||
+			!ptrMeta.stamp.createdAt.Equal(seedTime) || ptrMeta.stamp.code != [2]int{3, 4} ||
+			len(ptrMeta.Tags) != 2 || ptrMeta.Tags[0] != "p1" || ptrMeta.Tags[1] != "p2" ||
+			ptrMeta.Extra["nested"] != "orig" {
+			t.Fatalf("Metadata[ptr_meta] (*nestedMeta) mutated: %#v", got.Metadata["ptr_meta"])
+		}
+		if nilVal, existsNil := ptrMeta.Extra["nil_val"]; !existsNil || nilVal != nil {
+			t.Fatalf("Metadata[ptr_meta].Extra[nil_val] = (%v, exists=%v), want (nil, true)", nilVal, existsNil)
+		}
+		limit, okLimit := got.Metadata["limit"].(Limit)
+		if !okLimit || limit == nil || *limit != 10 {
+			t.Fatalf("Metadata[limit] (Limit) mutated or lost type: %#v", got.Metadata["limit"])
+		}
+		updatedAt, okUpdatedAt := got.Metadata["updated_at"].(time.Time)
+		if !okUpdatedAt || !updatedAt.Equal(seedTime) {
+			t.Fatalf("Metadata[updated_at] mutated: %#v", got.Metadata["updated_at"])
+		}
+		updatedAtPtr, okUpdatedAtPtr := got.Metadata["updated_at_ptr"].(*time.Time)
+		if !okUpdatedAtPtr || updatedAtPtr == nil || !updatedAtPtr.Equal(seedTime) {
+			t.Fatalf("Metadata[updated_at_ptr] mutated: %#v", got.Metadata["updated_at_ptr"])
+		}
+		tags, okTags := got.Metadata["tags"].([]string)
+		if !okTags || len(tags) != 2 || tags[0] != "alpha" || tags[1] != "beta" {
+			t.Fatalf("Metadata[tags] mutated: %#v", got.Metadata["tags"])
+		}
+		strMap, okStrMap := got.Metadata["string_map"].(map[string]string)
+		if !okStrMap || strMap["k"] != "orig-v" {
+			t.Fatalf("Metadata[string_map] mutated: %#v", got.Metadata["string_map"])
+		}
+		boolMap, okBoolMap := got.Metadata["bool_map"].(map[string]bool)
+		if !okBoolMap || !boolMap["enabled"] {
+			t.Fatalf("Metadata[bool_map] mutated: %#v", got.Metadata["bool_map"])
+		}
+		intSlice, okIntSlice := got.Metadata["int_slice"].([]int)
+		if !okIntSlice || len(intSlice) != 2 || intSlice[0] != 1 || intSlice[1] != 2 {
+			t.Fatalf("Metadata[int_slice] mutated: %#v", got.Metadata["int_slice"])
+		}
+		emptyMap, okEmptyMap := got.Metadata["empty_map"].(map[string]any)
+		if !okEmptyMap || len(emptyMap) != 0 {
+			t.Fatalf("Metadata[empty_map] mutated: %#v", got.Metadata["empty_map"])
+		}
+	}
+
+	t.Run("changed_false_nil_leaves_nested_metadata_untouched", func(t *testing.T) {
+		const authID = "mutate-deep-clone-unchanged"
+		seed := newSeedAuth(authID)
+		store := &blockingNonVersionedUpdateStore{persisted: seed.Clone()}
+		manager := NewManager(store, nil, nil)
+		if _, errReg := manager.Register(WithSkipPersist(t.Context()), seed); errReg != nil {
+			t.Fatalf("Register() error = %v", errReg)
+		}
+
+		snapshot, changed, errMutate := manager.MutateByID(t.Context(), authID, func(working *Auth) (bool, error) {
+			mutateNested(working)
+			return false, nil
+		})
+		if errMutate != nil {
+			t.Fatalf("MutateByID() error = %v, want nil", errMutate)
+		}
+		if changed {
+			t.Fatal("MutateByID() changed = true, want false")
+		}
+		if snapshot == nil || snapshot.Metadata["hints"].(map[string]any)["tier"] != "g1-v1-tier" {
+			t.Fatalf("MutateByID() returned mutated snapshot: %#v", snapshot)
+		}
+		_, saved := store.snapshot()
+		if len(saved) != 0 {
+			t.Fatalf("store.Save called %d times, want 0", len(saved))
+		}
+		assertUntouched(t, manager, authID)
+	})
+
+	t.Run("returned_error_leaves_nested_metadata_untouched", func(t *testing.T) {
+		const authID = "mutate-deep-clone-error"
+		seed := newSeedAuth(authID)
+		store := &blockingNonVersionedUpdateStore{persisted: seed.Clone()}
+		manager := NewManager(store, nil, nil)
+		if _, errReg := manager.Register(WithSkipPersist(t.Context()), seed); errReg != nil {
+			t.Fatalf("Register() error = %v", errReg)
+		}
+
+		errSimulated := errors.New("simulated mutate failure")
+		snapshot, changed, errMutate := manager.MutateByID(t.Context(), authID, func(working *Auth) (bool, error) {
+			mutateNested(working)
+			return true, errSimulated
+		})
+		if !errors.Is(errMutate, errSimulated) {
+			t.Fatalf("MutateByID() error = %v, want %v", errMutate, errSimulated)
+		}
+		if changed || snapshot != nil {
+			t.Fatalf("MutateByID() = (%#v, %v), want (nil, false)", snapshot, changed)
+		}
+		_, saved := store.snapshot()
+		if len(saved) != 0 {
+			t.Fatalf("store.Save called %d times, want 0", len(saved))
+		}
+		assertUntouched(t, manager, authID)
+	})
+
+	t.Run("persist_error_leaves_nested_metadata_untouched", func(t *testing.T) {
+		const authID = "mutate-deep-clone-persist-error"
+		seed := newSeedAuth(authID)
+		errPersist := errors.New("simulated store save failure")
+		store := &failingSaveNonVersionedStore{
+			blockingNonVersionedUpdateStore: &blockingNonVersionedUpdateStore{persisted: seed.Clone()},
+			saveErr:                         errPersist,
+		}
+		manager := NewManager(store, nil, nil)
+		if _, errReg := manager.Register(WithSkipPersist(t.Context()), seed); errReg != nil {
+			t.Fatalf("Register() error = %v", errReg)
+		}
+
+		snapshot, changed, errMutate := manager.MutateByID(t.Context(), authID, func(working *Auth) (bool, error) {
+			mutateNested(working)
+			return true, nil
+		})
+		if !errors.Is(errMutate, errPersist) {
+			t.Fatalf("MutateByID() error = %v, want %v", errMutate, errPersist)
+		}
+		if changed || snapshot != nil {
+			t.Fatalf("MutateByID() = (%#v, %v), want (nil, false)", snapshot, changed)
+		}
+		assertUntouched(t, manager, authID)
+	})
+
+	t.Run("cyclic_named_pointer_preserves_type_and_isolates_abort", func(t *testing.T) {
+		type cyclicNode struct {
+			Val  int
+			Next *cyclicNode
+		}
+		type CyclicNodePtr *cyclicNode
+		const authID = "mutate-deep-clone-named-ptr-cycle"
+		node := &cyclicNode{Val: 1}
+		node.Next = node
+		seed := &Auth{
+			ID:       authID,
+			Index:    authID,
+			Provider: "antigravity",
+			Status:   StatusActive,
+			Metadata: map[string]any{"cycle": CyclicNodePtr(node)},
+		}
+		store := &blockingNonVersionedUpdateStore{persisted: seed.Clone()}
+		manager := NewManager(store, nil, nil)
+		if _, errReg := manager.Register(WithSkipPersist(t.Context()), seed); errReg != nil {
+			t.Fatalf("Register() error = %v", errReg)
+		}
+
+		snapshot, changed, errMutate := manager.MutateByID(t.Context(), authID, func(working *Auth) (bool, error) {
+			p, okType := working.Metadata["cycle"].(CyclicNodePtr)
+			if !okType || p == nil {
+				t.Fatalf("working.Metadata[cycle] = %T (%#v), want CyclicNodePtr", working.Metadata["cycle"], working.Metadata["cycle"])
+			}
+			if p.Next != (*cyclicNode)(p) {
+				t.Fatalf("cyclic reference not preserved in clone")
+			}
+			p.Val = 999
+			return false, nil
+		})
+		if errMutate != nil {
+			t.Fatalf("MutateByID() error = %v, want nil", errMutate)
+		}
+		if changed || snapshot == nil {
+			t.Fatalf("MutateByID() = (%#v, %v), want (non-nil, false)", snapshot, changed)
+		}
+		got, ok := manager.GetByID(authID)
+		if !ok || got == nil {
+			t.Fatalf("GetByID(%q) = (%v, %v), want existing auth", authID, got, ok)
+		}
+		orig, okOrig := got.Metadata["cycle"].(CyclicNodePtr)
+		if !okOrig || orig == nil || orig.Val != 1 {
+			t.Fatalf("GetByID().Metadata[cycle] = %#v, want CyclicNodePtr with Val=1", got.Metadata["cycle"])
+		}
+	})
+}
+
+func TestManagerMutateByIDRejectsUncloneableMetadataBeforeMutate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("big_int_rejected_before_mutate_and_memory_preserved", func(t *testing.T) {
+		const authID = "mutate-reject-big-int"
+		seed := &Auth{
+			ID:       authID,
+			Index:    authID,
+			Provider: "antigravity",
+			Status:   StatusActive,
+			Metadata: map[string]any{"amount": big.NewInt(42)},
+		}
+		store := &blockingNonVersionedUpdateStore{persisted: seed.Clone()}
+		manager := NewManager(store, nil, nil)
+		if _, errReg := manager.Register(WithSkipPersist(t.Context()), seed); errReg != nil {
+			t.Fatalf("Register() error = %v", errReg)
+		}
+
+		mutateCalled := false
+		snapshot, changed, errMutate := manager.MutateByID(t.Context(), authID, func(working *Auth) (bool, error) {
+			mutateCalled = true
+			working.Metadata["amount"].(*big.Int).SetInt64(7)
+			return false, nil
+		})
+		if errMutate == nil {
+			t.Fatal("MutateByID() error = nil, want uncloneable metadata error")
+		}
+		if mutateCalled {
+			t.Fatal("MutateByID() invoked mutate callback for uncloneable *big.Int metadata")
+		}
+		if snapshot != nil || changed {
+			t.Fatalf("MutateByID() = (%#v, %v), want (nil, false)", snapshot, changed)
+		}
+		_, saved := store.snapshot()
+		if len(saved) != 0 {
+			t.Fatalf("store.Save called %d times, want 0", len(saved))
+		}
+		got, ok := manager.GetByID(authID)
+		if !ok || got == nil {
+			t.Fatalf("GetByID(%q) = (%v, %v), want existing auth", authID, got, ok)
+		}
+		amount, okAmount := got.Metadata["amount"].(*big.Int)
+		if !okAmount || amount == nil || amount.Int64() != 42 {
+			t.Fatalf("GetByID().Metadata[amount] = %#v, want 42", got.Metadata["amount"])
+		}
+	})
+
+	type innerWithExportedSlice struct {
+		Tags []string
+	}
+	type unexportedNestedStruct struct {
+		inner innerWithExportedSlice
+	}
+	type unexportedArrayOfPtr struct {
+		ptrs [1]*int
+	}
+	type unexportedMapField struct {
+		data map[string]string
+	}
+	type unexportedInterfaceField struct {
+		value any
+	}
+
+	anchor := 1
+	cases := []struct {
+		name  string
+		value any
+	}{
+		{name: "big_int_value", value: *big.NewInt(42)},
+		{name: "unexported_transitive_struct_slice", value: unexportedNestedStruct{inner: innerWithExportedSlice{Tags: []string{"a"}}}},
+		{name: "unexported_array_of_pointer", value: unexportedArrayOfPtr{ptrs: [1]*int{&anchor}}},
+		{name: "unexported_map_field", value: unexportedMapField{data: map[string]string{"k": "v"}}},
+		{name: "unexported_interface_field", value: unexportedInterfaceField{value: "x"}},
+		{name: "chan_value", value: make(chan int)},
+		{name: "func_value", value: func() {}},
+		{name: "unsafe_pointer_value", value: unsafe.Pointer(&anchor)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			authID := "mutate-reject-" + tc.name
+			seed := &Auth{
+				ID:       authID,
+				Index:    authID,
+				Provider: "antigravity",
+				Status:   StatusActive,
+				Metadata: map[string]any{"bad": tc.value},
+			}
+			store := &blockingNonVersionedUpdateStore{persisted: seed.Clone()}
+			manager := NewManager(store, nil, nil)
+			if _, errReg := manager.Register(WithSkipPersist(t.Context()), seed); errReg != nil {
+				t.Fatalf("Register() error = %v", errReg)
+			}
+
+			mutateCalled := false
+			snapshot, changed, errMutate := manager.MutateByID(t.Context(), authID, func(*Auth) (bool, error) {
+				mutateCalled = true
+				return true, nil
+			})
+			if errMutate == nil {
+				t.Fatalf("MutateByID() error = nil for %s, want error", tc.name)
+			}
+			if mutateCalled {
+				t.Fatalf("MutateByID() invoked mutate callback for %s", tc.name)
+			}
+			if snapshot != nil || changed {
+				t.Fatalf("MutateByID() = (%#v, %v), want (nil, false)", snapshot, changed)
+			}
+			_, saved := store.snapshot()
+			if len(saved) != 0 {
+				t.Fatalf("store.Save called %d times, want 0", len(saved))
+			}
+		})
 	}
 }

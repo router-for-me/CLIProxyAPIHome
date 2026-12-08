@@ -4,9 +4,22 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
+	sdkpluginhost "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginhost"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"gopkg.in/yaml.v3"
 )
+
+func TestPluginDecisionsDeclaration(t *testing.T) {
+	var model sdkpluginhost.ModelInfo
+	if err := json.Unmarshal([]byte(`{"ID":"partner-model","supports_decisions":true}`), &model); err != nil {
+		t.Fatal(err)
+	}
+	_, supportedBySDK := any(model).(interface{ GetSupportsDecisions() bool })
+	if got := pluginModelToHomeModel(model); got.SupportsDecisions != supportedBySDK {
+		t.Fatalf("plugin declaration = %t, SDK supports it = %t", got.SupportsDecisions, supportedBySDK)
+	}
+}
 
 func TestPluginRuntimeConfigSkipsStorePluginByDefault(t *testing.T) {
 	enabled := true

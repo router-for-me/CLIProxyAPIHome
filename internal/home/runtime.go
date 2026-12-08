@@ -7,15 +7,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	copilotauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/copilot"
 	sdkpluginhost "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/access"
@@ -54,16 +58,27 @@ type Runtime struct {
 	pluginSyncConfigLoader  func(context.Context) (*config.Config, error)
 	pluginSyncNodeActive    func(context.Context, string, string) (bool, error)
 	pluginSyncHTTPClient    pluginstore.HTTPDoer
-	clusterAdapter          ClusterAdapter
-	sessionAffinityStore    coreauth.SessionAffinityStore
-	concurrencyAdmitter     ConcurrencyAdmitter
-	clusterRefresh          func(context.Context, string, string) ([]byte, error)
-	originalStore           coreauth.Store
+
+	localExecutorCatalogMu     sync.Mutex
+	localExecutorStopped       bool
+	localExecutorReadRevision  atomic.Uint64
+	localExecutorConfig        *config.Config
+	localExecutorCatalogs      map[string]*localExecutorCatalog
+	localExecutorCatalogLoader localExecutorCatalogLoader
+	localExecutorArtifactMu    sync.Mutex
+	localExecutorWorkers       map[string]int
+
+	clusterAdapter       ClusterAdapter
+	sessionAffinityStore coreauth.SessionAffinityStore
+	concurrencyAdmitter  ConcurrencyAdmitter
+	clusterRefresh       func(context.Context, string, string) ([]byte, error)
+	originalStore        coreauth.Store
 
 	cancel context.CancelFunc
 
 	copilotMu       sync.RWMutex
 	copilotAccounts map[string]copilotAccountModels
+	copilotProbes   map[string]*copilotAccountIdentity
 	copilotWake     chan struct{}
 	copilotDone     chan struct{}
 
@@ -160,13 +175,15 @@ func (f ConcurrencyAdmitterFunc) AdmitCredentialConcurrency(ctx context.Context,
 // DispatchResponsePreparer prebuilds both dispatch response variants before admission.
 type DispatchResponsePreparer func(*DispatchResult) (unaccounted []byte, accounted []byte, err error)
 
-// DispatchConcurrencyContext carries the RESP connection identity required for admission.
+// DispatchConcurrencyContext carries the request's entry protocol and admission context.
 type DispatchConcurrencyContext struct {
+	EntryProtocol      string
 	Stream             bool
 	RequestID          string
 	TraceID            string
 	ExecutionSessionID string
 	RequestedModel     string
+	SessionAliases     []string
 	Fingerprint        string
 	ConnectedAt        time.Time
 	Controlled         bool
@@ -362,6 +379,9 @@ func (r *Runtime) Start(ctx context.Context, configPath string) error {
 
 	runCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
+	r.localExecutorCatalogMu.Lock()
+	r.localExecutorStopped = false
+	r.localExecutorCatalogMu.Unlock()
 	r.cfgMu.Lock()
 	if r.antigravityCancel != nil {
 		r.antigravityCancel()
@@ -385,6 +405,7 @@ func (r *Runtime) Start(ctx context.Context, configPath string) error {
 	if errPluginSync := r.syncPluginStoreManifests(runCtx, r.Config()); errPluginSync != nil {
 		return errPluginSync
 	}
+	r.reconcilePluginArtifacts(runCtx, nil, r.Config())
 	r.applyPluginConfig(runCtx, r.Config())
 
 	if errLoad := r.loadAuths(runCtx); errLoad != nil {
@@ -417,6 +438,14 @@ func (r *Runtime) Stop() {
 	if r == nil {
 		return
 	}
+	r.localExecutorCatalogMu.Lock()
+	r.localExecutorStopped = true
+	r.localExecutorReadRevision.Add(1)
+	for _, catalog := range r.localExecutorCatalogs {
+		catalog.cancel()
+	}
+	clear(r.localExecutorCatalogs)
+	r.localExecutorCatalogMu.Unlock()
 	r.cfgMu.Lock()
 	antigravityCancel := r.antigravityCancel
 	r.antigravityCancel = nil
@@ -878,15 +907,16 @@ func (r *Runtime) clearDisabledCooldowns(ctx context.Context) error {
 }
 
 type DispatchResult struct {
-	SelectionID   string
-	Model         string
-	AccessToken   string
-	BaseURL       string
-	APIKey        string
-	RequestRetry  int
-	ForceMapping  bool
-	OriginalAlias string
-	ModelInfo     *DispatchModelInfo
+	SelectionID    string
+	Model          string
+	AccessToken    string
+	BaseURL        string
+	APIKey         string
+	RequestRetry   int
+	ForceMapping   bool
+	OriginalAlias  string
+	ModelInfo      *DispatchModelInfo
+	CopilotCatalog *copilotauth.CatalogSnapshot
 
 	AuthID   string
 	Provider string
@@ -908,6 +938,7 @@ type DispatchModelInfo struct {
 	MaxCompletionTokens        int                          `json:"max_completion_tokens,omitempty"`
 	Thinking                   *registry.ThinkingSupport    `json:"thinking,omitempty"`
 	NativeCapabilities         *registry.NativeCapabilities `json:"native_capabilities,omitempty"`
+	SupportsDecisions          bool                         `json:"supports_decisions,omitempty"`
 	SupportConfigurationUpdate bool                         `json:"support_configuration_update"`
 	UserDefined                bool                         `json:"user_defined"`
 }
@@ -932,6 +963,11 @@ func (r *Runtime) dispatchForAPIKey(ctx context.Context, reqModel string, header
 	allowedAuthIDs, allowedModelIDs, errAllowed := r.allowedDispatchIDsForAPIKey(ctx, apiKey, reqModel)
 	if errAllowed != nil {
 		return nil, r.withModelAliasHint(ctx, errAllowed, reqModel, apiKey)
+	}
+	if concurrencyCtx.EntryProtocol != decisionsProtocol {
+		if dedicated := r.copilotDecisionsOnlyAccounts(reqModel); len(dedicated) > 0 {
+			excludedAuthIDs = append(slices.Clone(excludedAuthIDs), dedicated...)
+		}
 	}
 	metadata := make(map[string]any)
 	for key, value := range map[string]string{
@@ -964,6 +1000,9 @@ func (r *Runtime) dispatchForAPIKey(ctx context.Context, reqModel string, header
 	if len(excludedAuthIDs) > 0 {
 		metadata[coreauth.ExcludedAuthIDsMetadataKey] = append([]string(nil), excludedAuthIDs...)
 	}
+	if len(concurrencyCtx.SessionAliases) > 0 {
+		metadata[coreauth.SessionAliasesMetadataKey] = append([]string(nil), concurrencyCtx.SessionAliases...)
+	}
 	if len(metadata) > 0 {
 		opts.Metadata = metadata
 	}
@@ -987,7 +1026,29 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 		ctx = context.Background()
 	}
 
-	providers := r.availableProviderKeys()
+	var providers []string
+	decisions := concurrencyCtx.EntryProtocol == decisionsProtocol
+	if decisions {
+		allowedIDs, _ := opts.Metadata[coreauth.AllowedAuthIDsMetadataKey].([]string)
+		modelIDs, _ := opts.Metadata[coreauth.AllowedModelIDsMetadataKey].([]string)
+		accounts := r.decisionsAccounts(reqModel, coreauth.NewModelAccess(allowedIDs, modelIDs, nil))
+		if len(accounts) == 0 {
+			return nil, &coreauth.Error{Code: homeerrors.TypeModelNotFound, Message: "no account supports /v1/decisions for the requested model"}
+		}
+		ids := make([]string, 0, len(accounts))
+		for _, account := range accounts {
+			ids = append(ids, account.ID)
+			if !slices.Contains(providers, account.Provider) {
+				providers = append(providers, account.Provider)
+			}
+		}
+		metadata := make(map[string]any, len(opts.Metadata)+1)
+		maps.Copy(metadata, opts.Metadata)
+		metadata[coreauth.AllowedAuthIDsMetadataKey] = ids
+		opts.Metadata = metadata
+	} else {
+		providers = r.availableProviderKeys()
+	}
 	if len(providers) == 0 {
 		return nil, fmt.Errorf("home runtime: no providers available")
 	}
@@ -1009,7 +1070,7 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 		break
 	}
 
-	if !r.supportsRequestedModel(reqModel) {
+	if !decisions && !r.supportsRequestedModel(reqModel) {
 		trimmedModel := strings.TrimSpace(reqModel)
 		if trimmedModel == "" {
 			trimmedModel = "requested model"
@@ -1076,20 +1137,23 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 			return nil, fmt.Errorf("home runtime: invalid canonical concurrency model key")
 		}
 		var modelInfo *DispatchModelInfo
-		if decision.Provider == "copilot" {
-			modelInfo = r.copilotDispatchModelInfo(decision, reqModel, time.Now())
+		var copilotCatalog *copilotauth.CatalogSnapshot
+		if decision.Provider == copilotauth.Provider {
+			modelInfo, copilotCatalog = r.copilotDispatchModel(decision, reqModel, decisions, time.Now())
 			if modelInfo == nil {
-				// The full credential can have changed since the scheduler read the registry.
-				if opts.Metadata == nil {
-					opts.Metadata = make(map[string]any)
-				}
-				excluded, _ := opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey].([]string)
-				opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey] = append(append([]string(nil), excluded...), auth.ID)
 				r.wakeCopilotDiscovery()
-				continue
 			}
 		} else {
 			modelInfo = dispatchModelInfoForAuth(auth.ID, upstreamModel, reqModel)
+		}
+		// Recheck the selected route in case its publication changed during credential lookup.
+		if (decision.Provider == copilotauth.Provider && modelInfo == nil) || (decisions && (modelInfo == nil || !modelInfo.SupportsDecisions)) {
+			if opts.Metadata == nil {
+				opts.Metadata = make(map[string]any)
+			}
+			excluded, _ := opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey].([]string)
+			opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey] = append(slices.Clone(excluded), auth.ID)
+			continue
 		}
 		accessToken := extractAccessToken(auth)
 		baseURL := ""
@@ -1103,8 +1167,8 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 			Model:       upstreamModel, AccessToken: accessToken, BaseURL: baseURL, APIKey: apiKey,
 			RequestRetry: decision.RequestRetry,
 			ForceMapping: decision.ForceMapping, OriginalAlias: decision.OriginalAlias,
-			ModelInfo: modelInfo,
-			AuthID:    auth.ID, Provider: decision.Provider, Auth: auth.Clone(),
+			ModelInfo: modelInfo, CopilotCatalog: copilotCatalog,
+			AuthID: auth.ID, Provider: decision.Provider, Auth: auth.Clone(),
 			Concurrency: ConcurrencyAdmissionResult{CredentialID: auth.ID, Model: concurrencyModel},
 		}
 		if concurrencyCtx.PrepareResponse != nil {
@@ -1345,7 +1409,15 @@ func (r *Runtime) supportsRequestedModel(model string) bool {
 	if modelKey == "" {
 		modelKey = trimmedModel
 	}
-	return registry.LookupModelInfo(modelKey) != nil
+	if registry.LookupModelInfo(modelKey) != nil {
+		return true
+	}
+	if modelKey == trimmedModel {
+		return false
+	}
+	// Fusion can publish a literal suffixed alias without its base name.
+	route := registry.GetGlobalRegistry().GetModelInfo(trimmedModel, copilotauth.Provider)
+	return route != nil && copilotauth.ModelTier(route.SourceModelID) != ""
 }
 
 // AddToken stores a credential JSON blob into the auth directory and schedules it for use.

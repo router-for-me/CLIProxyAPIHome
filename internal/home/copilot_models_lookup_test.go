@@ -67,11 +67,14 @@ func TestCopilotDiscoveryLookupFailureBackoff(t *testing.T) {
 							return nil, fmt.Errorf("secret-fixture: %w", context.DeadlineExceeded)
 						}
 					}}
-					m.SetRoundTripperProvider(copilotTestTransport(func(*http.Request) (*http.Response, error) {
+					m.SetRoundTripperProvider(copilotTestTransport(func(req *http.Request) (*http.Response, error) {
+						if req.URL.Path == "/meta" {
+							return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+						}
 						requests++
 						return &http.Response{StatusCode: probe.status, Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"data":[{"id":%q}]}`, copilotTestY)))}, nil
 					}))
-					snapshot := copilotAccountModels{identity: copilotIdentity(auth), ids: map[string]struct{}{copilotTestX: {}}, expiresAt: time.Now().Add(time.Hour)}
+					snapshot := copilotAccountModels{identity: copilotIdentity(auth), catalog: testCopilotCatalog(t, time.Now(), copilotTestX)}
 					rt.copilotAccounts[auth.ID] = snapshot
 					rt.registerModelsForAuth(auth)
 					published := registry.GetGlobalRegistry().GetModelsForClient(auth.ID)
@@ -124,7 +127,7 @@ func TestCopilotDiscoveryLookupDoesNotBackoffStaleAccount(t *testing.T) {
 				full := auth.Clone()
 				full.RuntimeProjection = false
 				full.Metadata["access_token"] = "secret-fixture"
-				rt.copilotAccounts[auth.ID] = copilotAccountModels{identity: copilotIdentity(auth), ids: map[string]struct{}{copilotTestX: {}}, expiresAt: time.Now().Add(time.Hour)}
+				rt.copilotAccounts[auth.ID] = copilotAccountModels{identity: copilotIdentity(auth), catalog: testCopilotCatalog(t, time.Now(), copilotTestX)}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				lookups, requests := 0, 0
@@ -166,7 +169,10 @@ func TestCopilotDiscoveryLookupDoesNotBackoffStaleAccount(t *testing.T) {
 						return nil, context.DeadlineExceeded
 					}
 				}}
-				m.SetRoundTripperProvider(copilotTestTransport(func(*http.Request) (*http.Response, error) {
+				m.SetRoundTripperProvider(copilotTestTransport(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == "/meta" {
+						return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+					}
 					requests++
 					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[]}`))}, nil
 				}))
@@ -205,7 +211,7 @@ func TestCopilotDiscoveryInitialLookupFailureBackoff(t *testing.T) {
 	rt.discoverCopilotModels(t.Context(), auth.ID)
 	rt.discoverCopilotModels(t.Context(), auth.ID)
 	snapshot := rt.copilotAccounts[auth.ID]
-	if lookups != 1 || snapshot.identity != copilotIdentity(auth) || snapshot.ids != nil || !snapshot.expiresAt.IsZero() ||
+	if lookups != 1 || snapshot.identity != copilotIdentity(auth) || snapshot.catalog != nil ||
 		snapshot.nextProbeAt.Before(before.Add(copilotModelRetryInterval)) || snapshot.nextProbeAt.After(time.Now().Add(copilotModelRetryInterval)) {
 		t.Fatalf("initial failure should only schedule a retry: lookups=%d snapshot=%+v", lookups, snapshot)
 	}

@@ -7,6 +7,7 @@ import (
 	sdkpluginhost "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginhost"
 	homeauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -38,28 +39,38 @@ func (r *Runtime) pluginDiscoveryAuth(ctx context.Context, plugins modelPluginSo
 	return full
 }
 
-// applyProjectedPluginAuthUpdate persists a plugin update built from the full
+// applyProjectedPluginAuthUpdate persists a plugin update to the full
 // credential at the revision discovery read, then keeps only the scheduler
-// projection in memory. A stale or rejected update leaves auth unchanged.
-func (r *Runtime) applyProjectedPluginAuthUpdate(ctx context.Context, auth, discovery, update *homeauth.Auth) *homeauth.Auth {
+// projection in memory. It reports false when a newer revision or
+// registration superseded discovery.
+func (r *Runtime) applyProjectedPluginAuthUpdate(ctx context.Context, auth, discovery, update *homeauth.Auth, expectedEpoch uint64) (*homeauth.Auth, bool) {
+	current, _ := r.coreManager.GetByID(auth.ID)
+	if !pluginAuthRegistrationStillCurrent(current, auth) || registry.GetGlobalRegistry().ClientRegistrationEpoch(auth.ID) != expectedEpoch {
+		return nil, false
+	}
 	saver, ok := r.clusterAdapter.(homeauth.StateVersionSaver)
 	if !ok {
-		return auth
+		return auth, true
 	}
-	update.StateVersion = discovery.StateVersion
-	_, version, errSave := saver.SaveWithStateVersion(ctx, update)
-	if errSave != nil || version <= 0 {
-		log.WithField("auth_id", auth.ID).Warn("plugin model discovery auth update was not accepted")
-		return auth
+	full := discovery.Clone()
+	mergePluginAuthUpdate(full, update)
+	full.StateVersion = discovery.StateVersion
+	_, version, errSave := saver.SaveWithStateVersion(ctx, full)
+	if errSave != nil {
+		log.WithFields(log.Fields{"auth_id": auth.ID, "reason": logging.SafeErrorDiagnostic(errSave)}).Warn("plugin model discovery auth update was not saved")
+		return auth, true
+	}
+	if version <= 0 {
+		return nil, false
 	}
 	for _, projection := range r.clusterAdapter.ListMinimalAuths() {
 		if projection == nil || projection.ID != auth.ID || projection.StateVersion != version {
 			continue
 		}
 		if applied, errApply := r.coreManager.Update(homeauth.WithSkipPersist(ctx), projection); errApply == nil && applied != nil {
-			return applied
+			return applied, true
 		}
 		break
 	}
-	return auth
+	return nil, false
 }

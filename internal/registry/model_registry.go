@@ -4,6 +4,8 @@
 package registry
 
 import (
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -66,6 +68,8 @@ type ModelInfo struct {
 	SupportedInputModalities []string `json:"supportedInputModalities,omitempty"`
 	// SupportedOutputModalities lists supported output modalities (e.g., TEXT, IMAGE)
 	SupportedOutputModalities []string `json:"supportedOutputModalities,omitempty"`
+	// SupportsDecisions declares that this route accepts the Decisions protocol.
+	SupportsDecisions bool `json:"supports_decisions,omitempty"`
 
 	// Thinking holds provider-specific reasoning/thinking budget capabilities.
 	// This is optional and currently used for Gemini thinking budget normalization.
@@ -100,6 +104,8 @@ type ThinkingSupport struct {
 	ZeroAllowed bool `json:"zero_allowed,omitempty" yaml:"zero-allowed,omitempty"`
 	// DynamicAllowed indicates whether -1 is a valid value (dynamic thinking budget).
 	DynamicAllowed bool `json:"dynamic_allowed,omitempty" yaml:"dynamic-allowed,omitempty"`
+	// DisableType is the provider-specific setting for explicitly disabling thinking.
+	DisableType string `json:"disable_type,omitempty" yaml:"disable-type,omitempty"`
 	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
 	// When set, the model uses level-based reasoning instead of token budgets.
 	Levels []string `json:"levels,omitempty" yaml:"levels,omitempty"`
@@ -123,20 +129,30 @@ type ModelRegistration struct {
 	SuspendedClients map[string]string
 }
 
+type clientModelCandidateEntry struct {
+	provider           string
+	models             []*ModelInfo
+	channelOAuthPicker bool
+}
+
 // ModelRegistry manages the global registry of available models
 type ModelRegistry struct {
 	// models maps model ID to registration information
 	models map[string]*ModelRegistration
 	// clientModels maps client ID to the models it provides
 	clientModels map[string][]string
+	// Only credential routes in the ACP namespace can shadow a local executor.
+	localExecutorOwners map[string]map[string]struct{}
 	// clientModelInfos maps client ID to a map of model ID -> ModelInfo
 	// This preserves the original model info provided by each client
 	clientModelInfos map[string]map[string]*ModelInfo
 	// clientModelCandidates holds IDs before exclusions, OAuth aliases, and prefixes.
 	// These definitions are for management only, never for routing or dispatch.
-	clientModelCandidates map[string][]*ModelInfo
+	clientModelCandidates map[string]clientModelCandidateEntry
 	// clientProviders maps client ID to its provider identifier
 	clientProviders map[string]string
+	// clientEpochs tracks monotonic registration/unregistration epochs per client ID.
+	clientEpochs map[string]uint64
 	// mutex ensures thread-safe access to the registry
 	mutex *sync.RWMutex
 }
@@ -184,46 +200,98 @@ func LookupModelInfo(modelID string, provider ...string) *ModelInfo {
 
 const modelQuotaExceededWindow = 5 * time.Minute
 
+const LocalExecutorPrefix = "acp/"
+
 // RegisterClient registers a client and its supported models
 // Parameters:
 //   - clientID: Unique identifier for the client
 //   - clientProvider: Provider name (e.g., "gemini", "claude", "openai")
 //   - models: List of models that this client can provide
 func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models []*ModelInfo) {
-	r.registerClient(clientID, clientProvider, models, nil)
+	r.registerClient(clientID, clientProvider, models, nil, false)
 }
 
 // RegisterClientWithCandidates also records the models that exclusion rules match.
 // Candidates remain available even when every routable model is excluded.
 func (r *ModelRegistry) RegisterClientWithCandidates(clientID, clientProvider string, models, candidates []*ModelInfo) {
-	r.registerClient(clientID, clientProvider, models, candidates)
+	r.registerClient(clientID, clientProvider, models, candidates, false)
 }
 
-func (r *ModelRegistry) registerClient(clientID, clientProvider string, models, candidates []*ModelInfo) {
+// RegisterClientWithChannelCandidates registers a client's routable models and records
+// its exclusion candidates, optionally exposing them to channel-level OAuth pickers.
+func (r *ModelRegistry) RegisterClientWithChannelCandidates(clientID, clientProvider string, models, candidates []*ModelInfo, channelOAuthPicker bool) {
+	r.registerClient(clientID, clientProvider, models, candidates, channelOAuthPicker)
+}
+
+// ClientRegistrationEpoch returns the current monotonic registration epoch for clientID.
+func (r *ModelRegistry) ClientRegistrationEpoch(clientID string) uint64 {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	return r.clientEpochs[clientID]
+}
+
+// RegisterClientWithChannelCandidatesIfEpochCurrent registers a client's routable models and
+// candidates only if clientID's registration epoch still equals expectedEpoch and publish accepts.
+func (r *ModelRegistry) RegisterClientWithChannelCandidatesIfEpochCurrent(clientID, clientProvider string, expectedEpoch uint64, models, candidates []*ModelInfo, channelOAuthPicker bool, publish func() bool) bool {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
+	if r.clientEpochs[clientID] != expectedEpoch || (publish != nil && !publish()) {
+		return false
+	}
+	r.registerClientLocked(clientID, clientProvider, models, candidates, channelOAuthPicker)
+	return true
+}
+
+// UnregisterClientIfEpochCurrent removes a client only if its registration epoch still equals expectedEpoch.
+func (r *ModelRegistry) UnregisterClientIfEpochCurrent(clientID string, expectedEpoch uint64) bool {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if r.clientEpochs[clientID] != expectedEpoch {
+		return false
+	}
+	r.unregisterClientInternal(clientID)
+	return true
+}
+
+func (r *ModelRegistry) registerClient(clientID, clientProvider string, models, candidates []*ModelInfo, channelOAuthPicker bool) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.registerClientLocked(clientID, clientProvider, models, candidates, channelOAuthPicker)
+}
+
+func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, models, candidates []*ModelInfo, channelOAuthPicker bool) {
 	defer func() {
 		if candidates == nil {
 			delete(r.clientModelCandidates, clientID)
 			return
 		}
 		if r.clientModelCandidates == nil {
-			r.clientModelCandidates = make(map[string][]*ModelInfo)
+			r.clientModelCandidates = make(map[string]clientModelCandidateEntry)
 		}
 		copied := make([]*ModelInfo, 0, len(candidates))
 		seen := make(map[string]struct{}, len(candidates))
 		for _, model := range candidates {
-			if model == nil || strings.TrimSpace(model.ID) == "" {
+			if model == nil {
 				continue
 			}
-			key := strings.ToLower(model.ID)
+			id := strings.TrimSpace(model.ID)
+			if id == "" {
+				continue
+			}
+			key := strings.ToLower(id)
 			if _, exists := seen[key]; exists {
 				continue
 			}
 			seen[key] = struct{}{}
-			copied = append(copied, cloneModelInfo(model))
+			cloned := cloneModelInfo(model)
+			cloned.ID = id
+			copied = append(copied, cloned)
 		}
-		r.clientModelCandidates[clientID] = copied
+		r.clientModelCandidates[clientID] = clientModelCandidateEntry{
+			provider:           strings.ToLower(strings.TrimSpace(clientProvider)),
+			models:             copied,
+			channelOAuthPicker: channelOAuthPicker,
+		}
 	}()
 
 	provider := strings.ToLower(clientProvider)
@@ -254,9 +322,15 @@ func (r *ModelRegistry) registerClient(clientID, clientProvider string, models, 
 		return
 	}
 
+	if r.clientEpochs == nil {
+		r.clientEpochs = make(map[string]uint64)
+	}
+	r.clientEpochs[clientID]++
+
 	now := time.Now()
 
 	oldModels, hadExisting := r.clientModels[clientID]
+	r.updateLocalExecutorOwners(clientID, oldModels, rawModelIDs)
 	oldProvider := r.clientProviders[clientID]
 	providerChanged := oldProvider != provider
 	if !hadExisting {
@@ -557,6 +631,10 @@ func (r *ModelRegistry) UnregisterClient(clientID string) {
 
 // unregisterClientInternal handles an unregister client internal.
 func (r *ModelRegistry) unregisterClientInternal(clientID string) {
+	if r.clientEpochs == nil {
+		r.clientEpochs = make(map[string]uint64)
+	}
+	r.clientEpochs[clientID]++
 	delete(r.clientModelCandidates, clientID)
 	models, exists := r.clientModels[clientID]
 	provider, hasProvider := r.clientProviders[clientID]
@@ -567,6 +645,7 @@ func (r *ModelRegistry) unregisterClientInternal(clientID string) {
 		return
 	}
 
+	r.updateLocalExecutorOwners(clientID, models, nil)
 	now := time.Now()
 	for _, modelID := range models {
 		if registration, isExists := r.models[modelID]; isExists {
@@ -612,20 +691,128 @@ func (r *ModelRegistry) unregisterClientInternal(clientID string) {
 	misc.LogCredentialSeparator()
 }
 
+// updateLocalExecutorOwners updates the reverse index under the registry write lock.
+func (r *ModelRegistry) updateLocalExecutorOwners(clientID string, oldModels, newModels []string) {
+	for _, id := range oldModels {
+		if len(id) < len(LocalExecutorPrefix) || !strings.EqualFold(id[:len(LocalExecutorPrefix)], LocalExecutorPrefix) {
+			continue
+		}
+		key := strings.ToLower(id)
+		owners := r.localExecutorOwners[key]
+		delete(owners, clientID)
+		if len(owners) == 0 {
+			delete(r.localExecutorOwners, key)
+		}
+	}
+	for _, id := range newModels {
+		if len(id) < len(LocalExecutorPrefix) || !strings.EqualFold(id[:len(LocalExecutorPrefix)], LocalExecutorPrefix) {
+			continue
+		}
+		key := strings.ToLower(id)
+		if r.localExecutorOwners == nil {
+			r.localExecutorOwners = make(map[string]map[string]struct{})
+		}
+		if r.localExecutorOwners[key] == nil {
+			r.localExecutorOwners[key] = make(map[string]struct{})
+		}
+		r.localExecutorOwners[key][clientID] = struct{}{}
+	}
+}
+
+// LocalExecutorRouteOwners returns credential IDs for one ACP route or for all collisions.
+func (r *ModelRegistry) LocalExecutorRouteOwners(requested string) map[string][]string {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	owners := make(map[string][]string)
+	if requested != "" {
+		key := strings.ToLower(requested)
+		if ids := r.localExecutorOwners[key]; len(ids) != 0 {
+			owners[key] = slices.Sorted(maps.Keys(ids))
+		}
+		return owners
+	}
+	for key, ids := range r.localExecutorOwners {
+		owners[key] = slices.Sorted(maps.Keys(ids))
+	}
+	return owners
+}
+
 // GetModelCandidatesForClient returns a copy of the exclusion candidates.
 // Nil means no candidate snapshot is available for this client.
 func (r *ModelRegistry) GetModelCandidatesForClient(clientID string) []*ModelInfo {
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
-	models, exists := r.clientModelCandidates[clientID]
+	entry, exists := r.clientModelCandidates[clientID]
 	if !exists {
 		return nil
 	}
-	copied := make([]*ModelInfo, 0, len(models))
-	for _, model := range models {
+	copied := make([]*ModelInfo, 0, len(entry.models))
+	for _, model := range entry.models {
 		copied = append(copied, cloneModelInfo(model))
 	}
 	return copied
+}
+
+// GetModelCandidatesByProvider returns deduplicated pre-exclusion native model
+// candidates recorded across active clients for the given provider, sorted by ID.
+func (r *ModelRegistry) GetModelCandidatesByProvider(provider string) []*ModelInfo {
+	return r.getModelCandidatesByProvider(provider, false)
+}
+
+// GetChannelModelCandidatesByProvider returns deduplicated pre-exclusion native model
+// candidates eligible for channel-level OAuth model pickers for the given provider.
+func (r *ModelRegistry) GetChannelModelCandidatesByProvider(provider string) []*ModelInfo {
+	return r.getModelCandidatesByProvider(provider, true)
+}
+
+func (r *ModelRegistry) getModelCandidatesByProvider(provider string, channelOnly bool) []*ModelInfo {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "" {
+		return nil
+	}
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	if len(r.clientModelCandidates) == 0 {
+		return nil
+	}
+	merged := make(map[string]*ModelInfo)
+	for _, clientID := range slices.Sorted(maps.Keys(r.clientModelCandidates)) {
+		entry := r.clientModelCandidates[clientID]
+		if entry.provider != provider {
+			continue
+		}
+		if channelOnly && !entry.channelOAuthPicker {
+			continue
+		}
+		for _, model := range entry.models {
+			if model == nil {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(model.ID))
+			if key == "" {
+				continue
+			}
+			if _, exists := merged[key]; !exists {
+				merged[key] = cloneModelInfo(model)
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	result := make([]*ModelInfo, 0, len(merged))
+	for _, model := range merged {
+		result = append(result, model)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		li := strings.ToLower(result[i].ID)
+		lj := strings.ToLower(result[j].ID)
+		if li != lj {
+			return li < lj
+		}
+		return result[i].ID < result[j].ID
+	})
+	return result
 }
 
 // SetModelQuotaExceeded marks a model as quota exceeded for a specific client
@@ -934,6 +1121,26 @@ func (r *ModelRegistry) GetClientModelRoutes(clientID string) (string, []string)
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 	return r.clientProviders[clientID], append([]string(nil), r.clientModels[clientID]...)
+}
+
+// GetClientModelAliases returns distinct published names for a source in registration order.
+func (r *ModelRegistry) GetClientModelAliases(clientID, sourceID string) []string {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+
+	infos := r.clientModelInfos[clientID]
+	seen := make(map[string]struct{})
+	var aliases []string
+	for _, id := range r.clientModels[clientID] {
+		if info := infos[id]; info == nil || info.SourceModelID != sourceID || id == sourceID {
+			continue
+		}
+		if _, exists := seen[id]; !exists {
+			aliases = append(aliases, id)
+			seen[id] = struct{}{}
+		}
+	}
+	return aliases
 }
 
 // GetModelInfoForClient returns one client-specific model definition.

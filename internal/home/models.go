@@ -44,7 +44,13 @@ func modelInfosFromAuthMetadata(a *coreauth.Auth, key string) []*ModelInfo {
 	if errUnmarshal := json.Unmarshal(data, &items); errUnmarshal != nil {
 		return nil
 	}
-	out := make([]*ModelInfo, 0, len(items))
+	// An explicitly configured list can have no usable aliases. Keep that empty
+	// result distinct from a missing list or a legacy snapshot of defaults.
+	if items != nil && len(items) == 0 {
+		return []*ModelInfo{}
+	}
+	_, _, openAICompat := openAICompatInfoFromAuth(a)
+	var out []*ModelInfo
 	for _, item := range items {
 		if len(item) == 0 {
 			continue
@@ -60,6 +66,9 @@ func modelInfosFromAuthMetadata(a *coreauth.Auth, key string) []*ModelInfo {
 		if strings.TrimSpace(model.ID) == "" {
 			continue
 		}
+		if strings.EqualFold(strings.TrimSpace(a.Provider), "codex") && modelconfig.IsImplicitCodexBuiltin(model.ID, item) {
+			continue
+		}
 		if model.Object == "" {
 			model.Object = "model"
 		}
@@ -69,6 +78,9 @@ func modelInfosFromAuthMetadata(a *coreauth.Auth, key string) []*ModelInfo {
 		model.UserDefined = boolFromMetadataValue(item["user_defined"])
 		model.ConfigDisplayName = strings.TrimSpace(stringFromMetadataValue(item["config_display_name"]))
 		model.ForceMapping = boolFromMetadataValue(item["force_mapping"])
+		// Recompute endpoint support even when an older credential snapshot contains a declaration.
+		preset := registry.LookupStaticModelInfoByChannel(model.Name, a.Provider)
+		model.SupportsDecisions = !openAICompat && preset != nil && preset.SupportsDecisions
 		out = append(out, &model)
 	}
 	return out
@@ -137,33 +149,64 @@ func (r *Runtime) registerResolvedModelsForAuth(a *coreauth.Auth, providerKey st
 	}
 }
 
+// publishedModelsForRoute returns the preferred public route and an optional base
+// route. Dispatch can use the base when a literal suffixed alias has a different upstream.
+func publishedModelsForRoute(authID, route string) (preferred, fallback *ModelInfo) {
+	reg := registry.GetGlobalRegistry()
+	canonical := coreauth.CanonicalModelID(route)
+	base := reg.GetModelInfoForClient(authID, canonical)
+	// Namespaced sources use the base route selected by the scheduler.
+	if exact := strings.TrimSpace(route); exact != canonical && (base == nil || base.SourceModelID == "") {
+		if suffixed := reg.GetModelInfoForClient(authID, exact); suffixed != nil {
+			return suffixed, base
+		}
+	}
+	return base, nil
+}
+
+// SupportsDecisionsModel checks the credential's published route and the caller's model policy.
+func (r *Runtime) SupportsDecisionsModel(auth *coreauth.Auth, model string, policy *coreauth.ModelAccess, now time.Time) bool {
+	if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled || !policy.Allows(auth.ID, model) {
+		return false
+	}
+	info, _ := publishedModelsForRoute(auth.ID, model)
+	return info != nil && info.SupportsDecisions && (!activeCopilotAccount(auth) || r.copilotDecisionsGranted(auth, info, now))
+}
+
+func (r *Runtime) decisionsAccounts(model string, policy *coreauth.ModelAccess) []*coreauth.Auth {
+	if r == nil || r.coreManager == nil {
+		return nil
+	}
+	now := time.Now()
+	var accounts []*coreauth.Auth
+	for _, auth := range r.coreManager.List() {
+		if r.SupportsDecisionsModel(auth, model, policy, now) {
+			accounts = append(accounts, auth)
+		}
+	}
+	return accounts
+}
+
 func dispatchModelInfoForAuth(authID, upstreamModel, routeModel string) *DispatchModelInfo {
 	modelRegistry := registry.GetGlobalRegistry()
+	modelID := coreauth.CanonicalModelID(upstreamModel)
 	candidates := []string{
 		strings.TrimSpace(upstreamModel),
 		strings.TrimSpace(routeModel),
-		coreauth.CanonicalModelID(upstreamModel),
+		modelID,
 		coreauth.CanonicalModelID(routeModel),
 	}
 	seen := make(map[string]struct{}, len(candidates))
 	var selected *ModelInfo
 	// OAuth aliases can override capabilities independently of their upstream.
 	// API-key pools retain the upstream-first lookup below.
-	upstreamCanonical := coreauth.CanonicalModelID(upstreamModel)
-	baseID := coreauth.CanonicalModelID(routeModel)
-	base := modelRegistry.GetModelInfoForClient(authID, baseID)
-	route := base
-	// Namespaced sources follow the base route selected by the scheduler.
-	// Other OAuth providers can configure a literal suffixed alias independently.
-	if exact := strings.TrimSpace(routeModel); exact != baseID && (base == nil || base.SourceModelID == "") {
-		route = modelRegistry.GetModelInfoForClient(authID, exact)
-	}
-	for _, info := range []*ModelInfo{route, base} {
+	route, fallback := publishedModelsForRoute(authID, routeModel)
+	for _, info := range []*ModelInfo{route, fallback} {
 		if info == nil {
 			continue
 		}
-		if (info.SourceModelID != "" && strings.EqualFold(coreauth.CanonicalModelID(info.SourceModelID), upstreamCanonical)) ||
-			(info.MetadataModelID != "" && strings.EqualFold(coreauth.CanonicalModelID(info.MetadataModelID), upstreamCanonical)) {
+		if (info.SourceModelID != "" && strings.EqualFold(coreauth.CanonicalModelID(info.SourceModelID), modelID)) ||
+			(info.MetadataModelID != "" && strings.EqualFold(coreauth.CanonicalModelID(info.MetadataModelID), modelID)) {
 			selected = info
 			break
 		}
@@ -188,7 +231,6 @@ func dispatchModelInfoForAuth(authID, upstreamModel, routeModel string) *Dispatc
 		return nil
 	}
 
-	modelID := coreauth.CanonicalModelID(upstreamModel)
 	if modelID == "" {
 		modelID = coreauth.CanonicalModelID(selected.ID)
 	}
@@ -205,6 +247,7 @@ func newDispatchModelInfo(modelID string, selected *ModelInfo) *DispatchModelInf
 		MaxCompletionTokens:        selected.MaxCompletionTokens,
 		Thinking:                   selected.Thinking,
 		NativeCapabilities:         selected.NativeCapabilities,
+		SupportsDecisions:          selected.SupportsDecisions && (selected.SourceModelID == "" || strings.EqualFold(coreauth.CanonicalModelID(selected.SourceModelID), modelID)),
 		SupportConfigurationUpdate: selected.SupportConfigurationUpdate,
 		UserDefined:                selected.UserDefined,
 	}
@@ -222,13 +265,17 @@ func (r *Runtime) registerModelsForAuth(a *coreauth.Auth) {
 // pruneStaleAuthModels releases obsolete model state and returns the credential that still owns the ID.
 func (r *Runtime) pruneStaleAuthModels(authID string) *coreauth.Auth {
 	r.copilotMu.Lock()
-	defer r.copilotMu.Unlock()
 	current, _ := r.coreManager.GetByID(authID)
 	if !activeCopilotAccount(current) {
 		delete(r.copilotAccounts, authID)
+		delete(r.copilotProbes, authID)
 	}
 	if current == nil {
 		registry.GetGlobalRegistry().UnregisterClient(authID)
+	}
+	r.copilotMu.Unlock()
+	if current == nil || !strings.EqualFold(strings.TrimSpace(current.Provider), "antigravity") {
+		clearAntigravityPendingGrantVerification(authID)
 	}
 	return current
 }
@@ -257,9 +304,10 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 	authKind, excluded := r.modelRegistrationAuthSettings(cfg, provider, a)
 	configModels := modelInfosFromAuthMetadata(a, homeConfigModelsMetadataKey)
 	if plugins != nil {
+		expectedEpoch := registry.GetGlobalRegistry().ClientRegistrationEpoch(a.ID)
 		discovery := r.pluginDiscoveryAuth(context.Background(), plugins, a)
 		result := plugins.ModelsForAuth(context.Background(), homeAuthToPluginAuth(discovery))
-		if r.tryRegisterPluginModelsForAuth(a, discovery, provider, excluded, result) {
+		if r.tryRegisterPluginModelsForAuth(a, discovery, provider, excluded, result, expectedEpoch) {
 			return
 		}
 	}
@@ -304,9 +352,15 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 		}
 	case "antigravity":
 		expectedKey := r.antigravityCapabilityKey(a)
-		hints := r.cachedAntigravityHints(a)
+		hints, grantMismatch := r.cachedAntigravityHintsWithStatus(context.Background(), a)
 		if hints.ModelIDs != nil {
 			r.applyAntigravityModelHints(context.Background(), a, provider, hints, expectedKey)
+			r.asyncProbeAntigravityCapabilities(context.Background(), a, provider)
+			return
+		}
+		if grantMismatch {
+			// Revoke stale old-grant models rather than keeping or re-registering them before the new grant's probe succeeds.
+			registry.GetGlobalRegistry().UnregisterClient(a.ID)
 			r.asyncProbeAntigravityCapabilities(context.Background(), a, provider)
 			return
 		}
@@ -324,6 +378,17 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 			}
 		}
 	case "codex":
+		if authKind == "apikey" {
+			models = configModels
+			if models == nil {
+				entry := r.resolveConfigCodexKey(cfg, a)
+				models = buildCodexConfigModels(entry)
+				if entry != nil {
+					excluded = entry.ExcludedModels
+				}
+			}
+			break
+		}
 		codexPlanType := ""
 		if a.Attributes != nil {
 			codexPlanType = strings.TrimSpace(a.Attributes["plan_type"])
@@ -339,24 +404,6 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 			models = registry.GetCodexFreeModels()
 		default:
 			models = registry.GetCodexProModels()
-		}
-		configuredModels := len(configModels) > 0
-		if configuredModels {
-			// Refresh built-ins from older snapshots before applying credential exclusions.
-			models = registry.WithCodexBuiltins(configModels)
-		} else if entry := r.resolveConfigCodexKey(cfg, a); entry != nil {
-			if len(entry.Models) > 0 {
-				models = buildCodexConfigModels(entry)
-				configuredModels = true
-			}
-			if authKind == "apikey" {
-				excluded = entry.ExcludedModels
-			}
-		}
-		if authKind == "apikey" && !configuredModels {
-			for _, model := range models {
-				model.SupportConfigurationUpdate = false
-			}
 		}
 	case "kimi", "kimi-ai":
 		models = registry.GetKimiModels()
@@ -503,12 +550,7 @@ func unregisterLegacyModelClient(a *coreauth.Auth) {
 
 // modelRegistrationAuthSettings resolves the credential kind and effective exclusions.
 func (r *Runtime) modelRegistrationAuthSettings(cfg *config.Config, provider string, a *coreauth.Auth) (string, []string) {
-	authKind := strings.ToLower(strings.TrimSpace(a.Attributes["auth_kind"]))
-	if authKind == "" {
-		if kind, _ := a.AccountInfo(); strings.EqualFold(kind, "api_key") {
-			authKind = "apikey"
-		}
-	}
+	authKind := a.AuthKind()
 	excluded := r.oauthExcludedModels(cfg, provider, authKind)
 	// The "excluded_models" attribute holds only the credential's own exclusions.
 	// When present it takes priority over the global oauth-excluded-models config;
@@ -748,35 +790,33 @@ func applyExcludedModels(models []*ModelInfo, excluded []string) []*ModelInfo {
 		return models
 	}
 
-	patterns := make([]string, 0, len(excluded))
-	for _, item := range excluded {
-		if trimmed := strings.TrimSpace(item); trimmed != "" {
-			patterns = append(patterns, strings.ToLower(trimmed))
-		}
-	}
+	patterns := config.NormalizeExcludedModels(excluded)
 	if len(patterns) == 0 {
 		return models
 	}
 
 	filtered := make([]*ModelInfo, 0, len(models))
 	for _, model := range models {
-		if model == nil {
-			continue
-		}
-		modelID := strings.ToLower(strings.TrimSpace(model.ID))
-		sourceID := strings.ToLower(strings.TrimSpace(model.SourceModelID))
-		blocked := false
-		for _, pattern := range patterns {
-			if matchWildcard(pattern, modelID) || (sourceID != "" && sourceID != modelID && matchWildcard(pattern, sourceID)) {
-				blocked = true
-				break
-			}
-		}
-		if !blocked {
+		if model != nil && !matchesExcludedModel(patterns, model.ID, model.SourceModelID) {
 			filtered = append(filtered, model)
 		}
 	}
 	return filtered
+}
+
+// matchesExcludedModel checks normalized exclusion patterns against both names of a route.
+func matchesExcludedModel(patterns []string, publicID, sourceID string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	publicID = strings.ToLower(strings.TrimSpace(publicID))
+	sourceID = strings.ToLower(strings.TrimSpace(sourceID))
+	for _, pattern := range patterns {
+		if matchWildcard(pattern, publicID) || (sourceID != "" && sourceID != publicID && matchWildcard(pattern, sourceID)) {
+			return true
+		}
+	}
+	return false
 }
 
 // applyModelPrefixes applies credential prefixes to published models.
@@ -1001,25 +1041,18 @@ func buildMetaConfigModels(entry *config.MetaKey) []*ModelInfo {
 	return buildConfigModels(entry.Models, "meta", "meta")
 }
 
-// buildCodexConfigModels builds a codex config models.
+// buildCodexConfigModels selects the explicit list or the current Pro catalog for an API key.
 func buildCodexConfigModels(entry *config.CodexKey) []*ModelInfo {
-	if entry == nil {
-		return nil
+	if entry != nil && len(entry.Models) > 0 {
+		return buildConfigModels(entry.Models, "openai", "openai")
 	}
-	models := buildConfigModels(entry.Models, "openai", "openai")
-	for i := range entry.Models {
-		alias := strings.TrimSpace(entry.Models[i].Alias)
-		if alias == "" {
-			alias = strings.TrimSpace(entry.Models[i].Name)
-		}
-		for _, model := range models {
-			if strings.EqualFold(model.ID, alias) {
-				model.SupportConfigurationUpdate = entry.Models[i].SupportConfigurationUpdate
-				break
-			}
+	models := registry.GetCodexProModels()
+	for _, model := range models {
+		if model != nil {
+			model.SupportConfigurationUpdate = false
 		}
 	}
-	return registry.WithCodexBuiltins(models)
+	return models
 }
 
 // rewriteModelInfoName rewrites a model info name.

@@ -3,28 +3,19 @@
 package home
 
 import (
-	"fmt"
 	"net/url"
 	"slices"
 	"strings"
 
-	cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	agauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 )
 
 const (
 	antigravityModelBaseURLDaily     = "https://daily-cloudcode-pa.googleapis.com"
 	antigravityModelsPath            = "/v1internal:fetchAvailableModels"
 	antigravityPersistedHintsMetaKey = "antigravity_capability_hints"
-	antigravityProbeHTTP11           = false
-	antigravityHubFallbackVersion    = "2.29.0"
-	antigravityHubPlatform           = "os_type=darwin; arch=arm64"
+	antigravityProbeHTTP11           = true
 )
-
-var antigravityHubChangelists = map[string]string{
-	"2.23.0": "998057262",
-	"2.24.0": "1000335682",
-	"2.29.0": "1013060670",
-}
 
 type antigravityProbeStatus int
 
@@ -35,64 +26,7 @@ const (
 )
 
 func defaultAntigravityModelUserAgent(configured string) string {
-	ua := strings.TrimSpace(cpasdkauth.AntigravityRequestUserAgent(configured))
-	if strings.TrimSpace(configured) != "" {
-		return ua
-	}
-	version := extractAntigravityVersion(ua)
-	if compareAntigravitySemver(version, antigravityHubFallbackVersion) < 0 {
-		version = antigravityHubFallbackVersion
-	}
-	metadata := "aidev_client; " + antigravityHubPlatform
-	if cl := antigravityHubChangelists[version]; cl != "" {
-		metadata += "; cl=" + cl
-	}
-	return fmt.Sprintf("antigravity/hub/%s (%s)", version, metadata)
-}
-
-func extractAntigravityVersion(ua string) string {
-	ua = strings.TrimSpace(ua)
-	lower := strings.ToLower(ua)
-	for _, prefix := range []string{"antigravity/hub/", "antigravity/"} {
-		if strings.HasPrefix(lower, prefix) {
-			rest := ua[len(prefix):]
-			if idx := strings.IndexAny(rest, " 	"); idx >= 0 {
-				rest = rest[:idx]
-			}
-			return strings.TrimSpace(rest)
-		}
-	}
-	return ""
-}
-
-func compareAntigravitySemver(a, b string) int {
-	pa := strings.Split(strings.TrimSpace(a), ".")
-	pb := strings.Split(strings.TrimSpace(b), ".")
-	if len(pa) != 3 || len(pb) != 3 {
-		return -1
-	}
-	for i := 0; i < 3; i++ {
-		var na, nb int
-		for _, ch := range pa[i] {
-			if ch < '0' || ch > '9' {
-				return -1
-			}
-			na = na*10 + int(ch-'0')
-		}
-		for _, ch := range pb[i] {
-			if ch < '0' || ch > '9' {
-				return -1
-			}
-			nb = nb*10 + int(ch-'0')
-		}
-		if na < nb {
-			return -1
-		}
-		if na > nb {
-			return 1
-		}
-	}
-	return 0
+	return agauth.RequestUserAgent(configured)
 }
 
 func sanitizeAntigravityPersistedEndpoint(endpoint string) string {
@@ -108,6 +42,9 @@ func sanitizeAntigravityPersistedEndpoint(endpoint string) string {
 }
 
 func buildPersistedAntigravityCapabilityHintsValue(project, endpoint string, hints antigravityModelCapabilityHints) map[string]any {
+	if hints.ModelIDs == nil {
+		return nil
+	}
 	modelIDs := make([]string, 0, len(hints.ModelIDs))
 	for id := range hints.ModelIDs {
 		if normalized := normalizeAntigravityFetchedModelID(id); normalized != "" {
@@ -144,6 +81,7 @@ func buildPersistedAntigravityCapabilityHintsValue(project, endpoint string, hin
 			value["web_search_model_ids"] = webSearchItems
 		}
 	}
+	appendPersistedAntigravityDeprecatedHints(value, hints)
 	return value
 }
 
@@ -183,37 +121,12 @@ func parsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 		}
 		webSearchModels = parsedWebSearch
 	}
-	return antigravityModelCapabilityHints{
+	hints := antigravityModelCapabilityHints{
 		ModelIDs:          modelIDs,
 		WebSearchModelIDs: webSearchModels,
-	}, true
-}
-
-func parsePersistedAntigravityModelSet(raw any) (map[string]struct{}, bool) {
-	switch items := raw.(type) {
-	case []any:
-		set := make(map[string]struct{}, len(items))
-		for _, item := range items {
-			s, ok := item.(string)
-			if !ok {
-				return nil, false
-			}
-			if normalized := normalizeAntigravityFetchedModelID(s); normalized != "" {
-				set[normalized] = struct{}{}
-			}
-		}
-		return set, true
-	case []string:
-		set := make(map[string]struct{}, len(items))
-		for _, s := range items {
-			if normalized := normalizeAntigravityFetchedModelID(s); normalized != "" {
-				set[normalized] = struct{}{}
-			}
-		}
-		return set, true
-	default:
-		return nil, false
 	}
+	populatePersistedAntigravityExtendedHints(rawMap, &hints)
+	return hints, true
 }
 
 func normalizeAntigravityFetchedModelID(modelID string) string {

@@ -20,6 +20,23 @@ import (
 // Auth record (e.g., injecting metadata) based on external context.
 type PostAuthHook func(context.Context, *Auth) error
 
+// CopilotGrantFingerprintKey carries the long-lived credential identity in runtime projections.
+const CopilotGrantFingerprintKey = "copilot_grant_sha256"
+
+// CopilotGrantFingerprint identifies a GitHub grant across short-lived token refreshes.
+func (a *Auth) CopilotGrantFingerprint() string {
+	if a.RuntimeProjection {
+		fingerprint, _ := a.Metadata[CopilotGrantFingerprintKey].(string)
+		return fingerprint
+	}
+	grant, _ := a.Metadata["refresh_token"].(string)
+	if grant == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(grant))
+	return hex.EncodeToString(digest[:])
+}
+
 // Auth encapsulates the runtime state and metadata associated with a single credential.
 type Auth struct {
 	// ID uniquely identifies the auth record across restarts.

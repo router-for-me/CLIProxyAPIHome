@@ -414,7 +414,7 @@ The config endpoints also accept the fields below. All values are database-backe
 
 | Scope | Fields |
 | --- | --- |
-| Home scheduling | `routing.session-affinity-rebind-on`; `oauth.providers.antigravity.tos-pause-window` |
+| Home scheduling | `routing.session-affinity-rebind-on`; `oauth.providers.antigravity.tos-pause-window`; `oauth.providers.antigravity.aicode-endpoint-mode`; `oauth.providers.antigravity.skip-refresh-on-tos-violation` |
 | Home model catalog | `oauth.settings.<provider>[]` (`name`, optional `alias`, `max-context-length`) |
 | CPA server | `server.max-request-body-bytes`, `server.response-compression.enabled/min-bytes`, `server.shutdown-timeout`, `server.github-token` |
 | CPA client compatibility | `client.codex.enable-apply-patch`, `client.codex.web-search-result-cache.enabled/ttl/limit`, `client.claude.show-codex-commentary` |
@@ -426,6 +426,10 @@ The config endpoints also accept the fields below. All values are database-backe
 `routing.session-affinity-rebind-on` controls failover when a bound credential is unavailable: `any` (default) rebinds on any failover; `quota` keeps the binding through transient failures and rebinds only for quota, authentication, or model-support failures; `never` refuses to fail over from a live binding. Changes to available providers do not change the session binding scope: disabling the bound provider's last credential rejects dispatch under `never`, while enabling another provider does not replace a healthy binding. Expired bindings are always eligible for reselection. Only current failures for the requested model, or a credential-wide fence, count; temporary concurrency or retry exclusions do not trigger a rebind under `quota`.
 
 `tos-pause-window` defaults to `0` (disabled) in Home. Omitted or blank values are explicitly distributed as `"0"` so CPA nodes do not fall back to their own default; explicit non-blank values are preserved. Set a positive duration such as `6h` to enable it; `0`, `off`, `false`, `none`, or `disabled` turns it off. A Google RPC 403 `PERMISSION_DENIED` with `ErrorInfo.reason=TOS_VIOLATION` pauses the whole Antigravity pool for the window. During the pause Home excludes only Antigravity candidates; bindings to other providers stay valid, including under `never`.
+
+`oauth.providers.antigravity.aicode-endpoint-mode` selects the Antigravity upstream protocol mode (`v1internal` default, `auto`, or `v1alpha`) for both downstream CPA nodes and Home's active quota collector. When set to `auto` or `v1alpha`, Home mints downscoped `auth/aicode` tokens and queries `aicode.googleapis.com` (`GET /v1alpha:fetchQuotaStatus` and `GET /v1alpha:fetchLicenses`), automatically falling back to `v1internal` with a 30-minute scope cooldown if a credential lacks the `aicode` scope. The `USE_AICODE=true|false` environment variable overrides the configured mode at runtime.
+
+`oauth.providers.antigravity.skip-refresh-on-tos-violation` defaults to `false` (preserving self-healing refresh behavior). When set to `true`, both Home's background refresh scheduler and downstream CPA nodes skip periodic background OAuth `/token` refreshes for Antigravity credentials in a `403 TOS_VIOLATION` state while continuing to refresh healthy, re-enabled, and non-TOS credentials normally.
 
 `oauth.settings.<provider>[]` overrides `max-context-length` for OAuth models and is applied after exclusions and aliases, before prefixes. For namespaced channels (`copilot`, `devin`), `name` matches either the bare catalog ID or the provider-qualified source ID (for example `gpt-5.3-codex` or `copilot/gpt-5.3-codex`, `swe-2` or `devin/swe-2`). An entry matching an `alias` takes precedence over one matching `name`, and credential-prefixed copies inherit the resolved setting. API-key models are not affected.
 
@@ -748,7 +752,15 @@ Example response:
 
 ## Plugin Store
 
-Plugin store routes list registry entries and install a selected plugin into the DB-backed Home config. Install writes `plugins.configs.<pluginID>.store` with a pinned manifest. GitHub-release installs pin the repository, version, and exact release tag; direct installs pin the version and source registry URL, then Home-mode CPA nodes resolve the current-platform artifact URL and SHA-256 from that registry during runtime config application. Store-installed plugins are not downloaded or loaded by the Home process by default; set `plugins.configs.<pluginID>.load-in-home: true` only for trusted provider/auth plugins that must run inside Home.
+Plugin store routes list registry entries and install a selected plugin into the DB-backed Home config. Install writes a pinned manifest at `plugins.configs.<pluginID>.store`. GitHub-release installs pin the repository, version, and exact release tag. Direct installs pin the version, registry URL, and platform artifact URLs and SHA-256 checksums. For older direct manifests that contain only a version and registry URL, Home resolves that exact version when a CPA requests its platform's artifact. Running store-installed provider/auth plugins in the Home runtime requires `plugins.configs.<pluginID>.load-in-home: true`. ACP catalog reads use a short-lived subprocess.
+
+An enabled ACP plugin with a catalog for its installed version publishes `acp/<registered-model-id>` in the available model lists. Home resolves the same public IDs for every CPA. A credential model or explicit alias has precedence over the same public ID. Among ACP plugins registering the same ID, the greatest configured `priority` wins, with plugin ID in ascending order as the tie-breaker. The serving CPA executes the selected plugin using the original registered model ID and its own local account state.
+
+To exclude models across all ACP plugins and API keys, use `PUT /config/oauth/excluded-models/acp` with a JSON array such as `["agy/*-preview", "acp/team/experimental"]`. Home matches each pattern against both the registered ID and the full public ID, ignoring case and supporting `*` as a wildcard. Matching plugin routes disappear from model lists and direct requests for them return `model_not_found`. A credential route that owns the same public ID keeps its own access rules. Send `[]` or delete this config path to clear the ACP filter.
+
+Home reads the model definitions and registered IDs from the pinned plugin artifact using its static model API. Publishing ACP models requires the store entry to carry the `ACP` tag. The plugin must return a static catalog without a logged-in account and provide a native artifact for Home's platform. Use `PATCH /config/plugins/configs/<pluginID>` to update plugin settings. Disabling the plugin withdraws its routes and retains its pinned catalog artifact. Upgrading or uninstalling the plugin removes obsolete catalog artifacts for Home's platform after their readers finish.
+
+Home sets `CLIPROXY_PLUGIN_MODE=catalog` in each catalog worker. During registration, a plugin that supports this mode writes the single byte `1` to `catalog-v1.ready` in the worker's current directory, with no trailing newline. The first worker probes the plugin's `Metadata.ConfigFields`. A second worker receives the configured values for the declared field names and reads the static models. Each worker uses a fresh directory and needs its own receipt. A plugin without a receipt can publish its default catalog only when its configuration contains host settings alone. Home loads plugins independently and publishes each catalog as it becomes available.
 
 ### GET `/plugins/store`
 
@@ -819,7 +831,7 @@ Common errors:
 
 ### POST `/plugins/store/:id/install`
 
-Installs a plugin config manifest from a registry entry. If multiple configured sources contain the same plugin ID, pass `?source=<source_id>`. `github-release` entries install the latest GitHub release by default; pass `version` to pin a specific release tag such as `1.0.3` or `v1.0.3`. `direct` entries write a source-backed v2 manifest; when `version` is supplied it must match either the registry entry version or an item in `versions[]`.
+Installs a plugin config manifest from a registry entry. If multiple configured sources contain the same plugin ID, pass `?source=<source_id>`. GitHub-release entries use the latest release by default. Pass `version` to pin a tag such as `1.0.3` or `v1.0.3`. Direct entries write a v2 manifest with the selected version's artifacts. A supplied `version` must match the registry entry version or an item in `versions[]`.
 
 Input body: optional JSON.
 
@@ -1884,7 +1896,7 @@ Charge `price_snapshot` audit data includes `requested_service_tier`, optional `
 
 OpenRouter time-based pricing expressions retain image/audio, reasoning, and cache-write TTL token prices in every branch. Optional token prices use their parent rate when unset and remain free when explicitly zero, including when another branch configures the same dimension.
 
-Creates a server-side, immutable model-price import preview from `source` (`"models.dev"`, `"openrouter"`, `"litellm"`, or `"auto"`). The server fetches and pins the source snapshot (or parses inline `catalog_json` when provided); clients provide `targets` (or `auto_discover: true` to combine model IDs from stored usage and price rules with the Copilot and Devin static catalogs and the per-credential billing identities of other available routes, including Devin plugin and legacy routes), matching policy, aliases, row multipliers, and optional source-match overrides. Invalid request-controlled input returns `422 invalid_import_preview`, a catalog fetch failure returns `502 models_dev_fetch_failed`, and an internal preview persistence failure returns `500 billing_import_preview_failed`. A successful response contains `preview_id`, `preview_revision`, source provenance, `generated_at`, `expires_at`, explicit `atomic: true`, rows, and an exact summary.
+Creates a server-side, immutable model-price import preview from `source` (`"models.dev"`, `"openrouter"`, `"litellm"`, or `"auto"`). The server fetches and pins the source snapshot or parses an inline `catalog_json`. Clients provide `targets` or set `auto_discover: true`. Discovery combines stored usage and price rules, Copilot and Devin static catalogs, per-credential billing identities (including Devin plugin and legacy routes), and published ACP routes. Each ACP target uses the plugin ID as its provider and the full registered model ID, even before the first request. Clients can also specify matching policy, aliases, row multipliers, and source-match overrides. Invalid request-controlled input returns `422 invalid_import_preview`, a catalog fetch failure returns `502 models_dev_fetch_failed`, and an internal preview persistence failure returns `500 billing_import_preview_failed`. A successful response contains `preview_id`, `preview_revision`, source provenance, `generated_at`, `expires_at`, explicit `atomic: true`, rows, and an exact summary.
 
 Auto-discovery accepts up to 10,000 distinct targets across all sources. If the combined set exceeds this limit, Home returns `422 import_target_limit_exceeded` before fetching the pricing catalog and creates no preview. Submit explicit `targets` in smaller batches instead.
 
@@ -2370,8 +2382,6 @@ Multipart input:
 | any file field | file | yes | One or more `.json` credential files. |
 
 Raw JSON input: the request body is the credential JSON payload. `name` is not required; Home derives or allocates a UUID-backed filename.
-
-GitHub Copilot accepts credential files generated by CPA with `type: copilot`. Home stores the long-lived GitHub credential in `refresh_token` and refreshes the short-lived Copilot token five minutes before it expires. Home discovers each account's models from its trusted Copilot API host and publishes the intersection with the `copilot` section of the general catalog. Models become available after successful discovery. Empty, denied, expired-snapshot, expired-token, or previous-host results yield no published models for that account. Base routes are published as `copilot/<native-model-id>` (matching Devin's `devin/<native-model-id>` convention) and support OAuth aliases, exclusions, OAuth settings, and credential prefixes.
 
 Example responses:
 
@@ -3264,7 +3274,7 @@ Key `UsageRecordSummary` fields:
 | `root_session_id` | string/null | Root session identifier representing the entire conversation or agent tree. |
 | `event_type` | string/null | Normalized event type, parsed from payload fields or derived from the endpoint. |
 | `upstream_status_code` | integer/null | Upstream status code parsed from structured usage columns or payload fields. |
-| `source` | string/null | Usage payload source. |
+| `source` | string/null | Source reported by CPA. An empty source returns `null`. A source matching the request's `api_key` uses the same masking format as `client.api_key_masked`. |
 | `service_tier` | string/null | Usage payload service tier. |
 | `reasoning_effort` | string/null | Usage payload reasoning effort. |
 | `token_breakdown` | object | Canonical v2 mutually exclusive input/output/unclassified token buckets. Consume only when `capabilities.usage_token_breakdown_v2=true`. |
@@ -3418,6 +3428,7 @@ The response contains `items`, `total`, `limit`, `offset`, and `sort`. `items[]`
 | `provider` / `model` / `original_model` / `model_alias` / `endpoint` | mixed | Model and routing metadata. |
 | `runtime.home_ip` / `runtime.home_port` / `runtime.home_id` | mixed | Home node that persisted the usage record. `home_id` is `home_ip:home_port` when the port is available. |
 | `runtime.cpa_node_id` / `runtime.cpa_ip` / `runtime.cpa_port` / `runtime.cpa_label` | mixed | CPA ownership metadata. Home fills missing CPA node ID/IP from the trusted RESP/mTLS runtime identity when the CPA payload does not report them. |
+| `source` | string/null | Source reported by CPA, as in `/usage/records`. |
 | `credential` | object | Execution credential type, ID, auth index, provider, label, source, and redacted `api_key_preview`. |
 | `client` | object | User, client key ID/label, redacted `client_key_masked`, and caller client IP. |
 | `error` | object | Redacted error status, upstream status, reason, message, and body preview. |
@@ -3661,6 +3672,12 @@ under the same provider. Billing editors must use these pairs instead of the pub
 merged display `name`. Targets are unique and sorted by provider/model; an empty array means no
 billing identity could be resolved and must not be replaced with an alias-based guess.
 
+Available models include `route_source`. Home sets it to `credential` for a registry route and
+to `acp` for a route published by an enabled ACP plugin. For an ACP route, `id` is the public
+ID and the single `billing_models` entry identifies the plugin and its full registered model ID.
+A credential alias can share both of those identifiers with a plugin. Its winning route carries
+`route_source: "credential"`. Static models omit the field.
+
 The v8 Copilot and Devin static catalogs also include `billing_models`. For example, a Copilot
 entry with catalog `id` `claude-fable-5` has the billing pair
 `{"provider":"copilot","model":"copilot/claude-fable-5"}`. The Devin entry `swe-2` has the billing
@@ -3732,7 +3749,7 @@ Available model metadata reflects configured `display-name`, positive `max-conte
 
 ### GET `/routing/model-definitions/:channel`
 
-Returns static model metadata for one channel.
+Returns static model metadata for one channel. For `antigravity` and channels with active OAuth plugin model discovery, pre-exclusion native model candidates discovered from active credentials are merged with any static or plugin-declared entries while preserving static metadata.
 Returned model entries include the same authoritative `providers` field described above.
 For `copilot` and `devin`, returned model `id` values are namespace-prefixed (`copilot/<id>`, `devin/<id>`) to match OAuth exclusion and alias rules before aliases and credential prefixes.
 
@@ -4187,10 +4204,12 @@ Response:
 `GET` returns the provider-keyed object directly. `PUT` replaces the whole object; `PATCH` merges providers while replacing each submitted provider list. Both use this body shape:
 
 ```json
-{ "claude": ["claude-opus-4.5"], "codex": ["*-preview"] }
+{ "claude": ["claude-opus-4.5"], "codex": ["*-preview"], "acp": ["agy/*-preview"] }
 ```
 
 `PUT /config/oauth/excluded-models/claude` accepts a raw string array. `DELETE /config/oauth/excluded-models/claude` removes only that provider; deleting `/config/oauth/excluded-models` removes the whole map. These rules apply to OAuth/file credentials; upstream API-key groups use their own `excluded-models`. A credential with its own non-empty `excluded_models` uses that list instead of these global rules; every other credential picks up changes here on the next config reload without rewriting credentials.
+
+The `acp` entry also filters every ACP plugin's catalog and local dispatch for all client API keys. See [Plugin Store](#plugin-store) for matching rules.
 
 Upgrade note: earlier Home versions merged these global rules into each OAuth credential when it was saved. The database version 7 startup migration rebuilds every OAuth credential's stored exclusions from its own `excluded_models`, removing those merged copies. Invalid stored `excluded_models` values do not block the migration: as with runtime loading, valid rules are kept and invalid entries are ignored with a warning. This upgrade requires downtime: stop every older Home node before starting the new version, and do not run older and newer nodes against the same database at the same time. A still-running older node can write the merged copies back, and PostgreSQL does not rerun the migration afterwards.
 
@@ -4316,7 +4335,7 @@ The following paths use the v8 config layout. `/config` and `/config.yaml` suppo
 | `upstream.claude.header-defaults.stabilize-device-profile` | boolean pointer | Enables stable Claude device profile baseline. |
 | `api-keys.openai-compatibility` | array of groups | Upstream openai-compatibility groups with `keys`; see the provider configuration section. |
 | `api-keys.vertex` | array of groups | Upstream vertex groups with `keys`; see the provider configuration section. |
-| `oauth.excluded-models` | object string to array of string | Per-provider OAuth/file-backed auth excluded models. |
+| `oauth.excluded-models` | object string to array of string | Per-provider model exclusions for OAuth/file credentials. The `acp` entry also filters all local ACP plugin routes. |
 | `oauth.model-alias` | object string to array of `OAuthModelAlias` | Per-channel OAuth model aliases. |
 | `oauth.model-alias.*[].force-mapping` | boolean | When true, response model fields use the mapped upstream model name. |
 | `requests.payload.default` | array of `PayloadRule` | Sets missing JSON payload params. |

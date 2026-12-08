@@ -7,23 +7,28 @@ import (
 )
 
 func TestSchedulerProtocolAdvertisementIsHostOwned(t *testing.T) {
+	const config = "home-scheduler-protocol: 99\nhome-decisions: false\nhome-copilot-decisions: true\n"
 	for _, available := range []bool{false, true} {
-		payload, errSanitize := sanitizeConfigYAMLForDownstream([]byte("home-scheduler-protocol: 99\n"), available)
+		payload, errSanitize := sanitizeConfigYAMLForDownstream([]byte(config), available)
 		if errSanitize != nil {
 			t.Fatal(errSanitize)
 		}
-		var decoded struct {
-			Protocol int `yaml:"home-scheduler-protocol"`
-		}
+		var decoded map[string]any
 		if errDecode := yaml.Unmarshal(payload, &decoded); errDecode != nil {
 			t.Fatal(errDecode)
+		}
+		if decoded["home-decisions"] != true {
+			t.Fatal("missing Home Decisions capability")
+		}
+		if _, exists := decoded["home-copilot-decisions"]; exists {
+			t.Fatal("Home forwarded the obsolete Decisions key")
 		}
 		want := 0
 		if available {
 			want = 1
 		}
-		if decoded.Protocol != want {
-			t.Fatalf("available=%t protocol=%d, want %d", available, decoded.Protocol, want)
+		if protocol := decoded["home-scheduler-protocol"]; protocol != want {
+			t.Fatalf("available=%t protocol=%v, want %d", available, protocol, want)
 		}
 	}
 }

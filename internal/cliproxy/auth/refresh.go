@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -248,7 +249,9 @@ func builtInRefreshError(provider, stage string, errRefresh error) error {
 }
 
 // antigravityOAuthRefreshError classifies terminal OAuth failures while
-// preserving the upstream response diagnostics.
+// preserving the upstream response diagnostics. Transient HTTP 408 (Request Timeout)
+// and HTTP 429 (Too Many Requests) responses are never classified as terminal
+// invalid_grant/unauthorized errors regardless of response body.
 func antigravityOAuthRefreshError(statusCode int, body []byte) error {
 	upstream := oautherror.NewResponseError(statusCode, body)
 	code := strings.TrimSpace(upstream.OAuthError())
@@ -256,10 +259,60 @@ func antigravityOAuthRefreshError(statusCode int, body []byte) error {
 		code = strings.TrimSpace(upstream.Code())
 	}
 	cause := error(upstream)
-	if strings.EqualFold(code, "invalid_grant") || isTerminalOAuthRefreshDescription(strings.Join([]string{upstream.ErrorDescription(), upstream.Message(), upstream.Detail()}, " ")) {
+	if statusCode != http.StatusRequestTimeout && statusCode != http.StatusTooManyRequests &&
+		(strings.EqualFold(code, "invalid_grant") || isTerminalOAuthRefreshDescription(strings.Join([]string{upstream.ErrorDescription(), upstream.Message(), upstream.Detail()}, " "))) {
 		cause = fmt.Errorf("%w: %w", newUnauthorizedRefreshError(), upstream)
 	}
 	return builtInRefreshError("antigravity", "upstream_response", cause)
+}
+
+// newAntigravityOAuthRefreshHTTPClient creates an isolated per-refresh HTTP/1.1
+// no-ALPN client for oauth2.googleapis.com/token, matching native Hub 2.36.0.
+// Custom non-*http.Transport RoundTrippers (including test stubs) are preserved.
+func newAntigravityOAuthRefreshHTTPClient(rt http.RoundTripper) (*http.Client, func()) {
+	client := &http.Client{Timeout: 30 * time.Second}
+	cleanup := func() {}
+	var base *http.Transport
+	switch transport := rt.(type) {
+	case nil:
+		if defaultTransport, okDefault := http.DefaultTransport.(*http.Transport); okDefault && defaultTransport != nil {
+			base = defaultTransport
+		} else if http.DefaultTransport != nil {
+			return client, cleanup
+		}
+	case *http.Transport:
+		if transport != nil {
+			base = transport
+		} else if defaultTransport, okDefault := http.DefaultTransport.(*http.Transport); okDefault && defaultTransport != nil {
+			base = defaultTransport
+		} else if http.DefaultTransport != nil {
+			return client, cleanup
+		}
+	default:
+		client.Transport = rt
+		return client, cleanup
+	}
+	var owned *http.Transport
+	if base != nil {
+		owned = base.Clone()
+	} else {
+		owned = &http.Transport{}
+	}
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	owned.Protocols = &protocols
+	owned.ForceAttemptHTTP2 = false
+	owned.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	if owned.TLSClientConfig != nil {
+		owned.TLSClientConfig = owned.TLSClientConfig.Clone()
+	} else {
+		owned.TLSClientConfig = &tls.Config{}
+	}
+	owned.TLSClientConfig.NextProtos = nil
+	owned.MaxIdleConnsPerHost = -1
+	client.Transport = owned
+	cleanup = owned.CloseIdleConnections
+	return client, cleanup
 }
 
 // isTerminalOAuthRefreshDescription recognizes explicit expired or revoked
@@ -309,14 +362,10 @@ func refreshAntigravity(ctx context.Context, cfg *config.Config, auth *Auth, rt 
 	if errReq != nil {
 		return nil, builtInRefreshError("antigravity", "request_build", errReq)
 	}
-	req.Header.Set("Host", "oauth2.googleapis.com")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "Go-http-client/2.0")
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	if rt != nil {
-		client.Transport = rt
-	}
+	client, cleanup := newAntigravityOAuthRefreshHTTPClient(rt)
+	defer cleanup()
 	resp, errDo := client.Do(req)
 	if errDo != nil {
 		return nil, builtInRefreshError("antigravity", "transport", errDo)

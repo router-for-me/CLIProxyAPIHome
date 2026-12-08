@@ -390,6 +390,15 @@ func TestConfigV8ExecutionLifecycleAllProviders(t *testing.T) {
 	}
 }
 
+func TestConfigV8OpenAICompatibilityRejectsDecisions(t *testing.T) {
+	_, request := newConfigV8AuthIndexRouter(t)
+	body := `[{"name":"gateway","base-url":"https://example.test","models":[{"name":"chat","decisions":true}],"keys":[{"api-key":"test-key"}]}]`
+	reply := request("PUT", "/v8/management/config/api-keys/openai-compatibility", body, http.StatusBadRequest)
+	if !strings.Contains(reply, "models[0].decisions") {
+		t.Fatalf("unexpected validation error: %s", reply)
+	}
+}
+
 func TestConfigV8ExecutionCompatibilityInheritanceRoundTrip(t *testing.T) {
 	for _, reverse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reverse=%t", reverse), func(t *testing.T) {

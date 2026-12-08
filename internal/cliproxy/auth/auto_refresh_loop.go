@@ -141,7 +141,7 @@ func (l *authAutoRefreshLoop) rebuild(now time.Time) {
 
 	l.manager.mu.RLock()
 	for id, auth := range l.manager.auths {
-		next, ok := nextRefreshCheckAt(now, auth, l.interval)
+		next, ok := l.manager.nextRefreshCheckAt(now, auth, l.interval)
 		if !ok {
 			continue
 		}
@@ -281,7 +281,7 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 		manager.mu.RUnlock()
 		return
 	}
-	next, shouldSchedule := nextRefreshCheckAt(now, auth, l.interval)
+	next, shouldSchedule := manager.nextRefreshCheckAt(now, auth, l.interval)
 	shouldRefresh := manager.shouldRefresh(auth, now)
 	manager.mu.RUnlock()
 
@@ -298,7 +298,7 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 	if !manager.markRefreshPending(authID, now) {
 		manager.mu.RLock()
 		auth = manager.auths[authID]
-		next, shouldSchedule = nextRefreshCheckAt(now, auth, l.interval)
+		next, shouldSchedule = manager.nextRefreshCheckAt(now, auth, l.interval)
 		manager.mu.RUnlock()
 		if shouldSchedule {
 			l.upsert(authID, next)
@@ -310,7 +310,7 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 
 	manager.mu.RLock()
 	auth = manager.auths[authID]
-	next, shouldSchedule = nextRefreshCheckAt(now, auth, l.interval)
+	next, shouldSchedule = manager.nextRefreshCheckAt(now, auth, l.interval)
 	manager.mu.RUnlock()
 	if shouldSchedule {
 		l.upsert(authID, next)
@@ -342,7 +342,7 @@ func (l *authAutoRefreshLoop) rescheduleAfterRefresh(now time.Time, authID strin
 	if current != nil {
 		stateVersion = current.StateVersion
 	}
-	next, ok := nextRefreshCheckAt(now, scheduled, l.interval)
+	next, ok := l.manager.nextRefreshCheckAt(now, scheduled, l.interval)
 	if ok {
 		l.upsertAfterRefresh(authID, next, stateVersion)
 	} else {
@@ -365,7 +365,7 @@ func (l *authAutoRefreshLoop) applyDirty(now time.Time) {
 	for _, authID := range dirty {
 		l.manager.mu.RLock()
 		auth := l.manager.auths[authID]
-		next, ok := nextRefreshCheckAt(now, auth, l.interval)
+		next, ok := l.manager.nextRefreshCheckAt(now, auth, l.interval)
 		stateVersion := int64(0)
 		if auth != nil {
 			stateVersion = auth.StateVersion
@@ -455,6 +455,14 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 	}
 	heap.Remove(&l.queue, item.index)
 	delete(l.index, authID)
+}
+
+// nextRefreshCheckAt applies manager-level refresh policy before generic expiry scheduling.
+func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
+	if m.shouldSkipAntigravityTOSRefresh(auth) {
+		return time.Time{}, false
+	}
+	return nextRefreshCheckAt(now, auth, interval)
 }
 
 // nextRefreshCheckAt returns a next refresh check at.
