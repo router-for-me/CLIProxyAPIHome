@@ -130,8 +130,9 @@ type ModelRegistration struct {
 }
 
 type clientModelCandidateEntry struct {
-	provider string
-	models   []*ModelInfo
+	provider           string
+	models             []*ModelInfo
+	channelOAuthPicker bool
 }
 
 // ModelRegistry manages the global registry of available models
@@ -150,6 +151,8 @@ type ModelRegistry struct {
 	clientModelCandidates map[string]clientModelCandidateEntry
 	// clientProviders maps client ID to its provider identifier
 	clientProviders map[string]string
+	// clientEpochs tracks monotonic registration/unregistration epochs per client ID.
+	clientEpochs map[string]uint64
 	// mutex ensures thread-safe access to the registry
 	mutex *sync.RWMutex
 }
@@ -205,18 +208,58 @@ const LocalExecutorPrefix = "acp/"
 //   - clientProvider: Provider name (e.g., "gemini", "claude", "openai")
 //   - models: List of models that this client can provide
 func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models []*ModelInfo) {
-	r.registerClient(clientID, clientProvider, models, nil)
+	r.registerClient(clientID, clientProvider, models, nil, false)
 }
 
 // RegisterClientWithCandidates also records the models that exclusion rules match.
 // Candidates remain available even when every routable model is excluded.
 func (r *ModelRegistry) RegisterClientWithCandidates(clientID, clientProvider string, models, candidates []*ModelInfo) {
-	r.registerClient(clientID, clientProvider, models, candidates)
+	r.registerClient(clientID, clientProvider, models, candidates, false)
 }
 
-func (r *ModelRegistry) registerClient(clientID, clientProvider string, models, candidates []*ModelInfo) {
+// RegisterClientWithChannelCandidates registers a client's routable models and records
+// its exclusion candidates, optionally exposing them to channel-level OAuth pickers.
+func (r *ModelRegistry) RegisterClientWithChannelCandidates(clientID, clientProvider string, models, candidates []*ModelInfo, channelOAuthPicker bool) {
+	r.registerClient(clientID, clientProvider, models, candidates, channelOAuthPicker)
+}
+
+// ClientRegistrationEpoch returns the current monotonic registration epoch for clientID.
+func (r *ModelRegistry) ClientRegistrationEpoch(clientID string) uint64 {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	return r.clientEpochs[clientID]
+}
+
+// RegisterClientWithChannelCandidatesIfEpochCurrent registers a client's routable models and
+// candidates only if clientID's registration epoch still equals expectedEpoch and publish accepts.
+func (r *ModelRegistry) RegisterClientWithChannelCandidatesIfEpochCurrent(clientID, clientProvider string, expectedEpoch uint64, models, candidates []*ModelInfo, channelOAuthPicker bool, publish func() bool) bool {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
+	if r.clientEpochs[clientID] != expectedEpoch || (publish != nil && !publish()) {
+		return false
+	}
+	r.registerClientLocked(clientID, clientProvider, models, candidates, channelOAuthPicker)
+	return true
+}
+
+// UnregisterClientIfEpochCurrent removes a client only if its registration epoch still equals expectedEpoch.
+func (r *ModelRegistry) UnregisterClientIfEpochCurrent(clientID string, expectedEpoch uint64) bool {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if r.clientEpochs[clientID] != expectedEpoch {
+		return false
+	}
+	r.unregisterClientInternal(clientID)
+	return true
+}
+
+func (r *ModelRegistry) registerClient(clientID, clientProvider string, models, candidates []*ModelInfo, channelOAuthPicker bool) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.registerClientLocked(clientID, clientProvider, models, candidates, channelOAuthPicker)
+}
+
+func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, models, candidates []*ModelInfo, channelOAuthPicker bool) {
 	defer func() {
 		if candidates == nil {
 			delete(r.clientModelCandidates, clientID)
@@ -245,8 +288,9 @@ func (r *ModelRegistry) registerClient(clientID, clientProvider string, models, 
 			copied = append(copied, cloned)
 		}
 		r.clientModelCandidates[clientID] = clientModelCandidateEntry{
-			provider: strings.ToLower(strings.TrimSpace(clientProvider)),
-			models:   copied,
+			provider:           strings.ToLower(strings.TrimSpace(clientProvider)),
+			models:             copied,
+			channelOAuthPicker: channelOAuthPicker,
 		}
 	}()
 
@@ -277,6 +321,11 @@ func (r *ModelRegistry) registerClient(clientID, clientProvider string, models, 
 		misc.LogCredentialSeparator()
 		return
 	}
+
+	if r.clientEpochs == nil {
+		r.clientEpochs = make(map[string]uint64)
+	}
+	r.clientEpochs[clientID]++
 
 	now := time.Now()
 
@@ -582,6 +631,10 @@ func (r *ModelRegistry) UnregisterClient(clientID string) {
 
 // unregisterClientInternal handles an unregister client internal.
 func (r *ModelRegistry) unregisterClientInternal(clientID string) {
+	if r.clientEpochs == nil {
+		r.clientEpochs = make(map[string]uint64)
+	}
+	r.clientEpochs[clientID]++
 	delete(r.clientModelCandidates, clientID)
 	models, exists := r.clientModels[clientID]
 	provider, hasProvider := r.clientProviders[clientID]
@@ -703,6 +756,16 @@ func (r *ModelRegistry) GetModelCandidatesForClient(clientID string) []*ModelInf
 // GetModelCandidatesByProvider returns deduplicated pre-exclusion native model
 // candidates recorded across active clients for the given provider, sorted by ID.
 func (r *ModelRegistry) GetModelCandidatesByProvider(provider string) []*ModelInfo {
+	return r.getModelCandidatesByProvider(provider, false)
+}
+
+// GetChannelModelCandidatesByProvider returns deduplicated pre-exclusion native model
+// candidates eligible for channel-level OAuth model pickers for the given provider.
+func (r *ModelRegistry) GetChannelModelCandidatesByProvider(provider string) []*ModelInfo {
+	return r.getModelCandidatesByProvider(provider, true)
+}
+
+func (r *ModelRegistry) getModelCandidatesByProvider(provider string, channelOnly bool) []*ModelInfo {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "" {
 		return nil
@@ -716,6 +779,9 @@ func (r *ModelRegistry) GetModelCandidatesByProvider(provider string) []*ModelIn
 	for _, clientID := range slices.Sorted(maps.Keys(r.clientModelCandidates)) {
 		entry := r.clientModelCandidates[clientID]
 		if entry.provider != provider {
+			continue
+		}
+		if channelOnly && !entry.channelOAuthPicker {
 			continue
 		}
 		for _, model := range entry.models {

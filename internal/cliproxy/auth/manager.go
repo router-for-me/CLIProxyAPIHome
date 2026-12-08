@@ -400,6 +400,30 @@ func (m *Manager) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
+// PublishIfRegistrationCurrent runs publish under the per-auth update lock only
+// when the auth record still exists and matches predicate.
+func (m *Manager) PublishIfRegistrationCurrent(id string, matches func(current *Auth) bool, publish func() bool) bool {
+	if m == nil || publish == nil {
+		return false
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	unlockUpdate := m.updateLocks.lock(id)
+	defer unlockUpdate()
+	m.mu.RLock()
+	current, exists := m.auths[id]
+	if current != nil {
+		current = current.Clone()
+	}
+	m.mu.RUnlock()
+	if !exists || current == nil || (matches != nil && !matches(current)) {
+		return false
+	}
+	return publish()
+}
+
 // Update updates the value.
 func (m *Manager) Update(ctx context.Context, auth *Auth) (*Auth, error) {
 	updated, _, errUpdate := m.updateWithAcceptance(ctx, auth)

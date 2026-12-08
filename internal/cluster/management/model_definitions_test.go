@@ -201,3 +201,110 @@ func TestGetStaticModelDefinitionsIncludesDynamicCandidates(t *testing.T) {
 		t.Fatal("antigravity model-definitions retained candidate after UnregisterClient")
 	}
 }
+
+func TestGetStaticModelDefinitionsIncludesOAuthPluginCandidates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler := NewHandler(nil, nil, "", 0)
+	engine := gin.New()
+	engine.GET("/v8/management/routing/model-definitions/:channel", handler.GetStaticModelDefinitions)
+
+	modelRegistry := registry.GetGlobalRegistry()
+	const (
+		provider         = "workbuddy-issue8939"
+		oauthAuthID      = "issue-8939-home-workbuddy-oauth"
+		apiKeyAuthID     = "issue-8939-home-workbuddy-apikey"
+		claudePluginAuth = "issue-8939-home-claude-plugin"
+	)
+	t.Cleanup(func() {
+		modelRegistry.UnregisterClient(oauthAuthID)
+		modelRegistry.UnregisterClient(apiKeyAuthID)
+		modelRegistry.UnregisterClient(claudePluginAuth)
+	})
+
+	// Active OAuth plugin credential under wildcard exclusion: 0 routable models, 2 pre-exclusion candidates.
+	modelRegistry.RegisterClientWithChannelCandidates(oauthAuthID, provider, nil, []*registry.ModelInfo{
+		{ID: "wb-excluded", DisplayName: "WB Excluded", Type: provider, OwnedBy: provider},
+		{ID: "wb-keep", DisplayName: "WB Keep", Type: provider, OwnedBy: provider},
+	}, true)
+	// Coexisting API-key credential on the same plugin provider must NOT leak into the channel-level OAuth picker.
+	modelRegistry.RegisterClientWithChannelCandidates(apiKeyAuthID, provider, nil, []*registry.ModelInfo{
+		{ID: "wb-apikey-only", DisplayName: "WB API Key Only", Type: provider, OwnedBy: provider},
+	}, false)
+
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v8/management/routing/model-definitions/"+provider, nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET %s status=%d body=%s", provider, recorder.Code, recorder.Body.String())
+	}
+	var body struct {
+		Channel string               `json:"channel"`
+		Models  []registry.ModelInfo `json:"models"`
+	}
+	if errDecode := json.Unmarshal(recorder.Body.Bytes(), &body); errDecode != nil {
+		t.Fatalf("decode %s: %v", provider, errDecode)
+	}
+	if body.Channel != provider {
+		t.Fatalf("channel = %q, want %q", body.Channel, provider)
+	}
+	byID := make(map[string]registry.ModelInfo, len(body.Models))
+	for _, m := range body.Models {
+		byID[m.ID] = m
+	}
+	for _, id := range []string{"wb-excluded", "wb-keep"} {
+		info, ok := byID[id]
+		if !ok {
+			t.Fatalf("plugin model-definitions missing candidate %q; got %+v", id, body.Models)
+		}
+		if len(info.Providers) != 1 || info.Providers[0] != provider {
+			t.Fatalf("candidate %q providers = %v, want [%s]", id, info.Providers, provider)
+		}
+	}
+	if _, leaked := byID["wb-apikey-only"]; leaked {
+		t.Fatal("plugin model-definitions unexpectedly exposed API-key-only candidate wb-apikey-only")
+	}
+	// Per-credential exclusion candidates remain available for the API-key credential.
+	if perCred := modelRegistry.GetModelCandidatesForClient(apiKeyAuthID); len(perCred) != 1 || perCred[0].ID != "wb-apikey-only" {
+		t.Fatalf("GetModelCandidatesForClient(apiKeyAuthID) = %+v, want [wb-apikey-only]", perCred)
+	}
+
+	// Built-in channel overridden by an OAuth plugin merges extra dynamic candidates while preserving static metadata.
+	staticClaude := registry.GetStaticModelDefinitionsByChannel("claude")
+	if len(staticClaude) == 0 {
+		t.Fatal("expected static claude definitions")
+	}
+	staticID := staticClaude[0].ID
+	staticDisplayName := staticClaude[0].DisplayName
+	modelRegistry.RegisterClientWithChannelCandidates(claudePluginAuth, "claude", nil, []*registry.ModelInfo{
+		{ID: staticID, DisplayName: "Should Not Clobber Static"},
+		{ID: "claude-plugin-extra-8939", DisplayName: "Claude Plugin Extra"},
+	}, true)
+	recClaude := httptest.NewRecorder()
+	engine.ServeHTTP(recClaude, httptest.NewRequest(http.MethodGet, "/v8/management/routing/model-definitions/claude", nil))
+	if recClaude.Code != http.StatusOK {
+		t.Fatalf("GET claude status=%d body=%s", recClaude.Code, recClaude.Body.String())
+	}
+	var claudeBody struct {
+		Models []registry.ModelInfo `json:"models"`
+	}
+	if errDecode := json.Unmarshal(recClaude.Body.Bytes(), &claudeBody); errDecode != nil {
+		t.Fatalf("decode claude: %v", errDecode)
+	}
+	claudeByID := make(map[string]registry.ModelInfo, len(claudeBody.Models))
+	for _, m := range claudeBody.Models {
+		claudeByID[m.ID] = m
+	}
+	if extra, ok := claudeByID["claude-plugin-extra-8939"]; !ok || len(extra.Providers) != 1 || extra.Providers[0] != "claude" {
+		t.Fatalf("claude model-definitions missing plugin extra candidate: %+v", extra)
+	}
+	if got := claudeByID[staticID].DisplayName; got != staticDisplayName {
+		t.Fatalf("claude static display_name clobbered: got %q, want %q", got, staticDisplayName)
+	}
+
+	// Unregistering cleans up OAuth plugin candidates.
+	modelRegistry.UnregisterClient(oauthAuthID)
+	recAfter := httptest.NewRecorder()
+	engine.ServeHTTP(recAfter, httptest.NewRequest(http.MethodGet, "/v8/management/routing/model-definitions/"+provider, nil))
+	if recAfter.Code != http.StatusBadRequest {
+		t.Fatalf("GET %s after UnregisterClient status=%d, want 400; body=%s", provider, recAfter.Code, recAfter.Body.String())
+	}
+}

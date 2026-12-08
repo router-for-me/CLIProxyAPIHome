@@ -3749,7 +3749,7 @@ Available model metadata reflects configured `display-name`, positive `max-conte
 
 ### GET `/routing/model-definitions/:channel`
 
-Returns static model metadata for one channel. For `antigravity`, pre-exclusion native model candidates discovered from active credentials are merged into the response while preserving existing static entries and metadata.
+Returns static model metadata for one channel. For `antigravity` and channels with active OAuth plugin model discovery, pre-exclusion native model candidates discovered from active credentials are merged with any static or plugin-declared entries while preserving static metadata.
 Returned model entries include the same authoritative `providers` field described above.
 For `copilot` and `devin`, returned model `id` values are namespace-prefixed (`copilot/<id>`, `devin/<id>`) to match OAuth exclusion and alias rules before aliases and credential prefixes.
 

@@ -304,8 +304,9 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 	authKind, excluded := r.modelRegistrationAuthSettings(cfg, provider, a)
 	configModels := modelInfosFromAuthMetadata(a, homeConfigModelsMetadataKey)
 	if plugins != nil {
+		expectedEpoch := registry.GetGlobalRegistry().ClientRegistrationEpoch(a.ID)
 		result := plugins.ModelsForAuth(context.Background(), homeAuthToPluginAuth(a))
-		if r.tryRegisterPluginModelsForAuth(a, provider, excluded, result) {
+		if r.tryRegisterPluginModelsForAuth(a, provider, excluded, result, expectedEpoch) {
 			return
 		}
 	}

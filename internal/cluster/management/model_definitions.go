@@ -166,21 +166,32 @@ func (h *Handler) GetStaticModelDefinitions(c *gin.Context) {
 
 	normalizedChannel := strings.ToLower(channel)
 	models := registry.GetStaticModelDefinitionsByChannel(normalizedChannel)
+	fromStatic := models != nil
 	var candidates []*registry.ModelInfo
 	if normalizedChannel == "antigravity" {
 		candidates = registry.GetGlobalRegistry().GetModelCandidatesByProvider("antigravity")
+	} else {
+		candidates = registry.GetGlobalRegistry().GetChannelModelCandidatesByProvider(normalizedChannel)
 	}
-	if models == nil && len(candidates) == 0 {
+	if !fromStatic && h != nil && h.runtime != nil {
+		if pluginModels := h.runtime.PluginModelsForProvider(normalizedChannel); len(pluginModels) > 0 {
+			models = pluginModels
+		}
+	}
+	if !fromStatic && len(models) == 0 && len(candidates) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "unknown channel", "channel": channel})
 		return
 	}
 	for _, model := range models {
 		if model != nil {
 			model.ID = catalogRouteModelID(normalizedChannel, model.ID)
+			if !fromStatic && len(model.Providers) == 0 {
+				model.Providers = []string{normalizedChannel}
+			}
 		}
 	}
 	if len(candidates) > 0 {
-		models = mergeModelDefinitionCandidates("antigravity", models, candidates)
+		models = mergeModelDefinitionCandidates(normalizedChannel, models, candidates)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
