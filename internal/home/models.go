@@ -21,6 +21,11 @@ const (
 
 type ModelInfo = registry.ModelInfo
 
+func allowsCodexDecisions(auth *coreauth.Auth, upstream string) bool {
+	enabled, _ := auth.Metadata["decisions_enabled"].(bool)
+	return enabled && auth.AuthKind() == coreauth.AuthKindOAuth && strings.TrimSpace(auth.Attributes["api_key"]) == "" && coreauth.CanonicalModelID(upstream) == "gpt-6-luna"
+}
+
 type modelPluginSource interface {
 	ModelsForAuth(context.Context, *cpaauth.Auth) sdkpluginhost.AuthModelResult
 	ModelsForProvider(string) []sdkpluginhost.ModelInfo
@@ -403,6 +408,12 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 			models = registry.GetCodexFreeModels()
 		default:
 			models = registry.GetCodexProModels()
+		}
+
+		for _, model := range models {
+			if model != nil {
+				model.SupportsDecisions = allowsCodexDecisions(a, model.ID)
+			}
 		}
 	case "kimi", "kimi-ai":
 		models = registry.GetKimiModels()
