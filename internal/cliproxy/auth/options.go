@@ -61,6 +61,8 @@ type Options struct {
 	SessionAffinityScope string
 	// ExcludedProviders fences unavailable pools without changing session-binding namespaces.
 	ExcludedProviders []string
+	// candidatesPrevalidated means Dispatch checked availability and concurrency against each upstream model.
+	candidatesPrevalidated bool
 	// positiveWeightOnly classifies an exhausted weighted fallback, not the plugin's candidate pool.
 	positiveWeightOnly bool
 }

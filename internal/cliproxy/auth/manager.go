@@ -1565,6 +1565,11 @@ func classifyDispatchAvailability(auth *Auth, blockedModel string, blocked bool,
 		return true, blockReasonNone, time.Time{}
 	}
 
+	// An account quota also blocks models that have no failure state of their own.
+	if reason == blockReasonCooldown && auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+		return false, reason, next
+	}
+
 	// Dispatch retry rounds may wait for transient upstream failures without
 	// exposing those failures as quota state to the model registry.
 	retryRoundCooldown := isDispatchRetryRoundCooldown(auth, blockedModel, now)
@@ -1915,6 +1920,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 			return nil, m.finalizeDispatchUnavailableError(errUnavailable, normalizedProviders, routeModel, opts, excludedAuthIDs, tried, nil, defaultRequestRetry)
 		}
 
+		opts.candidatesPrevalidated = true
 		selectorBaseCtx := context.WithValue(ctx, sessionAffinityRequestedProvidersKey{}, requestedProviders)
 		var auth *Auth
 		var pluginExcluded map[string]struct{}

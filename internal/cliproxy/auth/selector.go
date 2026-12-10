@@ -212,35 +212,33 @@ func authWebsocketsEnabled(auth *Auth) bool {
 	return false
 }
 
-// collectAvailableByPriority handles a collect available by priority.
-func collectAvailableByPriority(auths []*Auth, model string, now time.Time) (available map[int][]*Auth, cooldownCount int, earliest time.Time) {
-	available = make(map[int][]*Auth)
-	for i := 0; i < len(auths); i++ {
-		candidate := auths[i]
-		blocked, reason, next := isAuthBlockedForModel(candidate, model, now)
-		if !blocked {
-			priority := authPriority(candidate)
-			available[priority] = append(available[priority], candidate)
-			continue
-		}
-		if reason == blockReasonCooldown {
-			cooldownCount++
-			if !next.IsZero() && (earliest.IsZero() || next.Before(earliest)) {
-				earliest = next
-			}
-		}
-	}
-	return available, cooldownCount, earliest
-}
-
-// getAvailableAuths returns an available auths.
-func getAvailableAuths(auths []*Auth, provider, model string, now time.Time) ([]*Auth, error) {
-	// Build the candidate view before applying availability rules.
+// getAvailableAuths selects the highest ready priority tier in stable ID order.
+func getAvailableAuths(auths []*Auth, provider, model string, now time.Time, prevalidated bool) ([]*Auth, error) {
 	if len(auths) == 0 {
 		return nil, &Error{Code: "auth_not_found", Message: "no auth candidates"}
 	}
 
-	availableByPriority, cooldownCount, earliest := collectAvailableByPriority(auths, model, now)
+	availableByPriority := make(map[int][]*Auth)
+	cooldownCount := 0
+	var earliest time.Time
+	for _, candidate := range auths {
+		if candidate == nil {
+			continue
+		}
+		if !prevalidated {
+			if blocked, reason, next := isAuthBlockedForModel(candidate, model, now); blocked {
+				if reason == blockReasonCooldown {
+					cooldownCount++
+					if !next.IsZero() && (earliest.IsZero() || next.Before(earliest)) {
+						earliest = next
+					}
+				}
+				continue
+			}
+		}
+		priority := authPriority(candidate)
+		availableByPriority[priority] = append(availableByPriority[priority], candidate)
+	}
 	if len(availableByPriority) == 0 {
 		if cooldownCount == len(auths) && !earliest.IsZero() {
 			providerForError := provider
@@ -273,7 +271,7 @@ func getAvailableAuths(auths []*Auth, provider, model string, now time.Time) ([]
 }
 
 func filterConcurrencyExcludedAuths(auths []*Auth, model string, opts Options) []*Auth {
-	if len(excludedConcurrencyCandidatesFromOptions(opts)) == 0 {
+	if opts.candidatesPrevalidated || len(excludedConcurrencyCandidatesFromOptions(opts)) == 0 {
 		return auths
 	}
 	filtered := make([]*Auth, 0, len(auths))
@@ -289,7 +287,7 @@ func filterConcurrencyExcludedAuths(auths []*Auth, model string, opts Options) [
 // Pick selects the next available auth for the provider in a round-robin manner.
 func (s *RoundRobinSelector) Pick(ctx context.Context, provider, model string, opts Options, auths []*Auth) (*Auth, error) {
 	now := time.Now()
-	available, err := getAvailableAuths(filterConcurrencyExcludedAuths(auths, model, opts), provider, model, now)
+	available, err := getAvailableAuths(filterConcurrencyExcludedAuths(auths, model, opts), provider, model, now, opts.candidatesPrevalidated)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +319,7 @@ func (s *RoundRobinSelector) ensureCursorKey(key string, limit int) {
 // Pick selects the first available auth for the provider in a deterministic manner.
 func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, opts Options, auths []*Auth) (*Auth, error) {
 	now := time.Now()
-	available, err := getAvailableAuths(filterConcurrencyExcludedAuths(auths, model, opts), provider, model, now)
+	available, err := getAvailableAuths(filterConcurrencyExcludedAuths(auths, model, opts), provider, model, now, opts.candidatesPrevalidated)
 	if err != nil {
 		return nil, err
 	}
@@ -441,7 +439,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 	if delegate == nil && isWeightedSelector(s.fallback) {
 		auths = positiveWeightAuths(auths)
 	}
-	available, err := getAvailableAuths(auths, provider, model, now)
+	available, err := getAvailableAuths(auths, provider, model, now, opts.candidatesPrevalidated)
 	if err != nil && s.rebindMode(model) != "never" {
 		return nil, err
 	}
@@ -452,7 +450,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 	}
 	if primaryID == "" {
 		entry.Debugf("session-affinity: no session ID extracted, falling back to default selector | provider=%s model=%s", provider, model)
-		selected, pending, errReserve := weighted.reserveForRequest(ctx, weightedKey, model, opts, available, nil, nil, now)
+		selected, pending, errReserve := weighted.reserveForRequest(ctx, weightedKey, opts, available, nil, nil)
 		if errReserve != nil {
 			return nil, errReserve
 		}
@@ -478,8 +476,10 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 	providers := make(map[string]bool)
 	requestProvider := sessionSelectionProvider(nil, provider)
 	for _, auth := range auths {
-		if blocked, _, _ := isAuthBlockedForModel(auth, model, now); blocked {
-			continue
+		if !opts.candidatesPrevalidated {
+			if blocked, _, _ := isAuthBlockedForModel(auth, model, now); blocked {
+				continue
+			}
 		}
 		bindingCandidates = append(bindingCandidates, auth)
 		if guardian {
@@ -594,7 +594,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 		}
 		if weighted != nil {
 			var errReserve error
-			selected, reservation, errReserve = weighted.reserveForRequest(ctx, weightedKey, model, opts, available, bindingCandidates, selected, now)
+			selected, reservation, errReserve = weighted.reserveForRequest(ctx, weightedKey, opts, available, bindingCandidates, selected)
 			if errReserve != nil {
 				return nil, errReserve
 			}
