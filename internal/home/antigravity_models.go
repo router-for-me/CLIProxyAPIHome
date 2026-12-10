@@ -31,7 +31,7 @@ import (
 )
 
 // AntigravityRequestUserAgent returns the Antigravity Hub User-Agent using
-// Home's Hub 2.37.0 floor (cl=1033035865) so OAuth and probe requests stay
+// Home's Hub 2.39.0 floor (cl=1038497264) so OAuth and probe requests stay
 // aligned even when go.mod pins an older SDK release.
 func AntigravityRequestUserAgent(configured string) string {
 	return defaultAntigravityModelUserAgent(configured)

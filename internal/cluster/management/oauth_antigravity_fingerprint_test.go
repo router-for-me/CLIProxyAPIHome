@@ -30,8 +30,8 @@ func TestAntigravityLoadCodeAssistUsesSDKFingerprint(t *testing.T) {
 		if want := home.AntigravityRequestUserAgent(""); gotUA != want {
 			t.Errorf("User-Agent = %q, want Home Hub fingerprint %q", gotUA, want)
 		}
-		if !strings.Contains(gotUA, "antigravity/hub/2.37.0") || !strings.Contains(gotUA, "cl=1033035865") {
-			t.Errorf("User-Agent = %q, want Hub 2.37.0 floor with cl=1033035865", gotUA)
+		if !strings.Contains(gotUA, "antigravity/hub/2.39.0") || !strings.Contains(gotUA, "cl=1038497264") {
+			t.Errorf("User-Agent = %q, want Hub 2.39.0 floor with cl=1038497264", gotUA)
 		}
 		for _, name := range []string{"Accept", "X-Goog-Api-Client"} {
 			if got := req.Header.Get(name); got != "" {
@@ -79,8 +79,8 @@ func TestAntigravityOnboardUserUsesPureGoHubFingerprintAndCamelCaseProtoJSON(t *
 		if gotUA != wantUA {
 			t.Errorf("User-Agent = %q, want %q", gotUA, wantUA)
 		}
-		if !strings.Contains(gotUA, "antigravity/hub/2.37.0") || !strings.Contains(gotUA, "cl=1033035865") {
-			t.Errorf("User-Agent = %q, want Hub 2.37.0 floor with cl=1033035865", gotUA)
+		if !strings.Contains(gotUA, "antigravity/hub/2.39.0") || !strings.Contains(gotUA, "cl=1038497264") {
+			t.Errorf("User-Agent = %q, want Hub 2.39.0 floor with cl=1038497264", gotUA)
 		}
 		if strings.Contains(gotUA, "google-api-nodejs-client/") || strings.Contains(gotUA, "gl-node") {
 			t.Errorf("User-Agent still carries legacy nodejs suffix: %q", gotUA)

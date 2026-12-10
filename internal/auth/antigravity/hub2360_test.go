@@ -6,9 +6,15 @@ import (
 	"time"
 )
 
-func TestHub2370UserAgentAndChangelistFloor(t *testing.T) {
-	if HubFallbackVersion != "2.37.0" {
-		t.Fatalf("HubFallbackVersion = %q, want 2.37.0", HubFallbackVersion)
+func TestHub2390UserAgentAndChangelistFloor(t *testing.T) {
+	if HubFallbackVersion != "2.39.0" {
+		t.Fatalf("HubFallbackVersion = %q, want 2.39.0", HubFallbackVersion)
+	}
+	if got := HubChangelists["2.39.0"]; got != "1038497264" {
+		t.Fatalf("HubChangelists[2.39.0] = %q, want 1038497264", got)
+	}
+	if got := HubChangelists["2.38.0"]; got != "1035709027" {
+		t.Fatalf("HubChangelists[2.38.0] = %q, want 1035709027", got)
 	}
 	if got := HubChangelists["2.37.0"]; got != "1033035865" {
 		t.Fatalf("HubChangelists[2.37.0] = %q, want 1033035865", got)
@@ -20,8 +26,8 @@ func TestHub2370UserAgentAndChangelistFloor(t *testing.T) {
 		t.Fatalf("HubChangelists[2.35.2] = %q, want 1029311855", got)
 	}
 	ua := RequestUserAgent("")
-	if !strings.Contains(ua, "antigravity/hub/2.37.0") || !strings.Contains(ua, "cl=1033035865") {
-		t.Fatalf("RequestUserAgent(empty) = %q, want Hub 2.37.0 with cl=1033035865", ua)
+	if !strings.Contains(ua, "antigravity/hub/2.39.0") || !strings.Contains(ua, "cl=1038497264") {
+		t.Fatalf("RequestUserAgent(empty) = %q, want Hub 2.39.0 with cl=1038497264", ua)
 	}
 }
 

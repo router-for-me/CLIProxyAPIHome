@@ -4512,7 +4512,7 @@ func TestAntigravityReviewFindingsQuotaRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("Finding 11 & 12: trailing DNS dot X-Goog-User-Project and Hub 2.37.0 CL 1033035865 default UA", func(t *testing.T) {
+	t.Run("Finding 11 & 12: trailing DNS dot X-Goog-User-Project and Hub 2.39.0 CL 1038497264 default UA", func(t *testing.T) {
 		if !shouldOmitAntigravityUserProjectHeader("", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
 			t.Fatal("consumer must omit X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
 		}
@@ -4520,8 +4520,8 @@ func TestAntigravityReviewFindingsQuotaRegressions(t *testing.T) {
 			t.Fatal("enterprise must keep X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
 		}
 		ua := antigravityauth.RequestUserAgent("")
-		if !strings.Contains(ua, "antigravity/hub/2.37.0") || !strings.Contains(ua, "cl=1033035865") {
-			t.Fatalf("default UA = %q, want Hub 2.37.0 + cl=1033035865", ua)
+		if !strings.Contains(ua, "antigravity/hub/2.39.0") || !strings.Contains(ua, "cl=1038497264") {
+			t.Fatalf("default UA = %q, want Hub 2.39.0 + cl=1038497264", ua)
 		}
 	})
 }

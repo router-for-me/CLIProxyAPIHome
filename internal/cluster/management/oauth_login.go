@@ -56,7 +56,7 @@ const (
 	antigravityCallbackPort                           = 51121
 	antigravityDailyAPIEndpoint                       = "https://daily-cloudcode-pa.googleapis.com"
 	antigravityAPIVersion                             = "v1internal"
-	antigravityFallbackVersion                        = "2.37.0"
+	antigravityFallbackVersion                        = "2.39.0"
 	antigravityLoadCodeAssistModeFullEligibilityCheck = "FULL_ELIGIBILITY_CHECK"
 	antigravityOnboardOperationTimeout                = 30 * time.Second
 	antigravityOnboardMaxPollAttempts                 = 30

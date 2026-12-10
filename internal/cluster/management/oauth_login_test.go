@@ -609,8 +609,8 @@ func TestAntigravityOAuthInBandRPCErrorsAndOnboardingExhaustion(t *testing.T) {
 }
 
 func TestAntigravityOnboardUserSinglePostAndLROGetPolling(t *testing.T) {
-	if antigravityFallbackVersion != "2.37.0" {
-		t.Fatalf("antigravityFallbackVersion = %q, want 2.37.0", antigravityFallbackVersion)
+	if antigravityFallbackVersion != "2.39.0" {
+		t.Fatalf("antigravityFallbackVersion = %q, want 2.39.0", antigravityFallbackVersion)
 	}
 	if antigravityOnboardPollInterval != time.Second {
 		t.Fatalf("antigravityOnboardPollInterval = %v, want 1s", antigravityOnboardPollInterval)

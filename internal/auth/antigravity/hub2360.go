@@ -9,14 +9,14 @@ import (
 )
 
 const (
-	// HubFallbackVersion is the minimum Hub version floor for Hub 2.37.0 parity.
-	HubFallbackVersion = "2.37.0"
+	// HubFallbackVersion is the minimum Hub version floor for Hub 2.39.0 parity.
+	HubFallbackVersion = "2.39.0"
 	// HubPlatform matches native Antigravity Hub darwin/arm64 platform metadata.
 	HubPlatform = "os_type=darwin; arch=arm64"
 )
 
 // HubChangelists maps Antigravity Hub versions to their canonical CL numbers,
-// preserving historical entries alongside Hub 2.37.0 (CL 1033035865).
+// preserving historical entries alongside Hub 2.39.0 (CL 1038497264).
 var HubChangelists = map[string]string{
 	"2.23.0": "998057262",
 	"2.24.0": "1000335682",
@@ -30,10 +30,12 @@ var HubChangelists = map[string]string{
 	"2.35.2": "1029311855",
 	"2.36.0": "1031268331",
 	"2.37.0": "1033035865",
+	"2.38.0": "1035709027",
+	"2.39.0": "1038497264",
 }
 
 // RequestUserAgent returns the configured User-Agent when provided (normalized via
-// cpasdkauth), or a Hub User-Agent enforcing at least Hub 2.37.0 / CL 1033035865
+// cpasdkauth), or a Hub User-Agent enforcing at least Hub 2.39.0 / CL 1038497264
 // across both default and cpadev builds.
 func RequestUserAgent(configured string) string {
 	ua := strings.TrimSpace(cpasdkauth.AntigravityRequestUserAgent(configured))
