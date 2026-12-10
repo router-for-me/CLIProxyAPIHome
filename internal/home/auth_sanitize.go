@@ -34,6 +34,7 @@ func SanitizeAuthForDownstream(auth *coreauth.Auth, cfg *config.Config) (*coreau
 	out.LastRefreshError = nil
 	out.CredentialCooldowns = nil
 	out.CredentialObservedAt = time.Time{}
+	out.DevinQuotaObservedAt = time.Time{}
 	out.QuotaResetAt = time.Time{}
 	delete(out.Attributes, antigravityModelEnumScopeAttribute)
 	if scope := antigravityModelEnumScopeForMode(auth, resolveAntigravityAICodeMode(cfg)); scope != "" {

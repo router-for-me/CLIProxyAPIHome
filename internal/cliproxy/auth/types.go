@@ -98,6 +98,8 @@ type Auth struct {
 	// CredentialCooldowns preserves SDK cooldown layers across transactions and restarts.
 	CredentialCooldowns  []cpaauth.CooldownStateRecord `json:"credential_cooldowns,omitempty"`
 	CredentialObservedAt time.Time                     `json:"credential_observed_at,omitzero"`
+	// DevinQuotaObservedAt fences exhausted reports predating a confirmed quota recovery; it is not an OAuth refresh.
+	DevinQuotaObservedAt time.Time `json:"devin_quota_observed_at,omitzero"`
 	// QuotaResetAt fences quota feedback for all models after an operator clears the credential.
 	QuotaResetAt time.Time `json:"quota_reset_at,omitzero"`
 	// ModelStates tracks per-model runtime availability data.

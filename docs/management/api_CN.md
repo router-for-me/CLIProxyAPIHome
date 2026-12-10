@@ -3164,7 +3164,7 @@ Claude 的套餐信息来自 `/api/oauth/profile`；资料请求失败或未识�
 
 Provider 未报告该能力或没有可靠观测时，`reset_credits` 为 `null`。该字段只在详情响应中提供，不包含在 `GET /quota/credentials` 列表项里。`available_count` 是 Provider 最近一次报告的当前可用次数，`observed_at` 是该次 reset-credit 观测时间，`credits` 是经过数量限制并按过期时间排序的当前可用 Codex rate-limit reset credit 列表。usage 汇总提供正数次数、但独立详情请求失败时，`available_count` 保持本次最新值，`credits` 为空且 `collection_status=partial`；旧数量和已过期详情不会继续表现为当前数据。credit 条目只暴露状态和时间元数据，不返回 Provider 的 reset-credit 标识。该 endpoint 只读，不会消费 reset credit。
 
-定时额度 collector 每 1 分钟扫描一次。只有 Home 在最近 30 分钟内收到过该凭证的 usage，且这批 usage 晚于上次主动探测已消费的活动水位时，才会主动探测该凭证；恰好 30 分钟未使用视为不活跃。Home 使用精确接收时间记录活动。claim lease 时只捕获具备资格的活动水位，不立即消费；只有成功或失败的探测结果完成入库后才消费该水位，因此其他 Home 可以接管已放弃且过期的 lease，探测期间收到的新 usage 也会继续保持待处理。新的 usage 不会绕过 snapshot freshness、`next_probe_at`、已有 DB lease 或额度 retry backoff，只会让凭证在其他调度条件到期后具备下一次定时探测资格。活动水位属于内部 runtime 状态，不通过这些 API 暴露。
+定时额度 collector 每 1 分钟扫描一次。通常，只有 Home 在最近 30 分钟内收到过该凭证的 usage，且这批 usage 晚于上次主动探测已消费的活动水位时，才会主动探测该凭证；恰好 30 分钟未使用视为不活跃。Devin 凭证仍在配额冷却期间是例外：即使没有流量，Home 也会每小时复查。只有新探测确认日、周余额均为正，才会提前解除对应范围的配额冷却；余额缺失或为零不会放行。Home 使用精确接收时间记录活动。claim lease 时只捕获具备资格的活动水位，不立即消费；只有成功或失败的探测结果完成入库后才消费该水位，因此其他 Home 可以接管已放弃且过期的 lease，探测期间收到的新 usage 也会继续保持待处理。新的 usage 不会绕过 snapshot freshness、`next_probe_at`、已有 DB lease 或额度 retry backoff，只会让凭证在其他调度条件到期后具备下一次定时探测资格。活动水位属于内部 runtime 状态，不通过这些 API 暴露。
 
 usage 活动归属于通过 `auth_index` 解析出的当前 DB 凭证，因此委托 executor 上报的 Provider 不会阻止定时采集；Provider 专用的被动观测仍要求上报 Provider 与凭证 Provider 一致。定时扫描发现已过期的 `collecting` lease 且没有可恢复的近期活动水位时，会清除 lease 并把采集状态恢复为 `idle`，不会再次请求上游。
 
@@ -4361,7 +4361,7 @@ Guardian 选择历史存入数据库，跨 Home 节点、配置重载和重启�
 | `oauth.providers.codex.live-media-relay.public-ip` | string | 中继公布的地址。 |
 | `oauth.providers.codex.live-media-relay.udp-port-min` / `udp-port-max` | integer | 中继 UDP 端口范围。 |
 | `oauth.providers.codex.live-media-relay.ice-servers` | object array | 每项包含 `urls` 和可选 `username` / `credential`；JSON 读取隐藏后两者。 |
-| `oauth.providers.devin.model-level-cooling` | boolean | 仅冷却报告日／周配额耗尽的模型。 |
+| `oauth.providers.devin.model-level-cooling` | boolean | 仅冷却报告日／周配额耗尽的模型。热开启时解除现有账号配额对其他模型的限制，但不清除这些模型自身的冷却。 |
 | `upstream.claude.model-level-cooling` | boolean | 将 Claude 额度冷却限定到模型。 |
 | `upstream.claude.tool-search` | boolean | 在 Claude Responses 路由上启用 Codex 客户端 `tool_search`（支持时使用 Anthropic 原生 tool search）；默认 `false` 保持引入 tool_search 之前的行为。 |
 | `upstream.claude.disable-claude-cloak-mode` | boolean | 禁用 Claude OAuth 和显式启用 CLI 指纹的 API Key 请求的 cloaking。 |

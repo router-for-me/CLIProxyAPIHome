@@ -302,6 +302,10 @@ func (m *Manager) resultObservationStale(auth *Auth, result Result, resultModel 
 	// A transient model-capacity 429 has a retry window but does not consume quota.
 	quotaFailure := statusCodeFromResult(result.Error) == http.StatusTooManyRequests &&
 		(credentialScope || result.Error.Code != sdk.ErrorCodeTransientRateLimit) && !sdk.SkipsCredentialCooldown(sdkError(result.Error))
+	if quotaFailure && strings.EqualFold(auth.Provider, "devin") && !result.ObservedAt.After(auth.DevinQuotaObservedAt) &&
+		(credentialScope || !(sdk.CredentialResultPolicy{DevinModelLevelCooling: true}).CredentialScopedFailure(auth.Provider, sdkError(result.Error), true)) {
+		return true
+	}
 	if (quotaFailure || result.Success) && !result.ObservedAt.After(auth.QuotaResetAt) {
 		return true
 	}
@@ -635,6 +639,7 @@ func (m *Manager) adoptPersistedResultState(result Result, resultModel string, p
 	}
 	local.CredentialCooldowns = sdk.CloneCredentialCooldowns(persisted.CredentialCooldowns)
 	local.CredentialObservedAt = persisted.CredentialObservedAt
+	local.DevinQuotaObservedAt = persisted.DevinQuotaObservedAt
 	local.QuotaResetAt = persisted.QuotaResetAt
 	if persisted.Quota.Reason == "credential_quota" {
 		local.Quota = persisted.Quota

@@ -10,7 +10,11 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
 
 const devinQuotaFixture = `{"userStatus":{"planStatus":{"planInfo":{"planName":"pro"},"planEnd":"2026-11-11T08:42:00Z","dailyQuotaRemainingPercent":65,"weeklyQuotaRemainingPercent":"83","dailyQuotaResetAtUnix":"1793980800","weeklyQuotaResetAtUnix":1794153600}}}`
@@ -65,6 +69,189 @@ func TestParseDevinQuotaRejectsExpiredCycle(t *testing.T) {
 	if errParse != nil || len(windows) != 1 || windows[0].ID != "devin-weekly" || windows[0].Remaining == nil || *windows[0].Remaining != 83 {
 		t.Fatalf("expired daily cycle survived or current weekly cycle was lost: windows=%+v error=%v", windows, errParse)
 	}
+}
+
+func TestDevinIdleQuotaRevalidationReleasesOnlyAfterBothWindowsRecover(t *testing.T) {
+	repo := newCollectorTestRepository(t)
+	ctx := t.Context()
+	const id = "idle-devin"
+	now := time.Date(2026, 11, 6, 5, 0, 0, 0, time.UTC)
+	delay := 8 * time.Hour
+	at := now.Add(-time.Minute)
+	until := at.Add(delay)
+	a := &coreauth.Auth{ID: id, Index: id, Provider: "devin", Status: coreauth.StatusError,
+		Metadata:    map[string]any{"auth_kind": "oauth", "type": "devin", "api_key": "test"},
+		Unavailable: true, NextRetryAfter: until, CredentialObservedAt: at,
+		Quota: coreauth.QuotaState{Exceeded: true, Reason: "credential_quota", Scope: "credential", NextRecoverAt: until},
+	}
+	if _, err := repo.UpsertAuth(ctx, a, "register"); err != nil {
+		t.Fatal(err)
+	}
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		body := devinQuotaFixture
+		switch hits.Add(1) {
+		case 1:
+			body = strings.Replace(body, `"weeklyQuotaRemainingPercent":"83"`, `"weeklyQuotaRemainingPercent":0`, 1)
+		case 2:
+			body = `{"userStatus":{"planStatus":{"dailyQuotaRemainingPercent":65}}}`
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	collector := NewCollector(repo, Options{Owner: "check", DevinQuotaURL: srv.URL, Now: func() time.Time { return now }})
+	t.Cleanup(collector.Stop)
+	for i, dt := range []time.Duration{0, 59 * time.Minute, time.Hour, 2 * time.Hour, 3 * time.Hour} {
+		now = at.Add(time.Minute + dt)
+		collector.collect(ctx)
+		current, _, err := repo.GetAuth(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.Quota.Exceeded != (i < 3) || hits.Load() != []int32{1, 1, 2, 3, 3}[i] {
+			t.Fatalf("pass %d: hits=%d, quota=%+v", i, hits.Load(), current.Quota)
+		}
+		if !current.LastRefreshedAt.IsZero() {
+			t.Fatal("quota probe was treated as OAuth token rotation")
+		}
+	}
+}
+
+func TestDevinProbeFences(t *testing.T) {
+	for _, name := range []string{"expired lease", "same owner new lease", "other owner", "replaced session", "newer quota"} {
+		t.Run(name, func(t *testing.T) {
+			repo := newCollectorTestRepository(t)
+			ctx := t.Context()
+			at := time.Now().UTC().Truncate(time.Microsecond)
+			var elapsed atomic.Int64
+			now := func() time.Time { return at.Add(time.Duration(elapsed.Load())) }
+			until := at.Add(5 * time.Hour)
+			a := &coreauth.Auth{ID: "probe-fence", Index: "probe-fence", Provider: "devin", Status: coreauth.StatusError, Unavailable: true, NextRetryAfter: until, CredentialObservedAt: at.Add(-time.Minute),
+				Quota: coreauth.QuotaState{Exceeded: true, Scope: "credential", Reason: "credential_quota", NextRecoverAt: until}, Metadata: map[string]any{"type": "devin", "auth_kind": "oauth", "api_key": "first"}}
+			if _, err := repo.UpsertAuth(ctx, a, "register"); err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				switch name {
+				case "expired lease", "same owner new lease", "other owner":
+					elapsed.Store(int64(2 * time.Minute))
+					if name != "expired lease" {
+						owner := "node"
+						if name == "other owner" {
+							owner = "peer"
+						}
+						claimed, err := repo.ForceClaimEligibleQuotaProbe(ctx, a.ID, owner, now(), time.Minute)
+						if err != nil || !claimed {
+							t.Errorf("reclaim = %v, %v", claimed, err)
+						}
+					}
+				case "replaced session", "newer quota":
+					elapsed.Store(int64(time.Second))
+					_, _, _, err := repo.MutateAuth(ctx, a.ID, "update", func(s *coreauth.Auth) bool {
+						if name == "replaced session" {
+							s.Metadata["api_key"] = "replacement"
+						} else {
+							s.CredentialObservedAt = now()
+						}
+						return true
+					})
+					if err != nil {
+						t.Error(err)
+					}
+				}
+				_, _ = w.Write([]byte(`{"userStatus":{"planStatus":{"dailyQuotaRemainingPercent":65,"weeklyQuotaRemainingPercent":83}}}`))
+			}))
+			defer srv.Close()
+			c := NewCollector(repo, Options{Owner: "node", Now: now, DevinQuotaURL: srv.URL})
+			t.Cleanup(c.Stop)
+			c.collectCredential(ctx, a, true)
+			s, _, err := repo.GetAuth(ctx, a.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if requests.Load() != 1 || !s.Quota.Exceeded || !s.Quota.NextRecoverAt.Equal(until) || !s.DevinQuotaObservedAt.IsZero() {
+				t.Fatalf("stale %s: requests=%d quota=%+v", name, requests.Load(), s.Quota)
+			}
+		})
+	}
+}
+
+func TestDevinPeerDispatchAfterProbeAndReplay(t *testing.T) {
+	repo := newCollectorTestRepository(t)
+	ctx := t.Context()
+	const id, provider, metered, guard, free = "devin-peer", "devin", "metered", "guarded", "free"
+	seed := &coreauth.Auth{ID: id, Index: id, Provider: provider, Status: coreauth.StatusActive, Metadata: map[string]any{"type": "devin", "auth_kind": "oauth", "api_key": "test"}}
+	if _, err := repo.UpsertAuth(ctx, seed, "register"); err != nil {
+		t.Fatal(err)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(id, provider, []*registry.ModelInfo{{ID: metered}, {ID: guard}, {ID: free}})
+	t.Cleanup(func() { reg.UnregisterClient(id) })
+	loadPeer := func(modelPolicy bool) *coreauth.Manager {
+		t.Helper()
+		adapter := cluster.NewRuntimeAdapter(repo, "")
+		if err := adapter.LoadIndex(ctx); err != nil {
+			t.Fatal(err)
+		}
+		m := coreauth.NewManager(adapter, nil, nil)
+		t.Cleanup(m.Shutdown)
+		m.SetConfig(&config.Config{CredentialRules: sdk.CredentialResultPolicy{DevinModelLevelCooling: modelPolicy}})
+		for _, row := range adapter.ListMinimalAuths() {
+			if _, err := m.Register(coreauth.WithSkipPersist(ctx), row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return m
+	}
+	dispatch := func(m *coreauth.Manager, model string, want bool) {
+		t.Helper()
+		selected, err := m.Dispatch(ctx, []string{provider}, model, coreauth.Options{})
+		if (err == nil) != want || (want && (selected == nil || selected.Auth == nil || selected.Auth.ID != id)) {
+			t.Fatalf("Dispatch(%s) success=%v, want %v: %v", model, err == nil, want, err)
+		}
+	}
+	at := time.Now().UTC().Add(-time.Minute)
+	delay := 4 * time.Hour
+	node := loadPeer(false)
+	if err := node.MarkResult(ctx, coreauth.Result{AuthID: id, Provider: provider, Model: guard, ObservedAt: at, Error: &coreauth.Error{HTTPStatus: 403, Code: coreauth.ErrorCodeForceCooldown, Message: "forbidden"}}); err != nil {
+		t.Fatal(err)
+	}
+	exhausted := coreauth.Result{AuthID: id, Provider: provider, Model: metered, ObservedAt: at.Add(time.Second), CredentialScope: true, RetryAfter: &delay, Error: &coreauth.Error{HTTPStatus: 429, Message: "weekly usage quota exhausted"}}
+	if err := node.MarkResult(ctx, exhausted); err != nil {
+		t.Fatal(err)
+	}
+	dispatch(loadPeer(false), free, false)
+	node.SetConfig(&config.Config{CredentialRules: sdk.CredentialResultPolicy{DevinModelLevelCooling: true}})
+	if err := node.ClearDisabledCooldownStates(ctx); err != nil {
+		t.Fatal(err)
+	}
+	peer := loadPeer(true)
+	dispatch(peer, free, true)
+	dispatch(peer, guard, false)
+	dispatch(peer, metered, false)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"userStatus":{"planStatus":{"dailyQuotaRemainingPercent":65,"weeklyQuotaRemainingPercent":83}}}`))
+	}))
+	defer srv.Close()
+	c := NewCollector(repo, Options{Owner: "collector", DevinQuotaURL: srv.URL})
+	t.Cleanup(c.Stop)
+	c.collect(ctx)
+	if err := peer.MarkResult(ctx, exhausted); err != nil {
+		t.Fatal(err)
+	}
+	saved, _, err := repo.GetAuth(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.DevinQuotaObservedAt.IsZero() || saved.Quota.Exceeded || !saved.ModelStates[guard].NextRetryAfter.Equal(at.Add(30*time.Minute)) {
+		t.Fatalf("after replay quota=%+v, guard=%+v", saved.Quota, saved.ModelStates[guard])
+	}
+	restarted := loadPeer(true)
+	dispatch(restarted, metered, true)
+	dispatch(restarted, guard, false)
+	dispatch(restarted, free, true)
 }
 
 func TestCollectorPersistsDevinBodyAuthenticatedQuota(t *testing.T) {

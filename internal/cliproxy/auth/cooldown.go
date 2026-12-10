@@ -160,8 +160,8 @@ func (m *Manager) ClearQuotaCooldown(ctx context.Context, credentialID, model st
 	return result, nil
 }
 
-// ClearDisabledCooldownStates clears request-error and quota cooldown state
-// covered by the global or auth-scoped disable-cooling setting.
+// ClearDisabledCooldownStates reconciles ordinary cooldowns with disable-cooling
+// and converts active Devin account quotas when model-level cooling is enabled.
 // Cluster-backed stores are mutated through StateMutator so the persisted row
 // remains authoritative across Home nodes.
 func (m *Manager) ClearDisabledCooldownStates(ctx context.Context) error {
@@ -206,8 +206,7 @@ func (m *Manager) clearDisabledCooldownStates(ctx context.Context, forceFence bo
 	for authID, auth := range m.auths {
 		_, needsFence := fenceAuthIDs[authID]
 		if strings.TrimSpace(authID) != "" &&
-			m.quotaCooldownDisabledForAuth(auth) &&
-			(needsFence || hasDisabledCooldownState(auth, now)) {
+			((m.quotaCooldownDisabledForAuth(auth) && (needsFence || hasDisabledCooldownState(auth, now))) || m.needsDevinQuotaRescope(auth, now)) {
 			authIDs = append(authIDs, authID)
 		}
 	}
@@ -273,7 +272,7 @@ func (m *Manager) clearDisabledCooldownStates(ctx context.Context, forceFence bo
 	failedAuthIDs := make(map[string]struct{})
 	for _, authID := range authIDs {
 		_, errMutate := m.mutateCooldownState(ctx, authID, now, true, func(auth *Auth) bool {
-			return clearDisabledCooldownState(auth, now)
+			return m.applyCoolingPolicy(auth, now)
 		})
 		if errMutate != nil {
 			failedAuthIDs[authID] = struct{}{}
@@ -319,7 +318,7 @@ func (m *Manager) clearLocalDisabledCooldownState(ctx context.Context, authID st
 		unlockUpdate()
 		return nil, false
 	}
-	changed := clearDisabledCooldownState(auth, now)
+	changed := m.applyCoolingPolicy(auth, now)
 	snapshot := auth.Clone()
 	m.mu.Unlock()
 	unlockUpdate()
@@ -328,6 +327,13 @@ func (m *Manager) clearLocalDisabledCooldownState(ctx context.Context, authID st
 		m.ReconcileRegistryModelStates(ctx, authID)
 	}
 	return snapshot, changed
+}
+
+func (m *Manager) applyCoolingPolicy(auth *Auth, now time.Time) bool {
+	if m.quotaCooldownDisabledForAuth(auth) {
+		return clearDisabledCooldownState(auth, now)
+	}
+	return m.needsDevinQuotaRescope(auth, now) && rescopeDevinQuota(auth, now)
 }
 
 func hasDisabledCooldownState(auth *Auth, now time.Time) bool {
@@ -914,6 +920,7 @@ func (m *Manager) adoptPersistedCooldownState(persisted *Auth, now time.Time) (*
 	}
 	local.CredentialCooldowns = persistedClone.CredentialCooldowns
 	local.CredentialObservedAt = persistedClone.CredentialObservedAt
+	local.DevinQuotaObservedAt = persistedClone.DevinQuotaObservedAt
 	local.QuotaResetAt = persistedClone.QuotaResetAt
 	local.StateVersion = persistedClone.StateVersion
 	local.Disabled = persistedClone.Disabled

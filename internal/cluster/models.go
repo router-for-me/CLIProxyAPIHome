@@ -625,6 +625,7 @@ type AuthIndex struct {
 	NextRetryAfter       time.Time
 	CredentialCooldowns  []coreauth.CredentialCooldownRecord
 	CredentialObservedAt time.Time
+	DevinQuotaObservedAt time.Time
 	QuotaResetAt         time.Time
 	Quota                coreauth.QuotaState
 	ModelStates          map[string]*coreauth.ModelState
