@@ -95,6 +95,11 @@ type Auth struct {
 	NextRefreshAfter time.Time `json:"next_refresh_after"`
 	// NextRetryAfter is the earliest time a retry should retrigger.
 	NextRetryAfter time.Time `json:"next_retry_after"`
+	// CredentialCooldowns preserves SDK cooldown layers across transactions and restarts.
+	CredentialCooldowns  []cpaauth.CooldownStateRecord `json:"credential_cooldowns,omitempty"`
+	CredentialObservedAt time.Time                     `json:"credential_observed_at,omitzero"`
+	// QuotaResetAt fences quota feedback for all models after an operator clears the credential.
+	QuotaResetAt time.Time `json:"quota_reset_at,omitzero"`
 	// ModelStates tracks per-model runtime availability data.
 	ModelStates map[string]*ModelState `json:"model_states,omitempty"`
 
@@ -132,6 +137,8 @@ type RecentRequestBucket struct {
 	Success int64  `json:"success"`
 	Failed  int64  `json:"failed"`
 }
+
+type CredentialCooldownRecord = cpaauth.CooldownStateRecord
 
 // QuotaState contains limiter tracking data for a credential.
 type QuotaState struct {
@@ -248,6 +255,7 @@ func (a *Auth) Clone() *Auth {
 		return nil
 	}
 	copyAuth := *a
+	copyAuth.CredentialCooldowns = cpaauth.CloneCredentialCooldowns(a.CredentialCooldowns)
 	copyAuth.ProxyConnectionPool = a.ProxyConnectionPool.Clone()
 	copyAuth.LastError = cloneError(a.LastError)
 	copyAuth.LastRefreshError = cloneError(a.LastRefreshError)

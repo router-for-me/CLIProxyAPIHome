@@ -124,7 +124,7 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, en
 			attrs["api_key"] = key
 		}
 		metadata := map[string]any{}
-		if errOptions := addV8CredentialOptions(entry, attrs, metadata); errOptions != nil {
+		if errOptions := addV8CredentialOptions(provider, entry, attrs, metadata); errOptions != nil {
 			return nil, errOptions
 		}
 		if entry.DisableCooling != nil {
@@ -186,7 +186,7 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) ([]*core
 			"api_key": key,
 		}
 		metadata := map[string]any{}
-		if errOptions := addV8CredentialOptions(ck, attrs, metadata); errOptions != nil {
+		if errOptions := addV8CredentialOptions("claude", ck, attrs, metadata); errOptions != nil {
 			return nil, errOptions
 		}
 		if ck.DisableCooling != nil {
@@ -261,7 +261,7 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 			"api_key": key,
 		}
 		metadata := map[string]any{}
-		if errOptions := addV8CredentialOptions(entry, attrs, metadata); errOptions != nil {
+		if errOptions := addV8CredentialOptions(provider, entry, attrs, metadata); errOptions != nil {
 			return nil, errOptions
 		}
 		if entry.DisableCooling != nil {
@@ -286,12 +286,6 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 		}
 		if baseURL != "" {
 			attrs["base_url"] = baseURL
-		}
-		if entry.Websockets {
-			attrs["websockets"] = "true"
-		}
-		if provider == "codex" && entry.AlphaSearch {
-			attrs[coreauth.AttributeCodexAlphaSearch] = "true"
 		}
 		if hash := diff.ComputeCodexModelsHash(entry.Models); hash != "" {
 			attrs["models_hash"] = hash
@@ -357,10 +351,10 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) ([]*co
 				"provider_key": providerKey,
 			}
 			metadata := map[string]any{}
-			if errOptions := addV8CredentialOptions(compat, attrs, metadata); errOptions != nil {
+			if errOptions := addV8CredentialOptions(providerName, compat, attrs, metadata); errOptions != nil {
 				return nil, errOptions
 			}
-			if errOptions := addV8CredentialOptions(entry, attrs, metadata); errOptions != nil {
+			if errOptions := addV8CredentialOptions(providerName, entry, attrs, metadata); errOptions != nil {
 				return nil, errOptions
 			}
 			if disableCooling != nil {
@@ -408,7 +402,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) ([]*co
 				"provider_key": providerKey,
 			}
 			metadata := map[string]any{}
-			if errOptions := addV8CredentialOptions(compat, attrs, metadata); errOptions != nil {
+			if errOptions := addV8CredentialOptions(providerName, compat, attrs, metadata); errOptions != nil {
 				return nil, errOptions
 			}
 			if disableCooling != nil {
@@ -468,7 +462,7 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) ([]*co
 			"provider_key": providerName,
 		}
 		metadata := map[string]any{}
-		if errOptions := addV8CredentialOptions(compat, attrs, metadata); errOptions != nil {
+		if errOptions := addV8CredentialOptions(providerName, compat, attrs, metadata); errOptions != nil {
 			return nil, errOptions
 		}
 		if compat.DisableCooling != nil {

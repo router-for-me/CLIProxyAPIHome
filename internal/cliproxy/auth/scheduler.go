@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
 
@@ -234,15 +235,15 @@ func (c readyRetryCounts) count(round, defaultRetry int) int {
 
 // readyView holds the selection order for round-robin traversal.
 type readyView struct {
-	flat   []*scheduledAuth
-	cursor int
+	flat       []*scheduledAuth
+	lastPicked string
 }
 
 // cooldownQueue is the blocked auth collection ordered by next retry time during rebuilds.
 type cooldownQueue []*scheduledAuth
 
 type readyViewCursorState struct {
-	cursor int
+	lastPicked string
 }
 
 type readyBucketCursorState struct {
@@ -252,7 +253,7 @@ type readyBucketCursorState struct {
 
 // snapshotReadyViewCursors snapshots a ready view cursors.
 func snapshotReadyViewCursors(view readyView) readyViewCursorState {
-	return readyViewCursorState{cursor: view.cursor}
+	return readyViewCursorState{lastPicked: view.lastPicked}
 }
 
 // restoreReadyViewCursors restores a ready view cursors.
@@ -261,21 +262,7 @@ func restoreReadyViewCursors(view *readyView, state readyViewCursorState) {
 	if view == nil {
 		return
 	}
-	if len(view.flat) > 0 {
-		view.cursor = normalizeCursor(state.cursor, len(view.flat))
-	}
-}
-
-// normalizeCursor normalizes a cursor.
-func normalizeCursor(cursor, size int) int {
-	if size <= 0 || cursor <= 0 {
-		return 0
-	}
-	cursor = cursor % size
-	if cursor < 0 {
-		cursor += size
-	}
-	return cursor
+	view.lastPicked = state.lastPicked
 }
 
 // newAuthScheduler constructs an empty scheduler configured for the supplied selector strategy.
@@ -507,16 +494,15 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 	var weightKey [32]byte
 	weightBytes := weightKey[:0]
 	weights := make([]int, len(normalized))
-	segmentStarts := make([]int, len(normalized))
-	segmentEnds := make([]int, len(normalized))
+
 	totalWeight := 0
 	for providerIndex, pool := range pools {
-		segmentStarts[providerIndex] = totalWeight
+
 		if pool.priority == bestPriority {
 			weights[providerIndex] = pool.count
 		}
 		totalWeight += weights[providerIndex]
-		segmentEnds[providerIndex] = totalWeight
+
 		weightBytes = strconv.AppendInt(weightBytes, int64(weights[providerIndex]), 10)
 		weightBytes = append(weightBytes, ',')
 	}
@@ -530,35 +516,9 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 		// Stagger first picks across new and evicted pools without sharing their rotation.
 		cursor = int(s.mixedPoolStarts % uint64(totalWeight))
 	}
-	startSlot := cursor % totalWeight
-	startProviderIndex := -1
-	for providerIndex := range normalized {
-		if weights[providerIndex] == 0 {
-			continue
-		}
-		if startSlot < segmentEnds[providerIndex] {
-			startProviderIndex = providerIndex
-			break
-		}
-	}
-	if startProviderIndex < 0 {
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
-	}
-
-	slot := startSlot
-	for offset := 0; offset < len(normalized); offset++ {
-		providerIndex := (startProviderIndex + offset) % len(normalized)
-		if weights[providerIndex] == 0 {
-			continue
-		}
-		if providerIndex != startProviderIndex {
-			slot = segmentStarts[providerIndex]
-		}
-		providerKey := normalized[providerIndex]
-		picked := pools[providerIndex].pick(schedulerStrategyRoundRobin, predicate)
-		if picked == nil {
-			continue
-		}
+	var picked *Auth
+	providerIndex, next := sdk.PickProviderSlot(weights, cursor, func(i int) bool { picked = pools[i].pick(schedulerStrategyRoundRobin, predicate); return picked != nil })
+	if providerIndex >= 0 {
 		if !knownPool {
 			s.mixedPoolStarts++
 			if len(s.mixedCursors) >= maxMixedCursors {
@@ -568,8 +528,8 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 				}
 			}
 		}
-		s.mixedCursors[cursorKey] = slot + 1
-		return picked, providerKey, nil
+		s.mixedCursors[cursorKey] = next
+		return picked, normalized[providerIndex], nil
 	}
 	return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
 }
@@ -1243,6 +1203,7 @@ func (m *modelScheduler) mixedReadyPool(filter schedulerPickFilter, predicate fu
 			pool.count = len(pool.allowedReady)
 		}
 		if pool.count > 0 {
+			sort.Slice(pool.allowedReady, func(i, j int) bool { return pool.allowedReady[i].auth.ID < pool.allowedReady[j].auth.ID })
 			pool.view = &m.readyByPriority[pool.priority].all
 		}
 		return pool
@@ -1280,43 +1241,27 @@ func (m *modelScheduler) mixedReadyPool(filter schedulerPickFilter, predicate fu
 
 func (p *mixedReadyPool) pick(strategy schedulerStrategy, predicate func(*scheduledAuth) bool) *Auth {
 	var picked *scheduledAuth
+	lastID := p.view.lastPicked
+	if strategy == schedulerStrategyFillFirst {
+		lastID = ""
+	}
 	switch {
-	case p.indexed:
-		index := 0
-		if strategy != schedulerStrategyFillFirst {
-			index = p.view.cursor % len(p.view.flat)
-		}
-		if p.positions != nil {
-			next := sort.SearchInts(p.positions, index)
-			index = p.positions[next%len(p.positions)]
-		}
-		picked = p.view.flat[index]
-		if strategy != schedulerStrategyFillFirst {
-			p.view.cursor = index + 1
-		}
-	case p.allowedReady != nil:
-		// Preserve the shared bucket cursor without walking credentials outside
-		// the allowlist. The full ready view is sorted by auth ID.
-		startID := ""
-		if strategy != schedulerStrategyFillFirst {
-			startID = p.view.flat[p.view.cursor%len(p.view.flat)].auth.ID
-		}
-		var first *scheduledAuth
-		for _, entry := range p.allowedReady {
-			id := entry.auth.ID
-			if first == nil || id < first.auth.ID {
-				first = entry
+	case p.indexed || p.allowedReady != nil:
+		at := func(i int) *scheduledAuth {
+			if p.allowedReady != nil {
+				return p.allowedReady[i]
 			}
-			if id >= startID && (picked == nil || id < picked.auth.ID) {
-				picked = entry
+			if p.positions != nil {
+				i = p.positions[i]
 			}
+			return p.view.flat[i]
 		}
-		if picked == nil {
-			picked = first
-		}
-		if strategy != schedulerStrategyFillFirst {
-			index := sort.Search(len(p.view.flat), func(i int) bool { return p.view.flat[i].auth.ID >= picked.auth.ID })
-			p.view.cursor = index + 1
+		i := sdk.PickReadyIndex(p.count, lastID, func(i int) string { return at(i).auth.ID }, nil)
+		if i >= 0 {
+			picked = at(i)
+			if strategy != schedulerStrategyFillFirst {
+				p.view.lastPicked = picked.auth.ID
+			}
 		}
 	case strategy == schedulerStrategyFillFirst:
 		picked = p.view.pickFirst(predicate)
@@ -1492,32 +1437,26 @@ func buildReadyView(entries []*scheduledAuth) readyView {
 }
 
 // pickFirst returns the first ready entry that satisfies predicate without advancing cursors.
-func (v *readyView) pickFirst(predicate func(*scheduledAuth) bool) *scheduledAuth {
-	for _, entry := range v.flat {
-		if predicate == nil || predicate(entry) {
-			return entry
-		}
+func (v *readyView) pickReady(lastID string, predicate func(*scheduledAuth) bool) *scheduledAuth {
+	i := sdk.PickReadyIndex(len(v.flat), lastID, func(i int) string { return v.flat[i].auth.ID }, func(i int) bool {
+		entry := v.flat[i]
+		return entry != nil && entry.auth != nil && (predicate == nil || predicate(entry))
+	})
+	if i < 0 {
+		return nil
 	}
-	return nil
+	return v.flat[i]
+}
+
+func (v *readyView) pickFirst(predicate func(*scheduledAuth) bool) *scheduledAuth {
+	return v.pickReady("", predicate)
 }
 
 // pickRoundRobin returns the next ready entry using round-robin traversal.
 func (v *readyView) pickRoundRobin(predicate func(*scheduledAuth) bool) *scheduledAuth {
-	if len(v.flat) == 0 {
-		return nil
+	entry := v.pickReady(v.lastPicked, predicate)
+	if entry != nil {
+		v.lastPicked = entry.auth.ID
 	}
-	start := 0
-	if len(v.flat) > 0 {
-		start = v.cursor % len(v.flat)
-	}
-	for offset := 0; offset < len(v.flat); offset++ {
-		index := (start + offset) % len(v.flat)
-		entry := v.flat[index]
-		if predicate != nil && !predicate(entry) {
-			continue
-		}
-		v.cursor = index + 1
-		return entry
-	}
-	return nil
+	return entry
 }

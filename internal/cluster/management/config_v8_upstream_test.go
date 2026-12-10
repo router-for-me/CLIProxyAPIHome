@@ -198,8 +198,10 @@ func TestConfigV8SensitiveWordsReplaceDatabaseRoundTrip(t *testing.T) {
 	if gotWordsAttr, hasWordsAttr := dispatchedOmitted.Attributes["cloak_sensitive_words"]; hasWordsAttr {
 		t.Fatalf("comma-containing sensitive-words must not use lossy CSV attribute, got %q", gotWordsAttr)
 	}
-	metaWords, okWords := dispatchedOmitted.Metadata["cloak_sensitive_words"].([]any)
-	if !okWords || !reflect.DeepEqual(metaWords, []any{"ACME, Inc.", "proxy"}) {
+	var metaWords []string
+	encodedWords, errWords := json.Marshal(dispatchedOmitted.Metadata["cloak_sensitive_words"])
+	okWords := errWords == nil && json.Unmarshal(encodedWords, &metaWords) == nil
+	if !okWords || !reflect.DeepEqual(metaWords, []string{"ACME, Inc.", "proxy"}) {
 		t.Fatalf("dispatched metadata cloak_sensitive_words = %#v, want [ACME, Inc., proxy]", dispatchedOmitted.Metadata["cloak_sensitive_words"])
 	}
 
@@ -291,7 +293,9 @@ func TestConfigV8SensitivePatternsReplaceDatabaseRoundTrip(t *testing.T) {
 	if len(attrPatterns) != 2 || attrPatterns[0]["replacement"] != "" || attrPatterns[1]["replacement"] != "Claude" {
 		t.Fatalf("dispatched cloak_sensitive_patterns_replace = %#v", attrPatterns)
 	}
-	if metaPatterns, okMeta := dispatched.Metadata["cloak_sensitive_patterns_replace"].([]any); !okMeta || len(metaPatterns) != 2 {
+	var metaPatterns []map[string]string
+	encodedPatterns, errPatterns := json.Marshal(dispatched.Metadata["cloak_sensitive_patterns_replace"])
+	if errPatterns != nil || json.Unmarshal(encodedPatterns, &metaPatterns) != nil || !reflect.DeepEqual(metaPatterns, attrPatterns) {
 		t.Fatalf("dispatched metadata cloak_sensitive_patterns_replace = %#v", dispatched.Metadata["cloak_sensitive_patterns_replace"])
 	}
 	credOpts, okOpts := dispatched.Metadata["credential_options"].(map[string]any)

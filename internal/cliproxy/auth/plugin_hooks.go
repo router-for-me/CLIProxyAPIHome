@@ -337,7 +337,7 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 	if !okStrategy {
 		return nil, nil, false, nil
 	}
-	if affinity != nil && affinity.rebindOn != "never" && len(excludedConcurrencyCandidatesFromOptions(opts)) > 0 {
+	if affinity != nil && affinity.rebindMode(model) != "never" && len(excludedConcurrencyCandidatesFromOptions(opts)) > 0 {
 		return nil, excluded, false, nil
 	}
 	eligible := filterPluginExcludedAuths(builtinCandidates, excluded)
@@ -345,7 +345,7 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		// Preserve the selected strategy when Dispatch checks for cooling candidates.
 		return nil, excluded, true, nil
 	}
-	if affinity != nil && affinity.rebindOn == "never" {
+	if affinity != nil && affinity.rebindMode(model) == "never" {
 		selected, errAffinity := affinity.pick(ctx, providerKey, selectionArgForSelector(affinity, model), opts, eligible, func(auths []*Auth) (*Auth, error) {
 			picked, _, errBuiltin := m.pickViaBuiltinScheduler(ctx, strategy, providerKey, providers, model, opts, tried, auths)
 			return picked, errBuiltin

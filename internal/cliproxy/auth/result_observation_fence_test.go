@@ -2,9 +2,137 @@ package auth
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
+
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
+
+func TestModelQuotaResetAcceptsDelayedIndependentFailure(t *testing.T) {
+	const model, sibling = "reset-model", "sibling"
+	for _, tc := range []struct {
+		name, code string
+		status     int
+	}{
+		{"forbidden", "", http.StatusForbidden},
+		{"forced", ErrorCodeForceCooldown, http.StatusForbidden},
+		{"capacity", sdk.ErrorCodeTransientRateLimit, http.StatusTooManyRequests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := t.Name()
+			key := &Auth{ID: id, Index: id, Provider: "codex", Status: StatusActive, Attributes: map[string]string{"api_key": "test"}}
+			store := &fakeMutatorStore{persisted: key.Clone()}
+			node := NewManager(store, nil, nil)
+			t.Cleanup(node.Shutdown)
+			registerDispatchTestAuth(t, node, key, model, sibling)
+			reporter := node
+			if tc.code == ErrorCodeForceCooldown {
+				// A forced failure on a peer must also pass the fence on the shared row.
+				reporter = newHomeNodeManager(t, store, id)
+				t.Cleanup(reporter.Shutdown)
+			}
+			ctx := t.Context()
+			at := time.Now().UTC().Add(-time.Minute)
+			quota := quotaResult(id, model)
+			delay := time.Hour
+			quota.ObservedAt, quota.RetryAfter = at, &delay
+			if err := node.MarkResult(ctx, quota); err != nil {
+				t.Fatal(err)
+			}
+			if reset, err := node.ClearQuotaCooldown(ctx, id, model); err != nil || !reset.Cleared {
+				t.Fatalf("clear quota = %+v, %v", reset, err)
+			}
+			// All three events happened before the reset. Only the non-quota failure applies.
+			retry := 30 * time.Minute
+			independent := Result{AuthID: id, Model: model, ObservedAt: at.Add(time.Second), RetryAfter: &retry, Error: &Error{Code: tc.code, HTTPStatus: tc.status, Message: tc.name}}
+			success := Result{AuthID: id, Model: model, Success: true, ObservedAt: at.Add(2 * time.Second)}
+			quota.ObservedAt = at.Add(3 * time.Second)
+			for _, r := range []Result{independent, success, quota} {
+				if err := reporter.MarkResult(ctx, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			updated, _ := reporter.GetByID(id)
+			state := updated.ModelStates[model]
+			if state == nil || state.LastError == nil || state.LastError.HTTPStatus != tc.status || state.Quota.Exceeded || !state.NextRetryAfter.Equal(independent.ObservedAt.Add(retry)) || !state.LastObservedAt.Equal(independent.ObservedAt) {
+				t.Fatalf("model after late feedback: %+v", state)
+			}
+			if _, err := reporter.Dispatch(ctx, []string{"codex"}, model, Options{}); err == nil {
+				t.Fatal("dispatched model during its independent cooldown")
+			}
+			if _, err := reporter.Dispatch(ctx, []string{"codex"}, sibling, Options{}); err != nil {
+				t.Fatalf("independent model blocked: %v", err)
+			}
+		})
+	}
+}
+
+func TestModelResetUnderAccountQuotaPreservesIndependentForce(t *testing.T) {
+	const model = "guarded"
+	key := &Auth{ID: t.Name(), Index: t.Name(), Provider: "codex", Status: StatusActive}
+	store := &fakeMutatorStore{persisted: key.Clone()}
+	m := newHomeNodeManager(t, store, key.ID)
+	t.Cleanup(m.Shutdown)
+	at := time.Now().UTC().Add(-time.Minute)
+	delay := time.Hour
+	for _, r := range []Result{
+		{AuthID: key.ID, Model: model, ObservedAt: at, Error: &Error{HTTPStatus: 403, Code: ErrorCodeForceCooldown}},
+		{AuthID: key.ID, Model: model, ObservedAt: at.Add(time.Second), RetryAfter: &delay, Error: &Error{HTTPStatus: 429}},
+		{AuthID: key.ID, Model: "other", ObservedAt: at.Add(2 * time.Second), RetryAfter: &delay, CredentialScope: true, Error: &Error{HTTPStatus: 429}},
+	} {
+		if err := m.MarkResult(t.Context(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if reset, err := m.ClearQuotaCooldown(t.Context(), key.ID, model); err != nil || !reset.Cleared {
+		t.Fatalf("model reset=%+v, %v", reset, err)
+	}
+	if s := store.persistedSnapshot(); !s.Quota.Exceeded || s.ModelStates[model].QuotaResetAt.IsZero() {
+		t.Fatalf("model reset discarded account quota or reset marker: %+v", s.Quota)
+	}
+	if _, err := m.ClearQuotaCooldown(t.Context(), key.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	s := store.persistedSnapshot()
+	if s.Quota.Exceeded || s.ModelStates[model].Quota.Exceeded {
+		t.Fatal("old quota survived reset")
+	}
+	if b, _, until := isAuthBlockedForModel(s, model, time.Now()); !b || !until.Equal(at.Add(30*time.Minute)) {
+		t.Fatalf("lost model force: blocked=%v until=%v", b, until)
+	}
+}
+
+func TestLateModelFailureUnderAccountQuotaKeepsResetFence(t *testing.T) {
+	const id, model = "wrapped-model-reset", "reported"
+	store := &fakeMutatorStore{persisted: &Auth{ID: id, Index: id, Provider: "codex", Status: StatusActive}}
+	node := newHomeNodeManager(t, store, id)
+	t.Cleanup(node.Shutdown)
+	at := time.Now().UTC().Add(-time.Minute)
+	delay := time.Hour
+	quota := quotaResult(id, model)
+	quota.ObservedAt, quota.RetryAfter = at, &delay
+	if err := node.MarkResult(t.Context(), quota); err != nil {
+		t.Fatal(err)
+	}
+	if reset, err := node.ClearQuotaCooldown(t.Context(), id, model); err != nil || !reset.Cleared {
+		t.Fatalf("clear quota = %+v, %v", reset, err)
+	}
+	account := quota
+	account.Model, account.CredentialScope = "other", true
+	failed := Result{AuthID: id, Model: model, ObservedAt: at.Add(time.Second), Error: &Error{HTTPStatus: http.StatusForbidden, Code: ErrorCodeForceCooldown}}
+	quota.ObservedAt = at.Add(2 * time.Second)
+	for _, r := range []Result{account, failed, quota} {
+		if err := node.MarkResult(t.Context(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := store.persistedSnapshot()
+	state := saved.ModelStates[model]
+	if state == nil || !saved.Quota.Exceeded || state.QuotaResetAt.IsZero() || !state.LastObservedAt.Equal(failed.ObservedAt) {
+		t.Fatalf("account quota=%+v, model=%+v", saved.Quota, state)
+	}
+}
 
 func TestMarkResultFencesStaleAndReplayedObservations(t *testing.T) {
 	manager := NewManager(nil, nil, nil)

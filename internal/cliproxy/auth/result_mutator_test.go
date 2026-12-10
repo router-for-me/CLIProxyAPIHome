@@ -195,8 +195,8 @@ func TestMarkResultAntigravityFullRetryHintsReuseSharedResetWindow(t *testing.T)
 	if !state.Quota.NextRecoverAt.Equal(state.NextRetryAfter) {
 		t.Fatalf("Quota.NextRecoverAt = %v, want %v", state.Quota.NextRecoverAt, state.NextRetryAfter)
 	}
-	if state.Quota.BackoffLevel != 1 {
-		t.Fatalf("BackoffLevel = %d, want first exponential level 1", state.Quota.BackoffLevel)
+	if state.Quota.BackoffLevel != 0 {
+		t.Fatalf("provider hint advanced exponential level to %d", state.Quota.BackoffLevel)
 	}
 	if attempts := store.mutationAttemptCount(); attempts != 1 {
 		t.Fatalf("mutation attempts after reset timestamp = %d, want 1", attempts)
@@ -318,8 +318,8 @@ func TestMarkResultCodexFullRetryHintsReuseSharedResetWindow(t *testing.T) {
 	if !state.Quota.NextRecoverAt.Equal(state.NextRetryAfter) {
 		t.Fatalf("Quota.NextRecoverAt = %v, want %v", state.Quota.NextRecoverAt, state.NextRetryAfter)
 	}
-	if state.Quota.BackoffLevel != 1 {
-		t.Fatalf("BackoffLevel = %d, want first exponential level 1", state.Quota.BackoffLevel)
+	if state.Quota.BackoffLevel != 0 {
+		t.Fatalf("provider hint advanced exponential level to %d", state.Quota.BackoffLevel)
 	}
 	if attempts := store.mutationAttemptCount(); attempts != 1 {
 		t.Fatalf("mutation attempts after reset timestamp = %d, want 1", attempts)
@@ -390,7 +390,7 @@ func TestMarkResultCodexRetryDelayExtendsOpenSharedWindow(t *testing.T) {
 	if !extended.Quota.NextRecoverAt.Equal(extended.NextRetryAfter) {
 		t.Fatalf("Quota.NextRecoverAt = %v, want %v", extended.Quota.NextRecoverAt, extended.NextRetryAfter)
 	}
-	if extended.Quota.BackoffLevel != 1 {
+	if extended.Quota.BackoffLevel != 0 {
 		t.Fatalf("BackoffLevel = %d, want backoff level preserved across in-window extension", extended.Quota.BackoffLevel)
 	}
 	if attempts := store.mutationAttemptCount(); attempts != 2 {
@@ -443,7 +443,7 @@ func TestMarkResultCodexRetryDelayCrossManagerExtension(t *testing.T) {
 		Error:      &Error{Message: "quota", HTTPStatus: http.StatusTooManyRequests},
 	})
 	firstSnapshot := store.persistedSnapshot().ModelStates[model]
-	if firstSnapshot == nil || !firstSnapshot.Quota.Exceeded || firstSnapshot.Quota.BackoffLevel != 1 {
+	if firstSnapshot == nil || !firstSnapshot.Quota.Exceeded || firstSnapshot.Quota.BackoffLevel != 0 {
 		t.Fatalf("initial 429 failed to establish shared quota window: %#v", firstSnapshot)
 	}
 	if attempts := store.mutationAttemptCount(); attempts != 1 {
@@ -1260,8 +1260,8 @@ func TestMarkResultReconcilesCoolingDisabledDuringQuotaMutation(t *testing.T) {
 	if !ok || local == nil || local.ModelStates[model] == nil || local.ModelStates[model].Unavailable || local.ModelStates[model].Quota.Exceeded {
 		t.Fatalf("local state after config race = %#v, want dispatchable", local)
 	}
-	if attempts := store.mutationAttemptCount(); attempts != 2 {
-		t.Fatalf("mutation attempts = %d, want quota transition plus compensating clear", attempts)
+	if attempts := store.mutationAttemptCount(); attempts != 1 {
+		t.Fatalf("mutation attempts = %d, want one transaction using the reloaded policy", attempts)
 	}
 }
 

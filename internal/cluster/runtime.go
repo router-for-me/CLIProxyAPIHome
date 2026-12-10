@@ -776,6 +776,9 @@ func authIndexFromRecord(record *AuthRecord, auth *coreauth.Auth) AuthIndex {
 		item.ProxyURL = strings.TrimSpace(auth.ProxyURL)
 		item.RefreshBlocked = coreauth.RefreshBlocksDispatch(auth)
 		item.NextRetryAfter = auth.NextRetryAfter
+		item.CredentialCooldowns = auth.CredentialCooldowns
+		item.CredentialObservedAt = auth.CredentialObservedAt
+		item.QuotaResetAt = auth.QuotaResetAt
 		item.Quota = auth.Quota
 		item.ModelStates = auth.ModelStates
 		item.Attributes = cloneStringMap(auth.Attributes)
@@ -832,6 +835,9 @@ func authFromIndex(item AuthIndex) *coreauth.Auth {
 		RuntimeProjection:     true,
 		RuntimeRefreshBlocked: item.RefreshBlocked,
 		NextRetryAfter:        item.NextRetryAfter,
+		CredentialCooldowns:   item.CredentialCooldowns,
+		CredentialObservedAt:  item.CredentialObservedAt,
+		QuotaResetAt:          item.QuotaResetAt,
 		Quota:                 item.Quota,
 		ModelStates:           cloneModelStateMap(item.ModelStates),
 		Attributes:            attrs,

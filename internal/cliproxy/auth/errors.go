@@ -1,5 +1,7 @@
 package auth
 
+import sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+
 // UpstreamResponse contains the exact HTTP response returned by a provider.
 type UpstreamResponse struct {
 	Status int    `json:"status"`
@@ -9,15 +11,15 @@ type UpstreamResponse struct {
 // ErrorCodeStreamTruncated marks locally synthesized failures for accepted
 // upstream streams that ended without a terminal frame. The public status
 // stays 502, but the credential must not cool because of it.
-const ErrorCodeStreamTruncated = "stream_truncated"
+const ErrorCodeStreamTruncated = sdk.ErrorCodeStreamTruncated
 
 // ErrorCodeRequestScoped marks failures belonging to one downstream request.
 // They must not change credential or model availability.
-const ErrorCodeRequestScoped = "request_scoped"
+const ErrorCodeRequestScoped = sdk.ErrorCodeRequestScoped
 
 // ErrorCodeForceCooldown marks failures that must enforce credential cooldown
 // even when cooling is disabled or the HTTP status is not normally cooled.
-const ErrorCodeForceCooldown = "force_cooldown"
+const ErrorCodeForceCooldown = sdk.ErrorCodeForceCooldown
 
 // ErrorCodeRefreshOutcomeUnknown identifies legacy refresh diagnostics.
 // New failures use the normal transient refresh error and bounded backoff.

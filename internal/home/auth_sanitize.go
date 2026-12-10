@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 )
@@ -30,6 +32,9 @@ func SanitizeAuthForDownstream(auth *coreauth.Auth, cfg *config.Config) (*coreau
 
 	out := auth.Clone()
 	out.LastRefreshError = nil
+	out.CredentialCooldowns = nil
+	out.CredentialObservedAt = time.Time{}
+	out.QuotaResetAt = time.Time{}
 	delete(out.Attributes, antigravityModelEnumScopeAttribute)
 	if scope := antigravityModelEnumScopeForMode(auth, resolveAntigravityAICodeMode(cfg)); scope != "" {
 		if len(out.Attributes) == 0 {
@@ -38,24 +43,32 @@ func SanitizeAuthForDownstream(auth *coreauth.Auth, cfg *config.Config) (*coreau
 		out.Attributes[antigravityModelEnumScopeAttribute] = scope
 	}
 	if raw := out.Metadata["credential_options"]; raw != nil {
-		data, errMarshal := json.Marshal(raw)
-		if errMarshal != nil {
-			return nil, fmt.Errorf("encode credential execution options: %w", errMarshal)
+		stored, ok := raw.(map[string]any)
+		if !ok {
+			data, err := json.Marshal(raw)
+			if err != nil {
+				return nil, fmt.Errorf("encode credential execution options: %w", err)
+			}
+			if err = json.Unmarshal(data, &stored); err != nil {
+				return nil, fmt.Errorf("decode credential execution options: %w", err)
+			}
 		}
-		var options map[string]json.RawMessage
-		if errDecode := json.Unmarshal(data, &options); errDecode != nil {
-			return nil, fmt.Errorf("decode credential execution options: %w", errDecode)
+		if len(out.Attributes) == 0 {
+			out.Attributes = make(map[string]string)
 		}
-		if pool, exists := options["connection-pool"]; exists {
-			if errDecode := json.Unmarshal(pool, &out.ProxyConnectionPool); errDecode != nil {
+		if err := credentials.ApplyStoredOptions(out.Provider, stored, out.Attributes, out.Metadata); err != nil {
+			return nil, fmt.Errorf("apply credential execution options: %w", err)
+		}
+		if pool, exists := stored["connection-pool"]; exists {
+			if errDecode := decodeOption(pool, &out.ProxyConnectionPool); errDecode != nil {
 				return nil, fmt.Errorf("decode credential connection pool: %w", errDecode)
 			}
 		}
 		// CPA's Vertex router reads this attribute, not credential_options.models.
 		// Project at dispatch time so existing DB credentials need no reimport.
-		if models, configured := options["models"]; configured && strings.EqualFold(strings.TrimSpace(out.Provider), "vertex") {
+		if models, configured := stored["models"]; configured && strings.EqualFold(strings.TrimSpace(out.Provider), "vertex") {
 			var entries []vertexOpenAPIRule
-			if errDecode := json.Unmarshal(models, &entries); errDecode != nil {
+			if errDecode := decodeOption(models, &entries); errDecode != nil {
 				return nil, fmt.Errorf("decode Vertex model routing: %w", errDecode)
 			}
 			var rules []vertexOpenAPIRule
@@ -206,4 +219,12 @@ func removeRefreshTokenFromNestedMap(meta map[string]any, key string) {
 			return
 		}
 	}
+}
+
+func decodeOption(raw, target any) error {
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, target)
 }

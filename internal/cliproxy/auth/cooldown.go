@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // ErrCooldownMutationUnsupported indicates that the auth store cannot apply an
@@ -129,7 +132,23 @@ func (m *Manager) ClearQuotaCooldown(ctx context.Context, credentialID, model st
 				modelKeys = append(modelKeys, requestedModel)
 			}
 		}
+		released := false
+		if auth.Quota.Reason == "credential_quota" {
+			if requestedModel != "" && auth.Quota.NextRecoverAt.After(now) {
+				transition.clearedModels = clearWrappedModelQuotas(auth, modelKeys, now)
+				return transition.changed()
+			}
+			view := sdkSchedulingAuth(auth, now, false)
+			if sdk.ReleaseCredentialQuota(view, now) {
+				released = requestedModel == ""
+				copySDKAvailability(auth, view, now, false)
+			}
+		}
 		transition = clearQuotaCooldownState(auth, modelKeys, now, false)
+		transition.clearedCredential = transition.clearedCredential || released
+		if requestedModel == "" && transition.changed() {
+			auth.QuotaResetAt = now
+		}
 		return transition.changed()
 	})
 	if errMutate != nil {
@@ -180,6 +199,7 @@ func (m *Manager) clearDisabledCooldownStates(ctx context.Context, forceFence bo
 	}
 	m.resultPersistMu.Unlock()
 
+	now := time.Now().UTC()
 	m.mu.RLock()
 	store := m.store
 	authIDs := make([]string, 0, len(m.auths))
@@ -187,7 +207,7 @@ func (m *Manager) clearDisabledCooldownStates(ctx context.Context, forceFence bo
 		_, needsFence := fenceAuthIDs[authID]
 		if strings.TrimSpace(authID) != "" &&
 			m.quotaCooldownDisabledForAuth(auth) &&
-			(needsFence || hasDisabledCooldownState(auth)) {
+			(needsFence || hasDisabledCooldownState(auth, now)) {
 			authIDs = append(authIDs, authID)
 		}
 	}
@@ -197,7 +217,6 @@ func (m *Manager) clearDisabledCooldownStates(ctx context.Context, forceFence bo
 		return nil
 	}
 
-	now := time.Now().UTC()
 	mutator, hasMutator := store.(StateMutator)
 	if !hasMutator || mutator == nil {
 		if forceFence {
@@ -311,9 +330,12 @@ func (m *Manager) clearLocalDisabledCooldownState(ctx context.Context, authID st
 	return snapshot, changed
 }
 
-func hasDisabledCooldownState(auth *Auth) bool {
+func hasDisabledCooldownState(auth *Auth, now time.Time) bool {
 	if auth == nil {
 		return false
+	}
+	if len(auth.CredentialCooldowns) != 0 && !RefreshBlocksDispatch(auth) && !auth.Disabled && auth.Status != StatusDisabled {
+		return sdk.ClearDisabledCredentialCooldowns(sdkSchedulingAuth(auth, now, false), now)
 	}
 	hasForceQuotaModel := false
 	for _, state := range auth.ModelStates {
@@ -360,6 +382,14 @@ func hasDisabledCooldownState(auth *Auth) bool {
 func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 	if auth == nil {
 		return false
+	}
+	if len(auth.CredentialCooldowns) > 0 && !RefreshBlocksDispatch(auth) && !auth.Disabled && auth.Status != StatusDisabled {
+		view := sdkSchedulingAuth(auth, now, false)
+		if !sdk.ClearDisabledCredentialCooldowns(view, now) {
+			return false
+		}
+		copySDKAvailability(auth, view, now, true)
+		return true
 	}
 	preserveRefreshAcquisition := !auth.Disabled && auth.Status != StatusDisabled && RefreshBlocksDispatch(auth)
 	refreshStatus := auth.Status
@@ -480,14 +510,15 @@ func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 
 func isRequestErrorCooldownStatus(status int) bool {
 	switch status {
-	case http.StatusPaymentRequired,
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusPaymentRequired,
 		http.StatusForbidden,
 		http.StatusNotFound,
+		http.StatusUnprocessableEntity,
 		http.StatusRequestTimeout,
 		http.StatusInternalServerError,
 		http.StatusBadGateway,
 		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
+		http.StatusGatewayTimeout, 520, 521, 522, 523, 524, 525, 526:
 		return true
 	default:
 		return false
@@ -556,6 +587,36 @@ func clearQuotaCooldownState(auth *Auth, models []string, now time.Time, clearCr
 		return transition
 	}
 
+	// Strip only quota-owned deadlines. A later 429 may have replaced the
+	// diagnostic while an earlier independent model failure is still live.
+	records := slices.Clone(auth.CredentialCooldowns)
+	for i := range records {
+		r := &records[i]
+		if r.Model == "" || !slices.Contains(transition.clearedModels, r.Model) || !r.NonQuotaCooldownUntil.After(now) {
+			continue
+		}
+		state := auth.ModelStates[r.Model]
+		if r.ForceCooldownUntil.Equal(r.QuotaForceCooldownUntil) {
+			r.ForceCooldownUntil = time.Time{}
+		}
+		r.Quota, r.QuotaForceCooldownUntil, r.CooldownSignals = sdk.QuotaState{}, time.Time{}, nil
+		r.NextRetryAfter = r.NonQuotaCooldownUntil
+		if r.LastError != nil && r.LastError.HTTPStatus == http.StatusTooManyRequests {
+			r.LastError, r.Reason = nil, ""
+			if r.ForceCooldownUntil.After(now) {
+				r.Reason = ErrorCodeForceCooldown
+			}
+		}
+		state.Status, state.Unavailable, state.NextRetryAfter = StatusError, true, r.NextRetryAfter
+		state.StatusMessage, state.LastError = r.Reason, homeError(r.LastError, state.LastError)
+	}
+	auth.CredentialCooldowns = slices.DeleteFunc(records, func(r sdk.CooldownStateRecord) bool {
+		if r.Model != "" {
+			return slices.Contains(transition.clearedModels, r.Model) && !r.NonQuotaCooldownUntil.After(now)
+		}
+		// A model-derived aggregate has no independent account cooldown.
+		return transition.clearedCredential || (r.Quota.Reason == "quota" && !r.CredentialRetryAfter.After(now) && !r.ForceCooldownUntil.After(now) && !r.NonQuotaCooldownUntil.After(now))
+	})
 	updateAggregatedAvailability(auth, now)
 	if preserveLegacyCredentialQuota {
 		auth.Quota = preservedAuthQuota
@@ -590,6 +651,54 @@ func clearQuotaCooldownState(auth *Auth, models []string, now time.Time, clearCr
 	reconcileAuthErrorAfterQuotaClear(auth)
 	auth.UpdatedAt = now
 	return transition
+}
+
+// A named reset underneath an account quota edits only the stored model
+// shadow. Removing the outer record would also discard its force provenance.
+func clearWrappedModelQuotas(auth *Auth, keys []string, now time.Time) []string {
+	var cleared []string
+	for i := range auth.CredentialCooldowns {
+		r := &auth.CredentialCooldowns[i]
+		if !slices.Contains(keys, r.Model) || r.IndependentState == nil || !r.IndependentState.Quota.Exceeded {
+			continue
+		}
+		shadow := r.IndependentState.Clone()
+		shadow.Quota = sdk.QuotaState{}
+		if r.IndependentForceCooldownUntil.Equal(r.IndependentQuotaForceCooldownUntil) {
+			r.IndependentForceCooldownUntil = time.Time{}
+		}
+		r.IndependentQuotaForceCooldownUntil, r.IndependentCooldownSignals = time.Time{}, nil
+		if !r.IndependentNonQuotaCooldownUntil.After(now) {
+			r.IndependentState, r.IndependentForceCooldownUntil = nil, time.Time{}
+		} else {
+			shadow.NextRetryAfter = r.IndependentNonQuotaCooldownUntil
+			if r.IndependentForceCooldownUntil.After(shadow.NextRetryAfter) {
+				r.IndependentForceCooldownUntil = time.Time{}
+			}
+			if shadow.LastError != nil && shadow.LastError.HTTPStatus == http.StatusTooManyRequests {
+				shadow.LastError, shadow.StatusMessage = nil, ""
+				if r.IndependentForceCooldownUntil.After(now) {
+					shadow.StatusMessage = ErrorCodeForceCooldown
+				}
+			}
+			r.IndependentState = shadow
+		}
+		r.NextRetryAfter = auth.Quota.NextRecoverAt
+		if s := r.IndependentState; s != nil && s.NextRetryAfter.After(r.NextRetryAfter) {
+			r.NextRetryAfter = s.NextRetryAfter
+		}
+		if r.NonQuotaCooldownUntil.After(r.NextRetryAfter) {
+			r.NextRetryAfter = r.NonQuotaCooldownUntil
+		}
+		state := ensureModelState(auth, r.Model)
+		state.NextRetryAfter, state.QuotaResetAt = r.NextRetryAfter, now
+		cleared = append(cleared, r.Model)
+	}
+	sort.Strings(cleared)
+	if len(cleared) > 0 {
+		auth.UpdatedAt = now
+	}
+	return cleared
 }
 
 func hasLegacyCredentialQuota(auth *Auth) bool {
@@ -803,6 +912,9 @@ func (m *Manager) adoptPersistedCooldownState(persisted *Auth, now time.Time) (*
 	if persistedClone.StateVersion > 0 && persistedClone.StateVersion > local.StateVersion {
 		m.adoptPersistedCredentialLocked(local, persistedClone)
 	}
+	local.CredentialCooldowns = persistedClone.CredentialCooldowns
+	local.CredentialObservedAt = persistedClone.CredentialObservedAt
+	local.QuotaResetAt = persistedClone.QuotaResetAt
 	local.StateVersion = persistedClone.StateVersion
 	local.Disabled = persistedClone.Disabled
 	local.Status = persistedClone.Status

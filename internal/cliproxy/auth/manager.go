@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/MoeForge/moego/ojson"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -248,7 +248,7 @@ func (m *Manager) SetConfig(cfg *internalconfig.Config) {
 	var rescheduleIDs []string
 	if loop != nil {
 		loop.resizeWorkers(m.refreshWorkers())
-		if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) {
+		if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) || previousCfg == nil || previousCfg.CredentialRefresh != cfg.CredentialRefresh {
 			for id, auth := range m.auths {
 				if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 					rescheduleIDs = append(rescheduleIDs, id)
@@ -1635,7 +1635,7 @@ func (m *Manager) buildDispatchCandidate(auth *Auth, providerKey, routeModel, cr
 // view without mutating the full credential returned to the executor. This
 // keeps disable-cooling effective even while persisted cleanup is retrying.
 func (m *Manager) effectiveAvailabilityAuth(auth *Auth, now time.Time) *Auth {
-	if auth == nil || !m.quotaCooldownDisabledForAuth(auth) || !hasDisabledCooldownState(auth) {
+	if auth == nil || !m.quotaCooldownDisabledForAuth(auth) || !hasDisabledCooldownState(auth, now) {
 		return auth
 	}
 	effective := auth.Clone()
@@ -1811,7 +1811,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		dispatchCandidates := make([]dispatchCandidate, 0, len(m.auths))
 		availableAuths := make([]*Auth, 0, len(m.auths))
 		var transientAuthIDs map[string]struct{}
-		if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity.rebindOn == "quota" {
+		if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity.rebindMode(routeModel) == "quota" {
 			transientAuthIDs = make(map[string]struct{})
 		}
 		var accountingAuths []*Auth
@@ -1895,7 +1895,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		m.mu.RUnlock()
 
 		if len(availableAuths) == 0 {
-			if affinity != nil && affinity.rebindOn == "never" {
+			if affinity != nil && affinity.rebindMode(routeModel) == "never" {
 				bound, errBinding := affinity.activeNeverBinding(ctx, opts, selectionArgForSelector(selector, routeModel), requestedProviders...)
 				if errBinding != nil {
 					return nil, errBinding
@@ -2278,43 +2278,15 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 
 	expiry, hasExpiry := a.ExpirationTime()
 
-	if interval := authPreferredInterval(a); interval > 0 {
-		if hasExpiry && !expiry.IsZero() {
-			if !expiry.After(now) {
-				return true
-			}
-			if expiry.Sub(now) <= interval {
-				return true
-			}
-		}
-		if lastRefresh.IsZero() {
-			return true
-		}
-		return now.Sub(lastRefresh) >= interval
+	if preferred := authPreferredInterval(a); preferred > 0 {
+		return sdk.TokenRefreshDue(now, lastRefresh, expiry, preferred, nil)
 	}
-
+	if builtInRefresh && (!hasExpiry || expiry.IsZero()) {
+		return false
+	}
 	provider := strings.ToLower(a.Provider)
-	lead := ProviderRefreshLead(provider, a.Runtime)
-	if lead == nil {
-		return false
-	}
-	if *lead <= 0 {
-		if hasExpiry && !expiry.IsZero() {
-			return now.After(expiry)
-		}
-		return false
-	}
-	if hasExpiry && !expiry.IsZero() {
-		return expiry.Sub(now) <= *lead
-	}
-	if builtInRefresh {
-		// Unknown expiry alone does not make a usable access token refresh-due.
-		return false
-	}
-	if !lastRefresh.IsZero() {
-		return now.Sub(lastRefresh) >= *lead
-	}
-	return true
+	lead := m.refreshPolicy().Lead(provider, ProviderRefreshLead(provider, a.Runtime))
+	return sdk.TokenRefreshDue(now, lastRefresh, expiry, 0, lead)
 }
 
 // ShouldRefreshCredential reports whether the credential is due for refresh.
@@ -2345,14 +2317,6 @@ func (m *Manager) skipAntigravityTOSRefresh() bool {
 	return skipAntigravityTOSRefreshEnabled(cfg)
 }
 
-const (
-	antigravityTOSDisabledReasonKey = "disabled_reason"
-	antigravityTOSDisabledReason    = "TOS_VIOLATION"
-	antigravityTOSViolationMetaKey  = "tos_violation"
-	antigravityTOSAppealURLMetaKey  = "tos_appeal_url"
-	antigravityTOSAppealTextMetaKey = "tos_appeal_url_text"
-)
-
 func metaBoolValue(meta map[string]any, key string) bool {
 	if meta == nil {
 		return false
@@ -2367,140 +2331,32 @@ func metaBoolValue(meta map[string]any, key string) bool {
 	}
 }
 
-// isStructuredAntigravityTOSPayload reports whether raw contains a structured
-// Google RPC 403 PERMISSION_DENIED error (HTTP 403 or gRPC code 7) carrying
-// a google.rpc.ErrorInfo detail with reason=TOS_VIOLATION. Non-403 HTTP
-// statuses and unstructured text mentioning "TOS_VIOLATION" return false.
-func isStructuredAntigravityTOSPayload(httpStatus int, raw string) bool {
-	if httpStatus != 0 && httpStatus != http.StatusForbidden {
-		return false
-	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return false
-	}
-	if idx := strings.IndexAny(trimmed, "{["); idx > 0 {
-		trimmed = strings.TrimSpace(trimmed[idx:])
-	}
-	if !ojson.Valid(trimmed) {
-		return false
-	}
-	if strings.HasPrefix(trimmed, "[") {
-		first := ojson.Get(trimmed, "0")
-		if !first.Exists() || !first.IsObject() || first.Raw == "" {
-			return false
+func (m *Manager) refreshPolicy() sdk.RefreshPolicy {
+	if m != nil {
+		if cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config); cfg != nil {
+			return cfg.CredentialRefresh
 		}
-		trimmed = first.Raw
 	}
-	errObj := ojson.Get(trimmed, "error")
-	if !errObj.Exists() || !errObj.IsObject() {
-		return false
-	}
-	codeRes := errObj.Get("code")
-	if !codeRes.Exists() || codeRes.Type != ojson.Number {
-		return false
-	}
-	rpcCode := int(codeRes.Int())
-	if (rpcCode != http.StatusForbidden && rpcCode != 7) || float64(rpcCode) != codeRes.Float() {
-		return false
-	}
-	statusRes := errObj.Get("status")
-	if !statusRes.Exists() || statusRes.Type != ojson.String {
-		return false
-	}
-	if !strings.EqualFold(strings.TrimSpace(statusRes.String()), "PERMISSION_DENIED") {
-		return false
-	}
-	details := errObj.Get("details")
-	if !details.Exists() || !details.IsArray() {
-		return false
-	}
-	matched := false
-	details.ForEach(func(_, detail ojson.Result) bool {
-		if !detail.IsObject() {
-			return true
-		}
-		if strings.TrimSpace(detail.Get("@type").String()) != "type.googleapis.com/google.rpc.ErrorInfo" {
-			return true
-		}
-		if strings.EqualFold(strings.TrimSpace(detail.Get("reason").String()), antigravityTOSDisabledReason) {
-			matched = true
-			return false
-		}
-		return true
-	})
-	return matched
+	return sdk.RefreshPolicy{}
 }
 
-// HasAntigravityTOSViolation reports whether an Antigravity credential is
-// currently suspended or in error due to 403 TOS_VIOLATION. Classification
-// relies strictly on explicit persisted metadata, canonical tos_violation
-// error/status markers, or a structured Google RPC 403 PERMISSION_DENIED
-// ErrorInfo payload with reason=TOS_VIOLATION.
-func HasAntigravityTOSViolation(auth *Auth) bool {
-	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
-		return false
-	}
-	isDisabled := auth.Disabled || auth.Status == StatusDisabled
-	if !isDisabled && auth.Status == StatusActive {
-		return false
-	}
-	if strings.EqualFold(metaStringValue(auth.Metadata, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) ||
-		metaBoolValue(auth.Metadata, antigravityTOSViolationMetaKey) {
-		return true
-	}
-	if isDisabled {
-		if metaStringValue(auth.Metadata, antigravityTOSAppealURLMetaKey) != "" || metaStringValue(auth.Metadata, antigravityTOSAppealTextMetaKey) != "" {
-			return true
-		}
-	}
-	lastErrHTTPStatus := 0
-	if auth.LastError != nil {
-		lastErrHTTPStatus = auth.LastError.HTTPStatus
-		if strings.EqualFold(strings.TrimSpace(auth.LastError.Code), "tos_violation") && (lastErrHTTPStatus == 0 || lastErrHTTPStatus == http.StatusForbidden) {
-			return true
-		}
-		if isStructuredAntigravityTOSPayload(lastErrHTTPStatus, auth.LastError.Message) {
-			return true
-		}
-	}
-	statusMsg := strings.TrimSpace(auth.StatusMessage)
-	if strings.EqualFold(statusMsg, "tos_violation") && (lastErrHTTPStatus == 0 || lastErrHTTPStatus == http.StatusForbidden) {
-		return true
-	}
-	if isStructuredAntigravityTOSPayload(lastErrHTTPStatus, statusMsg) {
-		return true
-	}
-	return false
+func isStructuredAntigravityTOSPayload(status int, body string) bool {
+	return sdk.IsAntigravityTOSPayload(status, body)
 }
 
-func hasAntigravityTOSViolation(auth *Auth) bool {
-	return HasAntigravityTOSViolation(auth)
-}
-
-func clearTOSViolationMetadata(auth *Auth) bool {
-	if auth == nil || auth.Metadata == nil {
+// HasAntigravityTOSViolation applies the SDK classifier to Home's stored diagnostics.
+func HasAntigravityTOSViolation(a *Auth) bool {
+	if a == nil {
 		return false
 	}
-	changed := false
-	if strings.EqualFold(metaStringValue(auth.Metadata, antigravityTOSDisabledReasonKey), antigravityTOSDisabledReason) {
-		delete(auth.Metadata, antigravityTOSDisabledReasonKey)
-		changed = true
-	}
-	for _, key := range []string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey} {
-		if _, exists := auth.Metadata[key]; exists {
-			delete(auth.Metadata, key)
-			changed = true
-		}
-	}
-	return changed
+	return sdk.HasAntigravityTOSViolation(&sdk.Auth{Provider: a.Provider, Disabled: a.Disabled, Status: sdk.Status(a.Status), StatusMessage: a.StatusMessage, Metadata: a.Metadata, LastError: sdkError(a.LastError)})
 }
 
 func (m *Manager) shouldSkipAntigravityTOSRefresh(auth *Auth) bool {
 	if !m.skipAntigravityTOSRefresh() {
 		return false
 	}
-	return hasAntigravityTOSViolation(auth)
+	return HasAntigravityTOSViolation(auth)
 }
 
 // ApplyRefreshFailureState backs off credential acquisition after a transient
@@ -3632,6 +3488,7 @@ func applyRefreshSuccessState(auth *Auth, now time.Time) []string {
 		return nil
 	}
 	wasDisabled := auth.Disabled || auth.Status == StatusDisabled
+	layers := sdkCooldownRecords(auth)
 	clearUnauthorizedAuth := isUnauthorizedAuthState(auth)
 	clearRefreshAcquisition := isRefreshAcquisitionState(auth)
 	clearExpiredCredentialQuota := hasLegacyCredentialQuota(auth) && !auth.Quota.NextRecoverAt.After(now)
@@ -3662,6 +3519,16 @@ func applyRefreshSuccessState(auth *Auth, now time.Time) []string {
 	if wasDisabled {
 		auth.Status = StatusDisabled
 		auth.Unavailable = true
+	} else if len(layers) > 0 {
+		// Restore against the new refresh watermark. The SDK drops grant-bound
+		// retries but keeps independent force, quota and non-auth layers.
+		view := sdkPublicAuth(auth)
+		sdk.RestoreRefreshedCredentialCooldowns(view, layers, now)
+		copySDKAvailability(auth, view, now, false)
+		resumed = slices.DeleteFunc(resumed, func(model string) bool {
+			blocked, _, _ := sdk.ModelAvailability(view, model, now)
+			return blocked
+		})
 	}
 	return resumed
 }
@@ -3732,7 +3599,9 @@ func refreshedUnauthorizedModels(before, after *Auth) []string {
 			continue
 		}
 		if next := after.ModelStates[model]; next == nil || !isUnauthorizedModelState(next) {
-			models = append(models, model)
+			if blocked, _, _ := isAuthBlockedForModel(after, model, after.LastRefreshedAt); !blocked {
+				models = append(models, model)
+			}
 		}
 	}
 	return models

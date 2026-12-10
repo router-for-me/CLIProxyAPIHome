@@ -5,10 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
+	"maps"
 	"math"
 	"net/http"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -17,16 +16,16 @@ import (
 	"time"
 	"unicode"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
-
-	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
 )
 
 // RoundRobinSelector provides a simple provider scoped round-robin selection strategy.
 type RoundRobinSelector struct {
 	mu      sync.Mutex
-	cursors map[string]int
+	cursors map[string]string
 	maxKeys int
 }
 
@@ -154,18 +153,10 @@ func (e *modelCooldownError) Headers() http.Header {
 
 // authPriority handles an auth priority.
 func authPriority(auth *Auth) int {
-	if auth == nil || auth.Attributes == nil {
+	if auth == nil {
 		return 0
 	}
-	raw := strings.TrimSpace(auth.Attributes["priority"])
-	if raw == "" {
-		return 0
-	}
-	parsed, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0
-	}
-	return parsed
+	return sdk.CandidatePriority(auth.Attributes)
 }
 
 // CanonicalModelID removes a request-option suffix and surrounding whitespace from a model ID.
@@ -305,7 +296,7 @@ func (s *RoundRobinSelector) Pick(ctx context.Context, provider, model string, o
 	key := provider + ":" + canonicalModelKey(model)
 	s.mu.Lock()
 	if s.cursors == nil {
-		s.cursors = make(map[string]int)
+		s.cursors = make(map[string]string)
 	}
 	limit := s.maxKeys
 	if limit <= 0 {
@@ -313,20 +304,17 @@ func (s *RoundRobinSelector) Pick(ctx context.Context, provider, model string, o
 	}
 
 	s.ensureCursorKey(key, limit)
-	index := s.cursors[key]
-	if index >= 2_147_483_640 {
-		index = 0
-	}
-	s.cursors[key] = index + 1
+	index := sdk.PickReadyIndex(len(available), s.cursors[key], func(i int) string { return available[i].ID }, nil)
+	s.cursors[key] = available[index].ID
 	s.mu.Unlock()
-	return available[index%len(available)], nil
+	return available[index], nil
 }
 
 // ensureCursorKey ensures the cursor map has capacity for the given key.
 // Must be called with s.mu held.
 func (s *RoundRobinSelector) ensureCursorKey(key string, limit int) {
 	if _, ok := s.cursors[key]; !ok && len(s.cursors) >= limit {
-		s.cursors = make(map[string]int)
+		s.cursors = make(map[string]string)
 	}
 }
 
@@ -342,58 +330,24 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 
 // isAuthBlockedForModel reports whether auth blocked for model.
 func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, blockReason, time.Time) {
-	// Normalize source data before building the derived payload.
 	if auth == nil {
 		return true, blockReasonOther, time.Time{}
-	}
-	if auth.Disabled || auth.Status == StatusDisabled {
-		return true, blockReasonDisabled, time.Time{}
 	}
 	if RefreshBlocksDispatch(auth) {
 		return true, blockReasonOther, auth.NextRetryAfter
 	}
-	if model != "" {
-		if len(auth.ModelStates) > 0 {
-			state, ok := auth.ModelStates[model]
-			if (!ok || state == nil) && model != "" {
-				baseModel := canonicalModelKey(model)
-				if baseModel != "" && baseModel != model {
-					state, ok = auth.ModelStates[baseModel]
-				}
-			}
-			if ok && state != nil {
-				if state.Status == StatusDisabled {
-					return true, blockReasonDisabled, time.Time{}
-				}
-				if state.Unavailable {
-					if state.NextRetryAfter.IsZero() {
-						return false, blockReasonNone, time.Time{}
-					}
-					if state.NextRetryAfter.After(now) {
-						next := state.NextRetryAfter
-						if !state.Quota.NextRecoverAt.IsZero() && state.Quota.NextRecoverAt.After(now) {
-							next = state.Quota.NextRecoverAt
-						}
-						if next.Before(now) {
-							next = now
-						}
-						if state.Quota.Exceeded {
-							return true, blockReasonCooldown, next
-						}
-						return true, blockReasonOther, next
-					}
-				}
-				return false, blockReasonNone, time.Time{}
-			}
-		}
-		return false, blockReasonNone, time.Time{}
+	base := sdkSchedulingBase(auth)
+	blocked, reason, next := sdk.ProjectedModelAvailability(&base, auth.ModelStates, sdkCooldownRecords(auth), sdkModelState, model, now)
+	switch reason {
+	case "disabled":
+		return blocked, blockReasonDisabled, next
+	case "cooldown":
+		return blocked, blockReasonCooldown, next
+	case "other":
+		return blocked, blockReasonOther, next
 	}
-	return false, blockReasonNone, time.Time{}
+	return blocked, blockReasonNone, next
 }
-
-// sessionPattern matches Claude Code user_id format:
-// user_{hash}_account__session_{uuid}
-var sessionPattern = regexp.MustCompile(`_session_([a-f0-9-]+)$`)
 
 // SessionAffinitySelector wraps another selector with session-sticky behavior.
 // It extracts session ID from multiple sources and maintains session-to-auth
@@ -405,6 +359,7 @@ type SessionAffinitySelector struct {
 	ttl              time.Duration
 	subagentAffinity bool
 	rebindOn         string
+	rebindModels     sdk.SessionRebindModels
 }
 
 // SessionAffinityConfig configures the session affinity selector.
@@ -414,6 +369,7 @@ type SessionAffinityConfig struct {
 	Store            SessionAffinityStore
 	SubagentAffinity *bool
 	RebindOn         string
+	RebindOnModels   []string
 }
 
 // NewSessionAffinitySelectorWithConfig creates a selector with custom configuration.
@@ -427,7 +383,8 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 	selector := &SessionAffinitySelector{
 		fallback: cfg.Fallback, store: cfg.Store, ttl: cfg.TTL,
 		subagentAffinity: cfg.SubagentAffinity == nil || *cfg.SubagentAffinity,
-		rebindOn:         strings.ToLower(strings.TrimSpace(cfg.RebindOn)),
+		rebindOn:         cfg.RebindOn,
+		rebindModels:     sdk.NewSessionRebindModels(cfg.RebindOnModels),
 	}
 	if selector.store == nil {
 		selector.cache = NewSessionCache(cfg.TTL)
@@ -485,7 +442,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 		auths = positiveWeightAuths(auths)
 	}
 	available, err := getAvailableAuths(auths, provider, model, now)
-	if err != nil && s.rebindOn != "never" {
+	if err != nil && s.rebindMode(model) != "never" {
 		return nil, err
 	}
 
@@ -579,8 +536,8 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 				}
 			}
 		}
-		preserveBinding := hasBinding && selected == nil && s.rebindOn == "quota" && preserveSessionBinding(ctx, auths, boundAuthID, model, now)
-		if hasBinding && selected == nil && s.rebindOn == "never" {
+		preserveBinding := hasBinding && selected == nil && s.rebindMode(model) == "quota" && preserveSessionBinding(ctx, auths, boundAuthID, model, now)
+		if hasBinding && selected == nil && s.rebindMode(model) == "never" {
 			return nil, sessionAuthUnavailableError(boundAuthID)
 		}
 		if err != nil {
@@ -742,7 +699,7 @@ func antigravityAffinityProviders(ctx context.Context, provider string, auths []
 
 // activeNeverBinding identifies an active binding before classifying an empty pool.
 func (s *SessionAffinitySelector) activeNeverBinding(ctx context.Context, opts Options, model string, providers ...string) (string, error) {
-	if s == nil || s.rebindOn != "never" {
+	if s == nil || s.rebindMode(model) != "never" {
 		return "", nil
 	}
 	sessionID, _ := extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
@@ -972,515 +929,31 @@ func sessionHeaderValue(headers http.Header, names ...string) string {
 // extractSessionIDs returns (primaryID, fallbackID) for session affinity.
 // primaryID: session identity (or full message hash)
 // fallbackID: parent session identity (or short message hash without assistant)
-func extractSessionIDs(headers http.Header, payload []byte, _ map[string]any) (string, string) {
-	// Extract parent candidate from payload once if payload is non-empty
-	var parentCandidate string
-	var parsedRoot gjson.Result
-	var reqRoot gjson.Result
-	hasNestedReq := false
-	if len(payload) > 0 {
-		parsedRoot = gjson.ParseBytes(payload)
-		req := parsedRoot.Get("request")
-		hasNestedReq = req.Exists() && !parsedRoot.Get("contents").Exists()
-		if hasNestedReq {
-			reqRoot = req
-		}
-		for _, parentPath := range []string{
-			"parent_session_id", "parentSessionId",
-			"parent_thread_id", "parentThreadId",
-			"forked_from_thread_id", "forked_from_id",
-			"parent_conversation_id", "parentConversationId",
-			"metadata.parent_session_id", "metadata.parent_thread_id",
-			"extra_body.parent_session_id", "extra_body.parent_thread_id",
-		} {
-			if psid := NormalizeExplicitID(parsedRoot.Get(parentPath).String()); psid != "" {
-				parentCandidate = psid
-				break
-			}
-			if hasNestedReq {
-				if psid := NormalizeExplicitID(reqRoot.Get(parentPath).String()); psid != "" {
-					parentCandidate = psid
-					break
-				}
-			}
-		}
-		if parentCandidate == "" {
-			cascadeID := NormalizeExplicitID(parsedRoot.Get("labels.cascade_id").String())
-			if cascadeID == "" && hasNestedReq {
-				cascadeID = NormalizeExplicitID(reqRoot.Get("labels.cascade_id").String())
-			}
-			for _, cascadeParentPath := range []string{"labels.parent_cascade_id", "labels.root_cascade_id"} {
-				psid := NormalizeExplicitID(parsedRoot.Get(cascadeParentPath).String())
-				if psid == "" && hasNestedReq {
-					psid = NormalizeExplicitID(reqRoot.Get(cascadeParentPath).String())
-				}
-				if psid != "" && (cascadeID == "" || psid != cascadeID) {
-					parentCandidate = psid
-					break
-				}
-			}
-		}
-	}
-
-	// 1. Anthropic / Claude Code headers
-	if sid := sessionHeaderValue(headers, "X-Claude-Code-Session-Id"); sid != "" {
-		agentID := sessionHeaderValue(headers, "X-Claude-Code-Agent-Id")
-		parentAgentID := sessionHeaderValue(headers, "X-Claude-Code-Parent-Agent-Id")
-		if agentID != "" && agentID != "main" {
-			primary := formatSessionID(sid+":agent:"+agentID, "claude:")
-			fallback := formatSessionID(sid, "claude:")
-			if parentAgentID != "" && parentAgentID != "main" && parentAgentID != agentID {
-				fallback = formatSessionID(sid+":agent:"+parentAgentID, "claude:")
-			} else if parentCandidate != "" && parentCandidate != sid {
-				fallback = formatSessionID(parentCandidate, "claude:")
-			}
-			return primary, fallback
-		}
-		primary := formatSessionID(sid, "claude:")
-		var fallback string
-		if parentCandidate != "" && parentCandidate != sid {
-			fallback = formatSessionID(parentCandidate, "claude:")
-		}
-		return primary, fallback
-	}
-
-	// 2. metadata.user_id with Claude Code session format
-	if len(payload) > 0 {
-		userID := strings.TrimSpace(parsedRoot.Get("metadata.user_id").String())
-		if userID == "" && hasNestedReq {
-			userID = strings.TrimSpace(reqRoot.Get("metadata.user_id").String())
-		}
-		if userID != "" {
-			if len(userID) > 0 && userID[0] == '{' {
-				parsed := gjson.Parse(userID)
-				if sid := NormalizeExplicitID(parsed.Get("session_id").String()); sid != "" {
-					agentID := NormalizeExplicitID(parsed.Get("agent_id").String())
-					parentSID := NormalizeExplicitID(parsed.Get("parent_session_id").String())
-					if parentSID == "" {
-						parentSID = parentCandidate
-					}
-					if agentID != "" && agentID != "main" {
-						primary := formatSessionID(sid+":agent:"+agentID, "claude:")
-						fallback := formatSessionID(sid, "claude:")
-						if parentSID != "" && parentSID != sid {
-							fallback = formatSessionID(parentSID, "claude:")
-						}
-						return primary, fallback
-					}
-					primary := formatSessionID(sid, "claude:")
-					var fallback string
-					if parentSID != "" && parentSID != sid {
-						fallback = formatSessionID(parentSID, "claude:")
-					}
-					return primary, fallback
-				}
-			}
-			if matches := sessionPattern.FindStringSubmatch(userID); len(matches) >= 2 {
-				if sid := NormalizeExplicitID(matches[1]); sid != "" {
-					primary := formatSessionID(sid, "claude:")
-					var fallback string
-					if parentCandidate != "" && parentCandidate != sid {
-						fallback = formatSessionID(parentCandidate, "claude:")
-					}
-					return primary, fallback
-				}
-			}
-		}
-	}
-
-	// 3. Codex Session-Id / Session_id
-	if sid := sessionHeaderValue(headers, "Session-Id", "Session_id"); sid != "" {
-		parentThreadID := sessionHeaderValue(headers, "x-codex-parent-thread-id", "X-Codex-Parent-Thread-Id", "X-Parent-Session-ID", "X-Parent-Session-Id")
-		if parentThreadID == "" {
-			parentThreadID = parentCandidate
-		}
-		primary := formatSessionID(sid, "codex:")
-		var fallback string
-		if parentThreadID != "" && parentThreadID != sid {
-			fallback = formatSessionID(parentThreadID, "codex:")
-		}
-		return primary, fallback
-	}
-
-	// 4. Antigravity CLI / Google Cloud Code
-	if sid := sessionHeaderValue(headers, "X-Http-Session-Id"); sid != "" {
-		parentSID := sessionHeaderValue(headers, "X-Parent-Session-ID", "X-Parent-Session-Id")
-		if parentSID == "" {
-			parentSID = parentCandidate
-		}
-		primary := formatSessionID(sid, "agy:")
-		var fallback string
-		if parentSID != "" && parentSID != sid {
-			fallback = formatSessionID(parentSID, "agy:")
-		}
-		return primary, fallback
-	}
-
-	// 5. X-Session-ID (universal header used by CPA Home dispatch and generic clients)
-	if sid := sessionHeaderValue(headers, "X-Session-ID"); sid != "" {
-		parentSID := sessionHeaderValue(headers, "X-Parent-Session-ID", "X-Parent-Session-Id")
-		if parentSID == "" {
-			parentSID = parentCandidate
-		}
-		primary := formatSessionID(sid, "header:")
-		var fallback string
-		if parentSID != "" && parentSID != sid {
-			fallback = formatSessionID(parentSID, "header:")
-		}
-		return primary, fallback
-	}
-
-	// 6. X-Session-Affinity (OpenCode)
-	if sid := sessionHeaderValue(headers, "X-Session-Affinity"); sid != "" {
-		parentAffinity := sessionHeaderValue(headers, "X-Parent-Session-Affinity", "X-Parent-Session-ID", "X-Parent-Session-Id")
-		if parentAffinity == "" {
-			parentAffinity = parentCandidate
-		}
-		primary := formatSessionID(sid, "affinity:")
-		var fallback string
-		if parentAffinity != "" && parentAffinity != sid {
-			fallback = formatSessionID(parentAffinity, "affinity:")
-		}
-		return primary, fallback
-	}
-
-	// 7. X-Slot-Session-Id (Pi Slot)
-	if sid := sessionHeaderValue(headers, "X-Slot-Session-Id"); sid != "" {
-		parentSID := sessionHeaderValue(headers, "X-Parent-Session-ID", "X-Parent-Session-Id")
-		if parentSID == "" {
-			parentSID = parentCandidate
-		}
-		primary := formatSessionID(sid, "slot:")
-		var fallback string
-		if parentSID != "" && parentSID != sid {
-			fallback = formatSessionID(parentSID, "slot:")
-		}
-		return primary, fallback
-	}
-
-	// 8. X-Conversation-Id / X-Thread-Id
-	if sid := sessionHeaderValue(headers, "X-Conversation-Id", "X-Conversation-ID"); sid != "" {
-		parentSID := sessionHeaderValue(headers, "X-Parent-Session-ID", "X-Parent-Session-Id")
-		if parentSID == "" {
-			parentSID = parentCandidate
-		}
-		primary := formatSessionID(sid, "conv:")
-		var fallback string
-		if parentSID != "" && parentSID != sid {
-			fallback = formatSessionID(parentSID, "conv:")
-		}
-		return primary, fallback
-	}
-	if sid := sessionHeaderValue(headers, "X-Thread-Id", "X-Thread-ID", "Thread-Id"); sid != "" {
-		parentSID := sessionHeaderValue(headers, "X-Parent-Session-ID", "X-Parent-Session-Id")
-		if parentSID == "" {
-			parentSID = parentCandidate
-		}
-		primary := formatSessionID(sid, "thread:")
-		var fallback string
-		if parentSID != "" && parentSID != sid {
-			fallback = formatSessionID(parentSID, "thread:")
-		}
-		return primary, fallback
-	}
-
-	// 9. X-Client-Request-Id header (PI)
-	if rid := sessionHeaderValue(headers, "X-Client-Request-Id"); rid != "" {
-		return formatSessionID(rid, "clientreq:"), ""
-	}
-
-	if len(payload) == 0 {
-		return "", ""
-	}
-
-	// 10. explicit session_id / sessionId / labels.cascade_id in payload root
-	for _, path := range []string{"session_id", "sessionId", "labels.cascade_id"} {
-		if sid := NormalizeExplicitID(parsedRoot.Get(path).String()); sid != "" {
-			primary := formatSessionID(sid, "header:")
-			var fallback string
-			if parentCandidate != "" && parentCandidate != sid {
-				fallback = formatSessionID(parentCandidate, "header:")
-			}
-			return primary, fallback
-		}
-		if hasNestedReq {
-			if sid := NormalizeExplicitID(reqRoot.Get(path).String()); sid != "" {
-				primary := formatSessionID(sid, "header:")
-				var fallback string
-				if parentCandidate != "" && parentCandidate != sid {
-					fallback = formatSessionID(parentCandidate, "header:")
-				}
-				return primary, fallback
-			}
-		}
-	}
-
-	// 11. metadata.user_id (non-Claude Code format)
-	rawUserID := NormalizeExplicitID(parsedRoot.Get("metadata.user_id").String())
-	if rawUserID == "" && hasNestedReq {
-		rawUserID = NormalizeExplicitID(reqRoot.Get("metadata.user_id").String())
-	}
-	if rawUserID != "" {
-		return formatSessionID(rawUserID, "user:"), ""
-	}
-
-	// 12. conversation_id field in payload
-	convID := NormalizeExplicitID(parsedRoot.Get("conversation_id").String())
-	if convID == "" && hasNestedReq {
-		convID = NormalizeExplicitID(reqRoot.Get("conversation_id").String())
-	}
-	if convID != "" {
-		primary := formatSessionID(convID, "conv:")
-		var fallback string
-		if parentCandidate != "" && parentCandidate != convID {
-			fallback = formatSessionID(parentCandidate, "conv:")
-		}
-		return primary, fallback
-	}
-
-	// 13. Hash-based fallback from message content
-	return extractMessageHashIDs(payload)
+func extractSessionIDs(headers http.Header, payload []byte, metadata map[string]any) (string, string) {
+	primary, parent := sdk.ExtractSessionIDs(headers, payload, maps.Clone(metadata))
+	return forwardedSessionKey(primary, sessionHeaderValue(headers, "X-Session-ID")), forwardedSessionKey(parent, sessionHeaderValue(headers, "X-Parent-Session-ID"))
 }
 
-// extractMessageHashIDs extracts a message hash i ds.
-func extractMessageHashIDs(payload []byte) (primaryID, fallbackID string) {
-	var systemPrompt, firstUserMsg, firstAssistantMsg string
-
-	// OpenAI/Claude messages format
-	messages := gjson.GetBytes(payload, "messages")
-	if messages.Exists() && messages.IsArray() {
-		messages.ForEach(func(_, msg gjson.Result) bool {
-			role := msg.Get("role").String()
-			content := extractMessageContent(msg.Get("content"))
-			if content == "" {
-				return true
-			}
-
-			switch role {
-			case "system":
-				if systemPrompt == "" {
-					systemPrompt = truncateString(content, 100)
-				}
-			case "user":
-				if firstUserMsg == "" {
-					firstUserMsg = truncateString(content, 100)
-				}
-			case "assistant":
-				if firstAssistantMsg == "" {
-					firstAssistantMsg = truncateString(content, 100)
-				}
-			}
-
-			if systemPrompt != "" && firstUserMsg != "" && firstAssistantMsg != "" {
-				return false
-			}
-			return true
-		})
+// Forwarded CPA headers may already contain canonical IDs used as database
+// keys. Preserve these namespaces when the SDK encodes the transport header.
+func forwardedSessionKey(key, raw string) string {
+	prefix, value, ok := strings.Cut(key, ":")
+	if !ok {
+		return key
 	}
-
-	// Claude API: top-level "system" field (array or string)
-	if systemPrompt == "" {
-		topSystem := gjson.GetBytes(payload, "system")
-		if topSystem.Exists() {
-			if topSystem.IsArray() {
-				topSystem.ForEach(func(_, part gjson.Result) bool {
-					if text := part.Get("text").String(); text != "" && systemPrompt == "" {
-						systemPrompt = truncateString(text, 100)
-						return false
-					}
-					return true
-				})
-			} else if topSystem.Type == gjson.String {
-				systemPrompt = truncateString(topSystem.String(), 100)
-			}
-		}
+	if prefix == "header" && hasKnownSessionPrefix(raw) {
+		return raw
 	}
-
-	// Gemini format
-	if systemPrompt == "" && firstUserMsg == "" {
-		sysInstr := gjson.GetBytes(payload, "systemInstruction.parts")
-		if sysInstr.Exists() && sysInstr.IsArray() {
-			sysInstr.ForEach(func(_, part gjson.Result) bool {
-				if text := part.Get("text").String(); text != "" && systemPrompt == "" {
-					systemPrompt = truncateString(text, 100)
-					return false
-				}
-				return true
-			})
-		}
-
-		contents := gjson.GetBytes(payload, "contents")
-		if contents.Exists() && contents.IsArray() {
-			contents.ForEach(func(_, msg gjson.Result) bool {
-				role := msg.Get("role").String()
-				msg.Get("parts").ForEach(func(_, part gjson.Result) bool {
-					text := part.Get("text").String()
-					if text == "" {
-						return true
-					}
-					switch role {
-					case "user":
-						if firstUserMsg == "" {
-							firstUserMsg = truncateString(text, 100)
-						}
-					case "model":
-						if firstAssistantMsg == "" {
-							firstAssistantMsg = truncateString(text, 100)
-						}
-					}
-					return false
-				})
-				if firstUserMsg != "" && firstAssistantMsg != "" {
-					return false
-				}
-				return true
-			})
-		}
+	if hasKnownSessionPrefix(value) {
+		return value
 	}
-
-	// OpenAI Responses API format (v1/responses)
-	if systemPrompt == "" && firstUserMsg == "" {
-		if instr := gjson.GetBytes(payload, "instructions").String(); instr != "" {
-			systemPrompt = truncateString(instr, 100)
-		}
-
-		input := gjson.GetBytes(payload, "input")
-		if input.Exists() && input.IsArray() {
-			input.ForEach(func(_, item gjson.Result) bool {
-				itemType := item.Get("type").String()
-				if itemType == "reasoning" {
-					return true
-				}
-				// Skip non-message typed items (function_call, function_call_output, etc.)
-				// but allow items with no type that have a role (inline message format).
-				if itemType != "" && itemType != "message" {
-					return true
-				}
-
-				role := item.Get("role").String()
-				if itemType == "" && role == "" {
-					return true
-				}
-
-				// Handle both string content and array content (multimodal).
-				content := item.Get("content")
-				var text string
-				if content.Type == gjson.String {
-					text = content.String()
-				} else {
-					text = extractResponsesAPIContent(content)
-				}
-				if text == "" {
-					return true
-				}
-
-				switch role {
-				case "developer", "system":
-					if systemPrompt == "" {
-						systemPrompt = truncateString(text, 100)
-					}
-				case "user":
-					if firstUserMsg == "" {
-						firstUserMsg = truncateString(text, 100)
-					}
-				case "assistant":
-					if firstAssistantMsg == "" {
-						firstAssistantMsg = truncateString(text, 100)
-					}
-				}
-
-				if firstUserMsg != "" && firstAssistantMsg != "" {
-					return false
-				}
-				return true
-			})
-		}
+	// Home historically indexed root and nested body session IDs under header:.
+	if raw == "" && prefix == "session" {
+		return "header:" + value
 	}
-
-	if systemPrompt == "" && firstUserMsg == "" {
-		return "", ""
-	}
-
-	shortHash := computeSessionHash(systemPrompt, firstUserMsg, "")
-	if firstAssistantMsg == "" {
-		return shortHash, ""
-	}
-
-	fullHash := computeSessionHash(systemPrompt, firstUserMsg, firstAssistantMsg)
-	return fullHash, shortHash
+	return key
 }
 
-// computeSessionHash computes a session hash.
-func computeSessionHash(systemPrompt, userMsg, assistantMsg string) string {
-	h := fnv.New64a()
-	if systemPrompt != "" {
-		h.Write([]byte("sys:" + systemPrompt + "\n"))
-	}
-	if userMsg != "" {
-		h.Write([]byte("usr:" + userMsg + "\n"))
-	}
-	if assistantMsg != "" {
-		h.Write([]byte("ast:" + assistantMsg + "\n"))
-	}
-	return fmt.Sprintf("msg:%016x", h.Sum64())
-}
-
-// truncateString truncates a string.
-func truncateString(s string, maxLen int) string {
-	if len(s) > maxLen {
-		return s[:maxLen]
-	}
-	return s
-}
-
-// extractMessageContent extracts text content from a message content field.
-// Handles both string content and array content (multimodal messages).
-// For array content, extracts text from all text-type elements.
-func extractMessageContent(content gjson.Result) string {
-	// String content: "Hello world"
-	if content.Type == gjson.String {
-		return content.String()
-	}
-
-	// Array content: [{"type":"text","text":"Hello"},{"type":"image",...}]
-	if content.IsArray() {
-		var texts []string
-		content.ForEach(func(_, part gjson.Result) bool {
-			// Handle Claude format: {"type":"text","text":"content"}
-			if part.Get("type").String() == "text" {
-				if text := part.Get("text").String(); text != "" {
-					texts = append(texts, text)
-				}
-			}
-			// Handle OpenAI format: {"type":"text","text":"content"}
-			// Same structure as Claude, already handled above
-			return true
-		})
-		if len(texts) > 0 {
-			return strings.Join(texts, " ")
-		}
-	}
-
-	return ""
-}
-
-// extractResponsesAPIContent extracts a responses api content.
-func extractResponsesAPIContent(content gjson.Result) string {
-	if !content.IsArray() {
-		return ""
-	}
-	var texts []string
-	content.ForEach(func(_, part gjson.Result) bool {
-		partType := part.Get("type").String()
-		if partType == "input_text" || partType == "output_text" || partType == "text" {
-			if text := part.Get("text").String(); text != "" {
-				texts = append(texts, text)
-			}
-		}
-		return true
-	})
-	if len(texts) > 0 {
-		return strings.Join(texts, " ")
-	}
-	return ""
+func (s *SessionAffinitySelector) rebindMode(model string) string {
+	return s.rebindModels.Mode(s.rebindOn, model)
 }
