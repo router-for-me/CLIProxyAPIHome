@@ -50,11 +50,11 @@ func positiveWeightAuths(auths []*Auth) []*Auth {
 
 // Pick selects the next available auth using smooth weighted round-robin.
 func (s *WeightedRoundRobinSelector) Pick(ctx context.Context, provider, model string, opts Options, auths []*Auth) (*Auth, error) {
-	available, errAvailable := getAvailableAuths(positiveWeightAuths(filterConcurrencyExcludedAuths(auths, model, opts)), provider, model, time.Now())
+	available, errAvailable := getAvailableAuths(positiveWeightAuths(filterConcurrencyExcludedAuths(auths, model, opts)), provider, model, time.Now(), opts.candidatesPrevalidated)
 	if errAvailable != nil {
 		return nil, errAvailable
 	}
-	picked, reservation, errReserve := s.reserveForRequest(ctx, weightedStateKey(provider, model, opts), model, opts, available, auths, nil, time.Now())
+	picked, reservation, errReserve := s.reserveForRequest(ctx, weightedStateKey(provider, model, opts), opts, available, auths, nil)
 	if errReserve != nil {
 		return nil, errReserve
 	}
@@ -73,7 +73,7 @@ func weightedStateKey(provider, model string, opts Options) string {
 	return provider + ":" + canonicalModelKey(model)
 }
 
-func (weighted *WeightedRoundRobinSelector) reserveForRequest(ctx context.Context, weightedKey, model string, opts Options, available, bindingCandidates []*Auth, selected *Auth, now time.Time) (*Auth, *weightedReservation, error) {
+func (weighted *WeightedRoundRobinSelector) reserveForRequest(ctx context.Context, weightedKey string, opts Options, available, bindingCandidates []*Auth, selected *Auth) (*Auth, *weightedReservation, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -99,10 +99,7 @@ func (weighted *WeightedRoundRobinSelector) reserveForRequest(ctx context.Contex
 		authID = selected.ID
 		priority := authPriority(selected)
 		pool = nil
-		for _, auth := range positiveWeightAuths(filterConcurrencyExcludedAuths(accountingAuths, model, opts)) {
-			if blocked, _, _ := isAuthBlockedForModel(auth, model, now); blocked {
-				continue
-			}
+		for _, auth := range accountingAuths {
 			if authPriority(auth) == priority {
 				pool = append(pool, auth)
 			}
