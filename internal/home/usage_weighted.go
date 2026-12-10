@@ -20,7 +20,7 @@ func (r *Runtime) accountReusedUsage(ctx context.Context, payload string) error 
 		return nil
 	}
 	selection := ojson.Get(payload, "home_selection")
-	if !selection.IsObject() || selection.Get("reused").Type != ojson.True || selection.Get("additional").Type == ojson.True {
+	if !selection.IsObject() || selection.Get("reused").Type != ojson.True || selection.Get("additional").Type == ojson.True || ojson.Get(payload, "fail.state_only").Type == ojson.True {
 		return nil
 	}
 	model := strings.TrimSpace(selection.Get("model").String())
@@ -33,8 +33,8 @@ func (r *Runtime) accountReusedUsage(ctx context.Context, payload string) error 
 	if !validPolicy {
 		return nil
 	}
-	// Only primary usage charges a reused execution. Additional-model billing
-	// records have separate IDs but do not represent extra scheduled requests.
+	// Split billing and late state-only reports have separate IDs but are not
+	// additional scheduled executions.
 	// Deduplicate primary redelivery by execution ID, not the shared WS request ID.
 	eventID := ojson.Get(payload, "cpa_node_id").String() + "\x00" + executionID
 	if !r.coreManager.CanAccountReusedSelection(ctx, model, authIndex, policy, eventID) {
