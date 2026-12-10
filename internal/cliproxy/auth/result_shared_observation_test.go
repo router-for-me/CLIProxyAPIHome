@@ -49,7 +49,7 @@ func TestMarkResultInWindowObservationPersistsWithoutAvailabilityChange(t *testi
 	if errMark := nodeA.MarkResult(ctx, sameNode); errMark != nil {
 		t.Fatal(errMark)
 	}
-	if state := store.persistedSnapshot().ModelStates["gpt-5"]; !state.LastObservedAt.Equal(sameNode.ObservedAt) || !state.Quota.NextRecoverAt.Equal(deadline) || state.Quota.BackoffLevel != 1 {
+	if state := store.persistedSnapshot().ModelStates["gpt-5"]; !state.LastObservedAt.Equal(sameNode.ObservedAt) || !state.Quota.NextRecoverAt.Equal(deadline) || state.Quota.BackoffLevel != 0 {
 		t.Fatalf("same-node fence-only mutation changed availability or lost observation: %+v", state)
 	}
 	newer := quotaResult(authID, "gpt-5")
@@ -57,7 +57,7 @@ func TestMarkResultInWindowObservationPersistsWithoutAvailabilityChange(t *testi
 	if errMark := nodeB.MarkResult(ctx, newer); errMark != nil {
 		t.Fatal(errMark)
 	}
-	if state := store.persistedSnapshot().ModelStates["gpt-5"]; !state.LastObservedAt.Equal(newer.ObservedAt) || !state.Quota.NextRecoverAt.Equal(deadline) || state.Quota.BackoffLevel != 1 {
+	if state := store.persistedSnapshot().ModelStates["gpt-5"]; !state.LastObservedAt.Equal(newer.ObservedAt) || !state.Quota.NextRecoverAt.Equal(deadline) || state.Quota.BackoffLevel != 0 {
 		t.Fatalf("fence-only mutation changed availability or lost observation: %+v", state)
 	}
 	older := Result{AuthID: authID, Provider: "codex", Model: "gpt-5", Success: true, ObservedAt: at.Add(1500 * time.Millisecond)}

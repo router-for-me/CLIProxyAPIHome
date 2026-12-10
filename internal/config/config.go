@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/google/uuid"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/crypto/bcrypt"
@@ -94,7 +95,9 @@ type Config struct {
 	UsageStatisticsEnabled bool `yaml:"usage-statistics-enabled" json:"usage-statistics-enabled"`
 
 	// DisableCooling disables Home request-error and quota cooldown scheduling when true.
-	DisableCooling bool `yaml:"disable-cooling" json:"disable-cooling"`
+	DisableCooling    bool                           `yaml:"disable-cooling" json:"disable-cooling"`
+	CredentialRefresh sdkauth.RefreshPolicy          `yaml:"-" json:"-"`
+	CredentialRules   sdkauth.CredentialResultPolicy `yaml:"-" json:"-"`
 
 	// AuthAutoRefreshWorkers overrides the size of the core auth auto-refresh worker pool.
 	// When <= 0, the default worker count is used.
@@ -250,7 +253,8 @@ type QuotaExceeded struct {
 // RoutingConfig configures how credentials are selected for requests.
 type RoutingConfig struct {
 	// SessionAffinityRebindOn controls failover binding changes: any, quota, or never.
-	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
+	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models,omitempty" json:"session-affinity-rebind-on-models,omitempty"`
+	SessionAffinityRebindOn       string   `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
 	// Strategy selects the credential selection strategy.
 	// Supported values: "round-robin" (default), "fill-first".
 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`

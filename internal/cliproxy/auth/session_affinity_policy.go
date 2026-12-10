@@ -2,9 +2,9 @@ package auth
 
 import (
 	"context"
-	"net/http"
-	"strings"
 	"time"
+
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // sessionAffinityTransientAuthIDsKey carries manager-validated candidates that
@@ -18,21 +18,7 @@ type sessionAffinityTransientAuthIDsKey struct{}
 type sessionAffinityRequestedProvidersKey struct{}
 
 func sessionAffinityRebindFailure(err *Error) bool {
-	if err == nil || err.Code == ErrorCodeRequestScoped || err.Code == ErrorCodeStreamTruncated {
-		return false
-	}
-	if isModelSupportResultError(err) {
-		return true
-	}
-	switch strings.ToLower(strings.TrimSpace(err.Code)) {
-	case "invalid_grant", "credit_balance_too_low", "cloudflare_challenge":
-		return true
-	}
-	switch statusCodeFromResult(err) {
-	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests:
-		return true
-	}
-	return false
+	return sdk.RebindForFailure(sdkError(err))
 }
 
 func sessionAffinityQuotaBlocked(auth *Auth, model string, now time.Time) bool {
@@ -47,24 +33,17 @@ func sessionAffinityQuotaBlocked(auth *Auth, model string, now time.Time) bool {
 	if RefreshBlocksDispatch(auth) && sessionAffinityRebindFailure(auth.LastError) {
 		return true
 	}
-	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && (auth.Quota.NextRecoverAt.IsZero() || auth.Quota.NextRecoverAt.After(now)) {
-		return true
+	projected := sdkSchedulingAuth(auth, now, false)
+	deadline := auth.NextRetryAfter
+	if state := auth.ModelStates[model]; state != nil {
+		deadline = state.NextRetryAfter
 	}
-	if state := auth.ModelStates[canonicalModelKey(model)]; state != nil {
-		if state.Status == StatusDisabled || (state.Quota.Exceeded && (state.Quota.NextRecoverAt.IsZero() || state.Quota.NextRecoverAt.After(now))) {
-			return true
+	if len(auth.CredentialCooldowns) == 0 && !deadline.IsZero() && !deadline.After(now) {
+		if blocked, _, _ := sdk.ModelAvailability(projected, model, now); !blocked {
+			return false
 		}
-		// Errors remain in history after cooldown expires. They must not turn
-		// a later retry/admission exclusion into a permanent session rebind.
-		return state.Unavailable && state.NextRetryAfter.After(now) && sessionAffinityRebindFailure(state.LastError)
 	}
-	if len(auth.ModelStates) > 0 {
-		// Auth-level availability aggregates other models; only an explicit
-		// credential-wide fence above applies to a model with no failure state.
-		return false
-	}
-	return (auth.Quota.Exceeded && (auth.Quota.NextRecoverAt.IsZero() || auth.Quota.NextRecoverAt.After(now))) ||
-		(auth.Unavailable && auth.NextRetryAfter.After(now) && sessionAffinityRebindFailure(auth.LastError))
+	return sdk.SessionQuotaBlocked(projected, model, now)
 }
 
 func preserveSessionBinding(ctx context.Context, auths []*Auth, authID, model string, now time.Time) bool {

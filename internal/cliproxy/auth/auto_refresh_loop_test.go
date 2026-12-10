@@ -7,7 +7,56 @@ import (
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
+	"gopkg.in/yaml.v3"
 )
+
+type refreshLeadCounter struct{ calls int }
+
+func (c *refreshLeadCounter) RefreshLead() *time.Duration {
+	c.calls++
+	return nil
+}
+
+func TestPreferredRefreshIntervalSkipsProviderLookup(t *testing.T) {
+	now := time.Now().UTC()
+	runtime := &refreshLeadCounter{}
+	a := &Auth{ID: t.Name(), Provider: "custom", LastRefreshedAt: now, Runtime: runtime,
+		Metadata: map[string]any{"email": "fixture@example.com", "refresh_interval_seconds": 900}}
+	manager := NewManager(nil, nil, nil)
+	due := now.Add(15 * time.Minute)
+	next, ok := manager.nextRefreshCheckAt(now, a, time.Minute)
+	if !ok || !next.Equal(due) || manager.ShouldRefreshCredential(a, now) || !manager.ShouldRefreshCredential(a, due) {
+		t.Fatalf("explicit interval was not applied: next=%v scheduled=%t", next, ok)
+	}
+	if runtime.calls != 0 {
+		t.Fatalf("provider lead consulted %d times", runtime.calls)
+	}
+}
+
+func TestAntigravityRefreshModeAndLeadFromSDK(t *testing.T) {
+	expiry := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	now := expiry.Add(-15 * time.Minute)
+	a := newHomeTestAntigravityAuthForTOSSkip("refresh-policy", now)
+	a.Metadata["expired"] = expiry.Format(time.RFC3339)
+	manager := NewManager(nil, nil, nil)
+	for _, mode := range []string{"lazy", "proactive"} {
+		t.Run(mode, func(t *testing.T) {
+			var cfg internalconfig.Config
+			if err := yaml.Unmarshal([]byte("config-version: 8\noauth:\n  providers:\n    antigravity:\n      refresh-mode: "+mode+"\n      refresh-lead: 7m\n"), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			manager.SetConfig(&cfg)
+			due := expiry.Add(-7 * time.Minute)
+			next, scheduled := manager.nextRefreshCheckAt(now, a, time.Minute)
+			if mode == "lazy" && scheduled || mode == "proactive" && (!scheduled || !next.Equal(due)) {
+				t.Fatalf("background check for %s: %v, scheduled %t", mode, next, scheduled)
+			}
+			if manager.ShouldRefreshCredential(a, due.Add(-time.Second)) || !manager.ShouldRefreshCredential(a, due) {
+				t.Fatalf("on-demand refresh did not switch at %v", due)
+			}
+		})
+	}
+}
 
 type autoRefreshTestResolver struct {
 	auth  *Auth

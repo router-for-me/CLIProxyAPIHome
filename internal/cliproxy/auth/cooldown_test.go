@@ -232,12 +232,12 @@ func TestClearDisabledCooldownStatesClearsCoolingAndPreservesOtherErrors(t *test
 		t.Fatalf("persisted quota state = %#v, want quota cooldown cleared", quota)
 	}
 	unauthorized := assertState(persisted, "unauthorized")
-	if !unauthorized.Unavailable || !unauthorized.NextRetryAfter.Equal(unauthorizedRetry) {
-		t.Fatalf("persisted unauthorized state = %#v, want preserved", unauthorized)
+	if unauthorized.Unavailable || !unauthorized.NextRetryAfter.IsZero() {
+		t.Fatalf("ordinary 401 cooldown survived disable-cooling: %#v", unauthorized)
 	}
 	unsupported := assertState(persisted, "unsupported")
-	if !unsupported.Unavailable || !unsupported.NextRetryAfter.Equal(unsupportedRetry) {
-		t.Fatalf("persisted unsupported state = %#v, want preserved", unsupported)
+	if unsupported.Unavailable || !unsupported.NextRetryAfter.IsZero() {
+		t.Fatalf("unsupported model cooldown survived disable-cooling: %#v", unsupported)
 	}
 
 	local, ok := manager.GetByID(authID)
@@ -250,11 +250,11 @@ func TestClearDisabledCooldownStatesClearsCoolingAndPreservesOtherErrors(t *test
 	if blocked, reason, _ := isAuthBlockedForModel(local, "quota", time.Now()); blocked || reason != blockReasonNone {
 		t.Fatalf("quota model block = %v/%v, want dispatchable", blocked, reason)
 	}
-	if blocked, _, _ := isAuthBlockedForModel(local, "unauthorized", time.Now()); !blocked {
-		t.Fatal("unauthorized model was cleared unexpectedly")
+	if blocked, _, _ := isAuthBlockedForModel(local, "unauthorized", time.Now()); blocked {
+		t.Fatal("ordinary 401 still blocks the model")
 	}
-	if blocked, _, _ := isAuthBlockedForModel(local, "unsupported", time.Now()); !blocked {
-		t.Fatal("unsupported model was cleared unexpectedly")
+	if blocked, _, _ := isAuthBlockedForModel(local, "unsupported", time.Now()); blocked {
+		t.Fatal("model support cooldown still blocks the model")
 	}
 	if errClear := manager.ClearDisabledCooldownStates(context.Background()); errClear != nil {
 		t.Fatalf("second ClearDisabledCooldownStates() error = %v", errClear)
@@ -731,6 +731,72 @@ func TestFenceDisabledCooldownStatesMutatesCleanQueuedAuth(t *testing.T) {
 	}
 }
 
+func TestDisableCoolingAfterLiveCPAFeedback(t *testing.T) {
+	for _, tc := range []struct {
+		status        int
+		message, code string
+		wantBlocked   bool
+	}{
+		{401, "unauthorized", "", false}, {400, "model_not_supported", "", false}, {521, "upstream down", "", false},
+		{503, "unavailable", "", false}, {403, "forbidden", ErrorCodeForceCooldown, true},
+	} {
+		t.Run(tc.message, func(t *testing.T) {
+			const model = "hot-switch"
+			a := &Auth{ID: t.Name(), Index: t.Name(), Provider: "codex", Status: StatusActive, Attributes: map[string]string{"api_key": "test"}}
+			store := &fakeMutatorStore{persisted: a.Clone()}
+			manager := NewManager(store, nil, nil)
+			t.Cleanup(manager.Shutdown)
+			registerDispatchTestAuth(t, manager, a, model)
+			if err := manager.MarkResult(t.Context(), Result{AuthID: a.ID, Model: model, Error: &Error{HTTPStatus: tc.status, Message: tc.message, Code: tc.code}}); err != nil {
+				t.Fatal(err)
+			}
+			manager.SetConfig(&internalconfig.Config{DisableCooling: true})
+			if _, err := manager.Dispatch(t.Context(), []string{a.Provider}, model, Options{}); (err != nil) != tc.wantBlocked {
+				t.Fatalf("after config switch: %v, want blocked=%v", err, tc.wantBlocked)
+			}
+			if err := manager.ClearDisabledCooldownStates(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if blocked, _, _ := isAuthBlockedForModel(store.persistedSnapshot(), model, time.Now()); blocked != tc.wantBlocked {
+				t.Fatalf("stored block=%v, want %v", blocked, tc.wantBlocked)
+			}
+		})
+	}
+}
+
+func TestDisableCoolingClearsLegacy422ModelCooldown(t *testing.T) {
+	const model = "legacy-unsupported"
+	at := time.Now().UTC()
+	key := &Auth{ID: t.Name(), Provider: "codex", Status: StatusError, ModelStates: map[string]*ModelState{
+		model: {
+			Status:         StatusError,
+			Unavailable:    true,
+			NextRetryAfter: at.Add(12 * time.Hour),
+			LastError:      &Error{HTTPStatus: http.StatusUnprocessableEntity, Message: "model not supported"},
+			UpdatedAt:      at,
+		},
+	}}
+	store := &fakeMutatorStore{persisted: key.Clone()}
+	manager := NewManager(store, nil, nil)
+	t.Cleanup(manager.Shutdown)
+	registerDispatchTestAuth(t, manager, key, model)
+	if _, errDispatch := manager.Dispatch(t.Context(), []string{key.Provider}, model, Options{}); errDispatch == nil {
+		t.Fatal("legacy 422 did not block dispatch before the config change")
+	}
+
+	manager.SetConfig(&internalconfig.Config{DisableCooling: true})
+	if _, errDispatch := manager.Dispatch(t.Context(), []string{key.Provider}, model, Options{}); errDispatch != nil {
+		t.Fatalf("legacy 422 still blocks dispatch with disable-cooling: %v", errDispatch)
+	}
+	if errClear := manager.ClearDisabledCooldownStates(t.Context()); errClear != nil {
+		t.Fatal(errClear)
+	}
+	state := store.persistedSnapshot().ModelStates[model]
+	if state == nil || state.Unavailable || !state.NextRetryAfter.IsZero() || state.LastError == nil || state.LastError.HTTPStatus != http.StatusUnprocessableEntity || !state.UpdatedAt.Equal(at) {
+		t.Fatalf("stored model state did not clear cooldown and retain diagnostics: %+v", state)
+	}
+}
+
 func TestBuildDispatchCandidateAppliesCurrentDisableCoolingPolicy(t *testing.T) {
 	now := time.Now().UTC()
 	const model = "gpt-5"
@@ -904,7 +970,7 @@ func TestCoveredResultReconcilesLateRegistryTransitionAfterHotSwitch(t *testing.
 	}
 }
 
-func TestClearDisabledCooldownStatesClearsStackedQuotaAndPreservesUnauthorized(t *testing.T) {
+func TestClearDisabledCooldownStatesClearsStackedQuotaAndOrdinaryUnauthorized(t *testing.T) {
 	const authID = "auth-clear-disabled-stacked-quota"
 	const model = "gpt-5"
 	now := time.Now().UTC()
@@ -954,14 +1020,14 @@ func TestClearDisabledCooldownStatesClearsStackedQuotaAndPreservesUnauthorized(t
 	if state == nil || state.Quota.Exceeded || state.QuotaResetAt.IsZero() {
 		t.Fatalf("persisted model state = %#v, want quota cleared", state)
 	}
-	if !state.Unavailable || !state.NextRetryAfter.Equal(retryAt) || state.LastError == nil || state.LastError.HTTPStatus != http.StatusUnauthorized {
-		t.Fatalf("persisted model state = %#v, want unauthorized cooldown preserved", state)
+	if state.Unavailable || !state.NextRetryAfter.IsZero() || state.LastError == nil || state.LastError.HTTPStatus != http.StatusUnauthorized {
+		t.Fatalf("persisted model state = %#v, want diagnostic without cooldown", state)
 	}
 	if persisted.Quota.Exceeded {
 		t.Fatalf("persisted auth quota = %#v, want cleared", persisted.Quota)
 	}
-	if !persisted.Unavailable || !persisted.NextRetryAfter.Equal(retryAt) || persisted.LastError == nil || persisted.LastError.HTTPStatus != http.StatusUnauthorized {
-		t.Fatalf("persisted auth state = %#v, want unauthorized cooldown preserved", persisted)
+	if persisted.Unavailable || !persisted.NextRetryAfter.IsZero() || persisted.LastError == nil || persisted.LastError.HTTPStatus != http.StatusUnauthorized {
+		t.Fatalf("persisted auth state = %#v, want diagnostic without cooldown", persisted)
 	}
 }
 

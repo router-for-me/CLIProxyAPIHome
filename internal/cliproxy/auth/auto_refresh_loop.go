@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -459,14 +460,19 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 
 // nextRefreshCheckAt applies manager-level refresh policy before generic expiry scheduling.
 func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	if m.shouldSkipAntigravityTOSRefresh(auth) {
+	policy := m.refreshPolicy()
+	if auth == nil || !policy.Background(auth.Provider) || m.shouldSkipAntigravityTOSRefresh(auth) {
 		return time.Time{}, false
 	}
-	return nextRefreshCheckAt(now, auth, interval)
+	return nextRefreshWithPolicy(now, auth, interval, policy)
 }
 
 // nextRefreshCheckAt returns a next refresh check at.
 func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
+	return nextRefreshWithPolicy(now, auth, interval, sdk.RefreshPolicy{})
+}
+
+func nextRefreshWithPolicy(now time.Time, auth *Auth, interval time.Duration, policy sdk.RefreshPolicy) (time.Time, bool) {
 	// Resolve credential context before calling upstream OAuth services.
 	if authRefreshDisabled(auth) {
 		return time.Time{}, false
@@ -502,58 +508,18 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time
 
 	expiry, hasExpiry := auth.ExpirationTime()
 
-	if pref := authPreferredInterval(auth); pref > 0 {
-		candidates := make([]time.Time, 0, 2)
-		if hasExpiry && !expiry.IsZero() {
-			if !expiry.After(now) || expiry.Sub(now) <= pref {
-				return now, true
-			}
-			candidates = append(candidates, expiry.Add(-pref))
-		}
-		if lastRefresh.IsZero() {
-			return now, true
-		}
-		candidates = append(candidates, lastRefresh.Add(pref))
-		next := candidates[0]
-		for _, candidate := range candidates[1:] {
-			if candidate.Before(next) {
-				next = candidate
-			}
-		}
-		if !next.After(now) {
-			return now, true
-		}
-		return next, true
+	if preferred := authPreferredInterval(auth); preferred > 0 {
+		return sdk.NextTokenRefresh(now, lastRefresh, expiry, preferred, nil)
 	}
-
 	provider := strings.ToLower(auth.Provider)
-	lead := ProviderRefreshLead(provider, auth.Runtime)
-	if lead == nil {
-		return time.Time{}, false
-	}
-	if hasExpiry && !expiry.IsZero() {
-		dueAt := expiry.Add(-*lead)
-		if !dueAt.After(now) {
-			return now, true
-		}
-		return dueAt, true
-	}
-	if builtInRefresh {
-		// A refresh lead is not a token lifetime. Recheck unknown expiry later
-		// without calling the provider until the credential becomes explicitly due.
+	lead := policy.Lead(provider, ProviderRefreshLead(provider, auth.Runtime))
+	if lead != nil && builtInRefresh && (!hasExpiry || expiry.IsZero()) {
 		if interval <= 0 {
 			interval = refreshCheckInterval
 		}
 		return now.Add(interval), true
 	}
-	if !lastRefresh.IsZero() {
-		dueAt := lastRefresh.Add(*lead)
-		if !dueAt.After(now) {
-			return now, true
-		}
-		return dueAt, true
-	}
-	return now, true
+	return sdk.NextTokenRefresh(now, lastRefresh, expiry, 0, lead)
 }
 
 type refreshHeapItem struct {

@@ -2855,7 +2855,9 @@ Token 替换更严格：只要任意 header 或请求体包含 `$TOKEN$`，`auth
 
 清除一个凭证中由 Home 管理的执行 quota cooldown。不带 query 参数时，会清除全部模型的 quota cooldown；带 `?model=<model>` 时，会先移除请求选项后缀（例如 `(high)`），再按目标凭证把公开 alias 或 prefix 解析为 canonical upstream model 后查找。若兼容用的 route-model key 与 upstream key 不同，也会一并清除。
 
-执行 cooldown 始终限定到 credential 与 canonical model 的组合；Home 不会创建凭证级执行 cooldown。缺少 canonical model 的 CPA 执行结果不会进入 cooldown 状态机。有效策略优先采用凭证/provider 的显式 `disable-cooling`，没有覆盖时才继承全局值：`true` 会让受覆盖的请求错误及 429 结果保持可调度，并在 auth reload 时清除已有且受覆盖的请求错误和 quota cooldown；`false` 会显式启用冷却。启用冷却时，HTTP 429 优先采用权威的 Provider quota 重置提示（例如 Antigravity 与 Codex 的重置时间/延迟，最长支持 60 天上限），并以有上限的模型级指数退避作为最小兜底。HTTP 401 与 model-not-supported 的恢复逻辑不受影响。
+CPA 反馈可以限制单个模型或整把凭证。指定模型时只清除该模型自身的配额冷却，省略模型时会清除账户配额和所有模型的配额冷却。两种操作都会保留独立的非配额冷却，包括被账户级 429 覆盖的模型 403。重置会拦截旧配额报告，不会丢弃独立故障：迟到的模型 403 或账号停用反馈，只要比同一作用域的上一次结果更新，仍会生效。冷却前已发出的请求即使稍后成功，也不会解除仍在生效的账号冷却。缺少 canonical model 的 CPA 执行结果不会进入 cooldown 状态机。
+
+有效策略优先采用凭证/provider 的显式 `disable-cooling`，没有覆盖时才继承全局值：`true` 会让受覆盖的请求错误及 429 结果保持可调度，并在 auth reload 时清除已有且受覆盖的请求错误和 quota cooldown；`false` 会显式启用冷却。启用冷却时，配额型 429 采用 CPA 上报的重试延迟，包括超过 60 天的供应商重置窗口。没有供应商提示时，使用 CPA 的指数退避。对于普通 API Key 的模型级错误，Home 遵循独立 CPA 的规则：启用冷却时，401 暂停该模型 30 分钟，`model_not_supported` 默认暂停 12 小时；禁用冷却时，两者都不会触发冷却。
 
 该操作是幂等的，只清除 quota-exceeded/HTTP 429 产生的 cooldown 状态，包括 quota 标记、retry deadline 和 backoff level。它不会启用人工 disabled 的凭证，不会清除模型级 401/403/404/5xx 状态，不会改变 refresh 调度、修改 provider quota snapshot，也不会消费 provider reset credit。
 
@@ -4280,7 +4282,7 @@ Query 参数：
 | `plugins.configs` | object | 以插件 ID 为 key 的单插件配置。插件商店安装会在插件条目下写入固定 `store` manifest；Home-mode CPA 节点根据该 manifest 下载产物，Home 仅在显式设置 `load-in-home: true` 时下载并加载。 |
 | `observability.usage.usage-statistics-enabled` | boolean | 启用内存 usage aggregation。Home 在 v8 写入及下游 CPA 配置中将其规范化为 `true`。 |
 | `observability.usage.redis-usage-queue-retention-seconds` | integer | Usage queue 保留窗口；默认 `60`，最大 `3600`。 |
-| `routing.cooldown.disable-cooling` | boolean | 全局禁用 Home 的请求错误及 quota cooldown 调度（402/403/404、408/500/502/503/504 和模型级 429）；仅在凭证/provider 未显式设置同名字段时生效。凭证/provider 的 `true` 或 `false` 均优先于全局值。HTTP 401 与 model-not-supported 的恢复逻辑不受影响。该值仅作用于 Home，会持久化并在重载时生效；发送给下游 CPA 的配置会独立强制为 `true`。 |
+| `routing.cooldown.disable-cooling` | boolean | 普通请求错误（包括 API Key 401 和 `model_not_supported`）及 429 配额错误不会触发 Home 冷却；凭证/provider 的显式设置优先于全局值。强制冷却规则仍然生效；禁用冷却不会绕过凭证刷新或重新启用已禁用的凭证。该值仅作用于 Home，会持久化并在重载时生效；发送给下游 CPA 的配置会独立强制为 `true`。 |
 | `oauth.auth-auto-refresh-workers` | integer | 覆盖 auth auto-refresh worker 数量。 |
 | `routing.retry.request-retry` | integer | 由 CPA 执行层使用：首轮凭证遍历因 HTTP 403、408、429、500、502、503 或 504 耗尽后允许的额外重试轮数。第 `0` 轮是首轮；第 `r` 个额外轮只允许有效 `request-retry` 至少为 `r` 的凭证。凭证/provider 的显式非负覆盖优先；未设置或负值继承全局值，显式 `0` 只允许第 `0` 轮。Home 返回的 `request_retry` 是当前候选集合的最大值，仅作为 CPA 请求级外层上限；每轮凭证资格由 Home 单独过滤。新的 CPA-to-Home RESP payload 在首轮显式携带 `retry_round: 0`，额外轮次依次递增，并排除当前轮已尝试凭证；未携带这些字段的旧 payload 为兼容旧 CPA，仍使用 count 上限。 |
 | `routing.retry.max-retry-credentials` | integer | 完成轮次过滤后，每个凭证重试轮最多尝试的不同凭证数；`<=0` 表示该轮尝试所有可用凭证。因该上限跳过的凭证仍按其有效重试窗口老化，因此该设置不保证每个凭证实际获得配置的重试次数。 |
@@ -4361,6 +4363,7 @@ Guardian 选择历史存入数据库，跨 Home 节点、配置重载和重启�
 | `oauth.providers.codex.live-media-relay.public-ip` | string | 中继公布的地址。 |
 | `oauth.providers.codex.live-media-relay.udp-port-min` / `udp-port-max` | integer | 中继 UDP 端口范围。 |
 | `oauth.providers.codex.live-media-relay.ice-servers` | object array | 每项包含 `urls` 和可选 `username` / `credential`；JSON 读取隐藏后两者。 |
+| `oauth.providers.devin.model-level-cooling` | boolean | 仅冷却报告日／周配额耗尽的模型。 |
 | `upstream.claude.model-level-cooling` | boolean | 将 Claude 额度冷却限定到模型。 |
 | `upstream.claude.tool-search` | boolean | 在 Claude Responses 路由上启用 Codex 客户端 `tool_search`（支持时使用 Anthropic 原生 tool search）；默认 `false` 保持引入 tool_search 之前的行为。 |
 | `upstream.claude.disable-claude-cloak-mode` | boolean | 禁用 Claude OAuth 和显式启用 CLI 指纹的 API Key 请求的 cloaking。 |

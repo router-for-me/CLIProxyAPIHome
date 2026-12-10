@@ -9,6 +9,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdkusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
 type markResultBlockingStore struct {
@@ -118,6 +121,50 @@ func TestMarkResultDoesNotHoldManagerLockWhilePersisting(t *testing.T) {
 	close(store.unblock)
 }
 
+func TestAPIKeyModelCooldownMatchesStandaloneCPA(t *testing.T) {
+	const model, sibling = "reported", "other"
+	for _, tc := range []struct {
+		status  int
+		message string
+	}{
+		{http.StatusUnauthorized, "unauthorized"},
+		{http.StatusBadRequest, "model_not_supported"},
+	} {
+		for _, disabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/disable-cooling=%t", tc.message, disabled), func(t *testing.T) {
+				ctx := t.Context()
+				key := &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive, Attributes: map[string]string{"api_key": "test"}, Metadata: map[string]any{"disable_cooling": disabled}}
+				standalone := sdk.NewManager(nil, nil, nil)
+				if _, err := standalone.Register(ctx, &sdk.Auth{ID: key.ID, Provider: key.Provider, Status: sdk.StatusActive, Attributes: key.Attributes, Metadata: key.Metadata}); err != nil {
+					t.Fatal(err)
+				}
+				standalone.MarkResult(ctx, sdk.Result{AuthID: key.ID, Provider: key.Provider, Model: model, Error: &sdk.Error{HTTPStatus: tc.status, Message: tc.message}})
+				ref, ok := standalone.GetByID(key.ID)
+				if !ok || ref.ModelStates[model] == nil {
+					t.Fatal("standalone CPA did not record the model result")
+				}
+				manager := NewManager(nil, nil, nil)
+				t.Cleanup(manager.Shutdown)
+				registerDispatchTestAuth(t, manager, key, model, sibling)
+				at := ref.ModelStates[model].UpdatedAt
+				if err := manager.MarkResult(ctx, Result{AuthID: key.ID, Provider: key.Provider, Model: model, ObservedAt: at, Error: &Error{HTTPStatus: tc.status, Message: tc.message}}); err != nil {
+					t.Fatal(err)
+				}
+				got, _ := manager.GetByID(key.ID)
+				for _, name := range []string{model, sibling} {
+					blocked, _, next := sdk.ModelAvailability(ref, name, at)
+					if b, _, n := isAuthBlockedForModel(got, name, at); b != blocked || !n.Equal(next) {
+						t.Errorf("%s: Home blocked=%t until %v, CPA blocked=%t until %v", name, b, n, blocked, next)
+					}
+					if _, err := manager.Dispatch(ctx, []string{key.Provider}, name, Options{}); (err != nil) != blocked {
+						t.Errorf("Dispatch(%s) error=%v, CPA blocked=%t", name, err, blocked)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestMarkResultUnauthorizedUsesRecoverableCooldown(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	auth := &Auth{
@@ -153,8 +200,8 @@ func TestMarkResultUnauthorizedUsesRecoverableCooldown(t *testing.T) {
 	if state == nil || !state.Unavailable || state.Status != StatusError {
 		t.Fatalf("401 model state = %#v, want recoverable unavailable error", state)
 	}
-	if state.NextRetryAfter.Before(before.Add(unauthorizedRetryBackoff - time.Second)) {
-		t.Fatalf("NextRetryAfter = %v, want about %v after failure", state.NextRetryAfter, unauthorizedRetryBackoff)
+	if state.NextRetryAfter.Before(before.Add(time.Minute - time.Second)) {
+		t.Fatalf("NextRetryAfter = %v, want at least a minute after failure", state.NextRetryAfter)
 	}
 	if blocked, reason, _ := isAuthBlockedForModel(updated, "gpt-5", time.Now()); !blocked || reason == blockReasonDisabled {
 		t.Fatalf("isAuthBlockedForModel() = blocked %v reason %v, want non-disabled cooldown", blocked, reason)
@@ -232,8 +279,8 @@ func TestQuotaCooldownAfterFailureCodexPrecedenceAndFallback(t *testing.T) {
 	if !deadline.Equal(futureReset) {
 		t.Fatalf("future resets_at deadline = %v, want %v", deadline, futureReset)
 	}
-	if level != 1 {
-		t.Fatalf("level = %d, want 1", level)
+	if level != 0 {
+		t.Fatalf("level = %d, want 0", level)
 	}
 
 	staleReset := now.Add(-time.Hour)
@@ -242,90 +289,36 @@ func TestQuotaCooldownAfterFailureCodexPrecedenceAndFallback(t *testing.T) {
 	if !deadline.Equal(now.Add(77 * time.Second)) {
 		t.Fatalf("stale resets_at fallback deadline = %v, want %v", deadline, now.Add(77*time.Second))
 	}
-	if level != 1 {
-		t.Fatalf("level = %d, want 1", level)
+	if level != 0 {
+		t.Fatalf("level = %d, want 0", level)
 	}
 
 	nearFutureReset := now.Add(100 * time.Millisecond)
 	result = Result{Provider: "codex", ResetAt: &nearFutureReset}
 	deadline, level = quotaCooldownAfterFailure(QuotaState{}, now, result)
-	if !deadline.Equal(now.Add(time.Second)) {
-		t.Fatalf("near-future resets_at earlier than floor: deadline = %v, want 1s floor %v", deadline, now.Add(time.Second))
+	if !deadline.Equal(now.Add(10 * time.Second)) {
+		t.Fatalf("near-future provider deadline = %v, want SDK floor %v", deadline, now.Add(10*time.Second))
 	}
-	if level != 1 {
-		t.Fatalf("level = %d, want 1", level)
+	if level != 0 {
+		t.Fatalf("level = %d, want 0", level)
 	}
 }
 
-func TestQuotaCooldownAfterFailureEnforcesMaxHorizon(t *testing.T) {
+func TestQuotaCooldownHonorsLongProviderWindow(t *testing.T) {
 	now := time.Date(2026, 8, 4, 9, 2, 7, 0, time.UTC)
-	const maxHorizon = 60 * 24 * time.Hour
-
-	// 1. ResetAt exactly at 60 days is accepted.
-	exact60dReset := now.Add(maxHorizon)
-	result := Result{Provider: "codex", ResetAt: &exact60dReset}
-	deadline, level := quotaCooldownAfterFailure(QuotaState{}, now, result)
-	if !deadline.Equal(exact60dReset) || level != 1 {
-		t.Fatalf("exact 60d resetAt deadline = %v, want %v", deadline, exact60dReset)
+	delay := 61 * 24 * time.Hour
+	until := now.Add(delay)
+	for _, result := range []Result{
+		{Provider: "codex", ResetAt: &until}, {Provider: "codex", RetryAfter: &delay},
+		NewReportedResult("auth", "codex", "model", sdkusage.Failure{StatusCode: 429, RetryAfter: &delay}),
+		NewUsageResult("auth", "codex", "model", 429, `{"error":{"type":"usage_limit_reached","resets_in_seconds":5270400}}`),
+	} {
+		if next, level := quotaCooldownAfterFailure(QuotaState{}, now, result); !next.Equal(until) || level != 0 {
+			t.Errorf("deadline=%v, level=%d; want %v, 0", next, level, until)
+		}
 	}
-
-	// 2. ResetAt > 60 days (e.g. 61d or year 2262) is ignored and falls back to valid RetryAfter (3.8d).
-	farFutureReset := now.Add(maxHorizon + 24*time.Hour)
-	validRetry := 326101 * time.Second // ~3.8 days
-	result = Result{Provider: "codex", ResetAt: &farFutureReset, RetryAfter: &validRetry}
-	deadline, level = quotaCooldownAfterFailure(QuotaState{}, now, result)
-	if !deadline.Equal(now.Add(validRetry)) || level != 1 {
-		t.Fatalf("exceeded resetAt fallback deadline = %v, want %v", deadline, now.Add(validRetry))
-	}
-
-	// Year 2262 extreme timestamp ignored and falls back to valid RetryAfter.
-	year2262 := time.Unix(9223372036, 0).UTC()
-	result = Result{Provider: "codex", ResetAt: &year2262, RetryAfter: &validRetry}
-	deadline, level = quotaCooldownAfterFailure(QuotaState{}, now, result)
-	if !deadline.Equal(now.Add(validRetry)) || level != 1 {
-		t.Fatalf("year 2262 resetAt fallback deadline = %v, want %v", deadline, now.Add(validRetry))
-	}
-
-	// 3. Both ResetAt and RetryAfter > 60 days are ignored -> falls back to exponential floor (1s).
-	exceededRetry := maxHorizon + time.Second
-	result = Result{Provider: "codex", ResetAt: &farFutureReset, RetryAfter: &exceededRetry}
-	deadline, level = quotaCooldownAfterFailure(QuotaState{}, now, result)
-	if !deadline.Equal(now.Add(time.Second)) || level != 1 {
-		t.Fatalf("both exceeded deadline = %v, want 1s floor %v", deadline, now.Add(time.Second))
-	}
-
-	// 4. RetryAfter exactly at 60 days is accepted.
-	exact60dRetry := maxHorizon
-	result = Result{Provider: "codex", RetryAfter: &exact60dRetry}
-	deadline, level = quotaCooldownAfterFailure(QuotaState{}, now, result)
-	if !deadline.Equal(now.Add(exact60dRetry)) || level != 1 {
-		t.Fatalf("exact 60d retryAfter deadline = %v, want %v", deadline, now.Add(exact60dRetry))
-	}
-
-	// 5. RetryAfter at 60 days + 1 second is rejected -> falls back to 1s exponential floor.
-	result = Result{Provider: "codex", RetryAfter: &exceededRetry}
-	deadline, level = quotaCooldownAfterFailure(QuotaState{}, now, result)
-	if !deadline.Equal(now.Add(time.Second)) || level != 1 {
-		t.Fatalf("exceeded retryAfter deadline = %v, want 1s floor %v", deadline, now.Add(time.Second))
-	}
-
-	// 6. Preexisting corrupted QuotaState with NextRecoverAt > 60 days is repaired on subsequent failure.
-	corruptedState := QuotaState{
-		Exceeded:      true,
-		NextRecoverAt: now.Add(100 * 24 * time.Hour),
-		BackoffLevel:  1,
-	}
-	validHint := 4 * 24 * time.Hour
-	result = Result{Provider: "codex", RetryAfter: &validHint}
-	deadline, level = quotaCooldownAfterFailure(corruptedState, now, result)
-	if !deadline.Equal(now.Add(validHint)) || level != 2 {
-		t.Fatalf("corrupted window repair deadline = %v level = %d, want %v level 2", deadline, level, now.Add(validHint))
-	}
-
-	// Preexisting corrupted QuotaState without hint is repaired by fallback exponential cooldown.
-	deadline, level = quotaCooldownAfterFailure(corruptedState, now, Result{Provider: "codex"})
-	if !deadline.Equal(now.Add(2*time.Second)) || level != 2 {
-		t.Fatalf("corrupted window repair without hint deadline = %v level = %d, want %v level 2", deadline, level, now.Add(2*time.Second))
+	if next, level := quotaCooldownAfterFailure(QuotaState{Exceeded: true, NextRecoverAt: until, BackoffLevel: 1}, now, Result{}); !next.Equal(until) || level != 1 {
+		t.Errorf("open quota shrank on replay: %v, level=%d", next, level)
 	}
 }
 

@@ -174,7 +174,7 @@ func TestHasDisabledCooldownStateIgnoresAggregatedForceQuotaAfterSiblingUpdate(t
 		t.Fatal(errMark)
 	}
 	afterB, _ := manager.GetByID("force-quota-sibling-auth")
-	if hasDisabledCooldownState(afterB) {
+	if hasDisabledCooldownState(afterB, time.Now()) {
 		t.Fatalf("hasDisabledCooldownState returned true when only forced 429 quota remained: %#v", afterB)
 	}
 	if afterB.ModelStates["model-a"] == nil || !afterB.ModelStates["model-a"].Unavailable || !afterB.ModelStates["model-a"].Quota.Exceeded {
