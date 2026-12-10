@@ -547,6 +547,7 @@ func (r *Repository) ListAuthIndex(ctx context.Context) ([]AuthIndex, error) {
 			NextRetryAfter:       auth.NextRetryAfter,
 			CredentialCooldowns:  auth.CredentialCooldowns,
 			CredentialObservedAt: auth.CredentialObservedAt,
+			DevinQuotaObservedAt: auth.DevinQuotaObservedAt,
 			QuotaResetAt:         auth.QuotaResetAt,
 			Quota:                auth.Quota,
 			ModelStates:          auth.ModelStates,

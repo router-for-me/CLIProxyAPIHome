@@ -1635,11 +1635,18 @@ func (m *Manager) buildDispatchCandidate(auth *Auth, providerKey, routeModel, cr
 // view without mutating the full credential returned to the executor. This
 // keeps disable-cooling effective even while persisted cleanup is retrying.
 func (m *Manager) effectiveAvailabilityAuth(auth *Auth, now time.Time) *Auth {
-	if auth == nil || !m.quotaCooldownDisabledForAuth(auth) || !hasDisabledCooldownState(auth, now) {
+	if auth == nil {
+		return nil
+	}
+	if m.quotaCooldownDisabledForAuth(auth) {
+		if !hasDisabledCooldownState(auth, now) {
+			return auth
+		}
+	} else if !m.needsDevinQuotaRescope(auth, now) {
 		return auth
 	}
 	effective := auth.Clone()
-	clearDisabledCooldownState(effective, now)
+	m.applyCoolingPolicy(effective, now)
 	return effective
 }
 

@@ -3,6 +3,7 @@ package quota
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -526,6 +527,12 @@ func (c *Collector) collectCredential(ctx context.Context, auth *coreauth.Auth, 
 	if strings.TrimSpace(c.options.HomeID) != "" {
 		input.Runtime = &cluster.QuotaRuntime{HomeID: c.options.HomeID, HomeLabel: c.options.HomeID}
 	}
+	if normalizedQuotaProvider(auth.Provider) == "devin" && auth.Quota.Exceeded && !result.partial && len(result.windows) == 2 &&
+		result.windows[0].Remaining != nil && *result.windows[0].Remaining > 0 &&
+		result.windows[1].Remaining != nil && *result.windows[1].Remaining > 0 {
+		input.DevinRecovery = &cluster.DevinProbeRecovery{StartedAt: now, IdentityVersion: auth.CredentialIdentityVersion,
+			SessionDigest: sha256.Sum256([]byte(coreauth.DevinSessionToken(auth))), Daily: *result.windows[0].Remaining, Weekly: *result.windows[1].Remaining}
+	}
 	updated, errUpsert := c.repo.UpsertQuotaSnapshot(ctx, input)
 	if errUpsert != nil {
 		log.WithError(errUpsert).WithField("credential_id", auth.ID).Warn("quota collector: persist snapshot failed")
@@ -536,15 +543,13 @@ func (c *Collector) collectCredential(ctx context.Context, auth *coreauth.Auth, 
 		log.WithField("credential_id", auth.ID).Debug("quota collector: probe completion ignored after lease loss")
 		return
 	}
-	if updated {
-		log.WithFields(log.Fields{
-			"credential_id": auth.ID,
-			"provider":      normalizedQuotaProvider(auth.Provider),
-			"window_count":  len(result.windows),
-			"partial":       result.partial,
-			"observed_at":   observedAt,
-		}).Debug("quota collector: snapshot persisted")
-	}
+	log.WithFields(log.Fields{
+		"credential_id": auth.ID,
+		"provider":      normalizedQuotaProvider(auth.Provider),
+		"window_count":  len(result.windows),
+		"partial":       result.partial,
+		"observed_at":   observedAt,
+	}).Debug("quota collector: snapshot persisted")
 }
 
 type probeResult struct {

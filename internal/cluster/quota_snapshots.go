@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -223,7 +224,16 @@ type QuotaCredentialSnapshot struct {
 	Windows            []QuotaWindow         `json:"-"`
 }
 
+// DevinProbeRecovery ties the daily and weekly observations to the session and lease used for the probe.
+type DevinProbeRecovery struct {
+	StartedAt       time.Time
+	IdentityVersion int64
+	SessionDigest   [sha256.Size]byte
+	Daily, Weekly   float64
+}
+
 type QuotaSnapshotWrite struct {
+	DevinRecovery          *DevinProbeRecovery
 	CredentialID           string
 	QuotaStatus            string
 	CollectionStatus       string
@@ -323,6 +333,31 @@ func upsertQuotaSnapshotDB(ctx context.Context, db *gorm.DB, input QuotaSnapshot
 	ctx = contextOrBackground(ctx)
 	updated := false
 	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		recovery := input.DevinRecovery
+		if recovery != nil {
+			if recovery.StartedAt.IsZero() || input.ObservedAt == nil || input.ExpectedProbeOwner == "" {
+				return fmt.Errorf("Devin recovery requires an observed, leased probe")
+			}
+			// Take the credential lock before the snapshot lock, in the same order as probe claims and identity changes.
+			var credential AuthRecord
+			errLock := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&credential, "uuid = ?", input.CredentialID).Error
+			if errors.Is(errLock, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			if errLock != nil {
+				return errLock
+			}
+			if quotaCredentialIdentityVersion(credential) != recovery.IdentityVersion || normalizeQuotaProviderID(credential.Provider) != "devin" {
+				return nil
+			}
+			current, errAuth := quotaAuthFromRecord(&credential)
+			if errAuth != nil {
+				return errAuth
+			}
+			if sha256.Sum256([]byte(coreauth.DevinSessionToken(current))) != recovery.SessionDigest {
+				return nil
+			}
+		}
 		var existing QuotaSnapshotRecord
 		errExisting := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&existing, "credential_id = ?", input.CredentialID).Error
 		if errExisting != nil && !errors.Is(errExisting, gorm.ErrRecordNotFound) {
@@ -330,6 +365,12 @@ func upsertQuotaSnapshotDB(ctx context.Context, db *gorm.DB, input QuotaSnapshot
 		}
 		if expectedOwner := strings.TrimSpace(input.ExpectedProbeOwner); expectedOwner != "" {
 			if errors.Is(errExisting, gorm.ErrRecordNotFound) || existing.ProbeLeaseOwner != expectedOwner {
+				return nil
+			}
+			// An expired or reacquired lease is not proof of recovery, even
+			// when the same Home owns both attempts. PostgreSQL stores microseconds.
+			if recovery != nil && (existing.ProbeLeaseExpiresAt == nil || !existing.ProbeLeaseExpiresAt.After(*input.ObservedAt) ||
+				existing.LastAttemptAt == nil || !existing.LastAttemptAt.Truncate(time.Microsecond).Equal(recovery.StartedAt.Truncate(time.Microsecond))) {
 				return nil
 			}
 		}
@@ -508,6 +549,14 @@ func upsertQuotaSnapshotDB(ctx context.Context, db *gorm.DB, input QuotaSnapshot
 			}
 			if errUpdate := tx.Model(&QuotaSnapshotRecord{}).Where("credential_id = ?", input.CredentialID).Updates(updates).Error; errUpdate != nil {
 				return errUpdate
+			}
+		}
+		if recovery != nil {
+			_, _, _, errRecover := NewRepository(tx).MutateAuth(ctx, input.CredentialID, "update", func(current *coreauth.Auth) bool {
+				return coreauth.RecoverDevinQuota(current, recovery.StartedAt, *input.ObservedAt, recovery.Daily, recovery.Weekly)
+			})
+			if errRecover != nil {
+				return errRecover
 			}
 		}
 		updated = true
@@ -708,6 +757,7 @@ func (r *Repository) claimQuotaProbe(ctx context.Context, credentialID string, o
 	errTransaction := db.WithContext(contextOrBackground(ctx)).Transaction(func(tx *gorm.DB) error {
 		targetCollectorVersion := quotaSnapshotSchemaVersion
 		var authRecord AuthRecord
+		var devinAuth *coreauth.Auth
 		identityKey := ""
 		if requireEligible {
 			errAuth := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&authRecord, "uuid = ?", credentialID).Error
@@ -725,6 +775,9 @@ func (r *Repository) claimQuotaProbe(ctx context.Context, credentialID string, o
 			credentialType := quotaCredentialType(auth)
 			if !quotaCredentialCollectorPlanned(provider, credentialType) || authRecord.Disabled || authRecord.Status == coreauth.StatusDisabled || coreauth.RefreshBlocksDispatch(auth) {
 				return nil
+			}
+			if provider == "devin" {
+				devinAuth = auth
 			}
 			targetCollectorVersion = QuotaSnapshotVersion(provider)
 			identityKey = quotaUsageIdentityKey(provider, credentialType)
@@ -759,7 +812,11 @@ func (r *Repository) claimQuotaProbe(ctx context.Context, credentialID string, o
 			if claimActivityAt == nil && recoverAbandonedProbe {
 				claimActivityAt = quotaUTC(record.ProbeActivityAt)
 			}
-			if claimActivityAt == nil {
+			var lastProbe time.Time
+			if record.LastAttemptAt != nil {
+				lastProbe = *record.LastAttemptAt
+			}
+			if claimActivityAt == nil && !coreauth.DevinQuotaRevalidationDue(devinAuth, lastProbe, now) {
 				// Forced claims may have no recoverable activity watermark. Clear an
 				// expired orphan instead of exposing collecting indefinitely.
 				if errFind == nil && record.CollectionStatus == "collecting" {

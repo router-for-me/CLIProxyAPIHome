@@ -142,6 +142,9 @@ func (m *Manager) credentialResultPolicy(disableCooling bool) sdk.CredentialResu
 
 func (m *Manager) applySDKResult(a *Auth, r Result, model string, now time.Time, disableCooling bool) {
 	at := r.eventTime(now)
+	if !disableCooling && m.needsDevinQuotaRescope(a, at) {
+		rescopeDevinQuota(a, at)
+	}
 	s := sdkSchedulingAuth(a, at, disableCooling)
 	s.Metadata = maps.Clone(a.Metadata)
 	if !r.Success && r.Error != nil && sdk.SkipsCredentialCooldown(sdkError(r.Error)) {
