@@ -160,3 +160,23 @@ func TestAntigravityFeedbackMergesScopeAndRetryHints(t *testing.T) {
 		})
 	}
 }
+
+func TestLateCredentialFeedbackDoesNotCountASecondRequest(t *testing.T) {
+	const id = "late-credential-report"
+	rt := newUsageResultTestRuntime(t, &auth.Auth{ID: id, Index: id, Provider: "antigravity", Status: auth.StatusActive})
+	now := time.Now().UTC()
+	success := fmt.Sprintf(`{"auth_index":%q,"model":"m","provider":"antigravity","execution_id":"completed","timestamp":%q,"fail":{"status_code":200}}`, id, now.Add(-time.Second).Format(time.RFC3339Nano))
+	late := fmt.Sprintf(`{"auth_index":%q,"model":"m","provider":"antigravity","execution_id":"late","timestamp":%q,"failed":true,"fail":{"status_code":403,"code":"tos_violation","credential_scope":true,"state_only":true}}`, id, now.Format(time.RFC3339Nano))
+	for _, payload := range []string{success, late} {
+		if err := rt.RecordUsagePayload(t.Context(), payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rt.ApplyUsagePayloadFeedback(t.Context(), late); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := rt.CoreManager().GetByID(id)
+	if !a.Disabled || a.Success != 1 || a.Failed != 0 {
+		t.Fatalf("after replay: disabled=%t success=%d failed=%d", a.Disabled, a.Success, a.Failed)
+	}
+}
