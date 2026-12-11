@@ -22,24 +22,13 @@ func sessionAffinityRebindFailure(err *Error) bool {
 }
 
 func sessionAffinityQuotaBlocked(auth *Auth, model string, now time.Time) bool {
-	// Refresh acquisition blocks are temporary; expiry and authentication
-	// failures still permit permanent rebinding.
-	if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
-		return true
-	}
-	if expiresAt, ok := auth.ExpirationTime(); ok && !expiresAt.IsZero() && !expiresAt.After(now) {
-		return true
-	}
-	if RefreshBlocksDispatch(auth) && sessionAffinityRebindFailure(auth.LastError) {
+	if auth == nil {
 		return true
 	}
 	projected := sdkSchedulingAuth(auth, now, false)
-	// Historical diagnostics are not a current reason to rewrite a binding.
-	// Apply the same active-layer check to legacy rows and SDK snapshots.
-	if blocked, _, _ := sdk.ModelAvailability(projected, model, now); !blocked {
-		return false
-	}
-	return sdk.SessionQuotaBlocked(projected, model, now)
+	projected.Metadata = auth.Metadata
+	expires, _ := auth.ExpirationTime()
+	return sdk.SessionBindingForRequest(nil, projected, model, now, sdk.SessionCredentialAvailability{RefreshBlocked: RefreshBlocksDispatch(auth), ExpiresAt: expires}) == sdk.SessionAllowRebind
 }
 
 func preserveSessionBinding(ctx context.Context, auths []*Auth, authID, model string, now time.Time) bool {

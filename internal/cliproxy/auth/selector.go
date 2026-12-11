@@ -166,16 +166,7 @@ func CanonicalModelID(model string) string {
 
 // canonicalModelKey handles a canonical model key.
 func canonicalModelKey(model string) string {
-	model = strings.TrimSpace(model)
-	if model == "" {
-		return ""
-	}
-	parsed := parseModelSuffix(model)
-	modelName := strings.TrimSpace(parsed.ModelName)
-	if modelName == "" {
-		return model
-	}
-	return modelName
+	return sdk.CredentialModelID(model)
 }
 
 // authWebsocketsEnabled handles an auth websockets enabled.
