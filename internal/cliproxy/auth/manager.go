@@ -1565,9 +1565,14 @@ func classifyDispatchAvailability(auth *Auth, blockedModel string, blocked bool,
 		return true, blockReasonNone, time.Time{}
 	}
 
-	// An account quota also blocks models that have no failure state of their own.
+	// Account quotas and retry windows also block models that have no failure
+	// state of their own. Preserve their deadline so CPA can wait and retry.
 	if reason == blockReasonCooldown && auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
 		return false, reason, next
+	}
+	if (reason == blockReasonCooldown || reason == blockReasonOther) && !RefreshBlocksDispatch(auth) &&
+		hasActiveCredentialRetry(auth.CredentialCooldowns, now) {
+		return false, blockReasonCooldown, next
 	}
 
 	// Dispatch retry rounds may wait for transient upstream failures without
