@@ -5,8 +5,6 @@ import (
 	"net/http"
 	"testing"
 	"time"
-
-	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 func TestLegacySessionParent(t *testing.T) {
@@ -185,45 +183,6 @@ func TestAdoptPersistedModelCaseVariantsPreservesNewerLocalState(t *testing.T) {
 			}
 			if tc.diagnostic && !adopted.ModelStates["Metered"].LastObservedAt.Equal(at.Add(4*time.Second)) {
 				t.Fatal("consolidation discarded the newer diagnostic observation fence")
-			}
-		})
-	}
-}
-
-func TestEqualSchedulingCooldownsPreservesRealChanges(t *testing.T) {
-	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	quota := sdk.QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: now.Add(time.Hour)}
-	base := []sdk.CooldownStateRecord{{
-		AuthID: "quota", Model: "model", Quota: quota, NextRetryAfter: quota.NextRecoverAt,
-		LastError: &sdk.Error{HTTPStatus: http.StatusTooManyRequests, Message: "original response"},
-		IndependentState: &sdk.ModelState{Status: sdk.StatusError, Quota: quota, StatusMessage: "original response",
-			LastError: &sdk.Error{HTTPStatus: http.StatusTooManyRequests, Message: "original response"}},
-	}}
-	for _, tc := range []struct {
-		name  string
-		edit  func(*sdk.CooldownStateRecord)
-		equal bool
-	}{
-		{"quota text", func(r *sdk.CooldownStateRecord) { r.LastError.Message = "updated response" }, true},
-		{"shadow text", func(r *sdk.CooldownStateRecord) {
-			r.IndependentState.StatusMessage = "updated response"
-			r.IndependentState.LastError.Message = "updated response"
-		}, true},
-		{"deadline", func(r *sdk.CooldownStateRecord) { r.NextRetryAfter = r.NextRetryAfter.Add(time.Minute) }, false},
-		{"force provenance", func(r *sdk.CooldownStateRecord) { r.QuotaForceCooldownUntil = now.Add(time.Minute) }, false},
-		{"independent failure", func(r *sdk.CooldownStateRecord) { r.IndependentNonQuotaCooldownUntil = now.Add(time.Minute) }, false},
-		{"classification", func(r *sdk.CooldownStateRecord) { r.LastError.Code = ErrorCodeForceCooldown }, false},
-		{"status", func(r *sdk.CooldownStateRecord) { r.LastError.HTTPStatus = http.StatusForbidden }, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			updated := sdk.CloneCredentialCooldowns(base)
-			tc.edit(&updated[0])
-			before := sdk.CloneCredentialCooldowns(updated)
-			if got := equalSchedulingCooldowns(base, updated); got != tc.equal {
-				t.Fatalf("scheduling equality = %t, want %t", got, tc.equal)
-			}
-			if base[0].LastError.Message != "original response" || !sdk.EqualCredentialCooldowns(before, updated) {
-				t.Fatal("comparison modified its inputs")
 			}
 		})
 	}

@@ -335,7 +335,7 @@ func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, block
 		return true, blockReasonOther, auth.NextRetryAfter
 	}
 	base := sdkSchedulingBase(auth)
-	blocked, reason, next := sdk.ProjectedModelAvailability(&base, auth.ModelStates, sdkCooldownRecords(auth), sdkModelState, model, now)
+	blocked, reason, next := sdk.ProjectedModelAvailability(&base, auth.ModelStates, auth.CredentialCooldowns, sdkModelState, model, now)
 	switch reason {
 	case "disabled":
 		return blocked, blockReasonDisabled, next

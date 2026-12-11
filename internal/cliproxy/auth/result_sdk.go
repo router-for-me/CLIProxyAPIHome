@@ -2,7 +2,6 @@ package auth
 
 import (
 	"maps"
-	"slices"
 	"time"
 
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -50,20 +49,23 @@ func homeQuota(q sdk.QuotaState) QuotaState {
 // revisions remain owned by Home; an SDK credential is never used as a DB row.
 func sdkSchedulingBase(a *Auth) sdk.Auth {
 	out := sdk.Auth{
-		ID:              a.ID,
-		Index:           a.Index,
-		Provider:        a.Provider,
-		Prefix:          a.Prefix,
-		Status:          sdk.Status(a.Status),
-		Disabled:        a.Disabled,
-		Unavailable:     a.Unavailable,
-		StatusMessage:   a.StatusMessage,
-		LastError:       sdkError(a.LastError),
-		NextRetryAfter:  a.NextRetryAfter,
-		LastRefreshedAt: a.LastRefreshedAt,
-		UpdatedAt:       a.UpdatedAt,
-		Attributes:      a.Attributes,
-		Quota:           sdkQuota(a.Quota),
+		ID:                   a.ID,
+		Index:                a.Index,
+		Provider:             a.Provider,
+		Prefix:               a.Prefix,
+		Status:               sdk.Status(a.Status),
+		Disabled:             a.Disabled,
+		Unavailable:          a.Unavailable,
+		StatusMessage:        a.StatusMessage,
+		LastError:            sdkError(a.LastError),
+		NextRetryAfter:       a.NextRetryAfter,
+		LastRefreshedAt:      a.LastRefreshedAt,
+		UpdatedAt:            a.UpdatedAt,
+		CredentialObservedAt: a.CredentialObservedAt,
+		QuotaResetAt:         a.QuotaResetAt,
+		NextRefreshAfter:     a.NextRefreshAfter,
+		Attributes:           a.Attributes,
+		Quota:                sdkQuota(a.Quota),
 	}
 	if len(a.CredentialCooldowns) == 0 && a.Quota.Scope == "credential" && a.Quota.Reason != "credential_quota" && a.Quota.Exceeded {
 		// Before credential-scoped feedback Home stored these aggregates for display.
@@ -93,67 +95,9 @@ func sdkModelState(state *ModelState) *sdk.ModelState {
 		LastError:      diagnostic,
 		Quota:          sdkQuota(state.Quota),
 		UpdatedAt:      state.UpdatedAt,
+		LastObservedAt: state.LastObservedAt,
+		QuotaResetAt:   state.QuotaResetAt,
 	}
-}
-
-func sdkCooldownRecords(a *Auth) []sdk.CooldownStateRecord {
-	records := a.CredentialCooldowns
-	// Management or an older peer may revise a model deadline without updating its SDK snapshot.
-	stale := func(record sdk.CooldownStateRecord) bool {
-		state := a.ModelStates[record.Model]
-		return record.Model != "" && state != nil && !record.NextRetryAfter.Equal(state.NextRetryAfter)
-	}
-	cloned := false
-	if slices.ContainsFunc(records, stale) {
-		records = slices.DeleteFunc(slices.Clone(records), stale)
-		cloned = true
-	}
-	for i, record := range records {
-		state := a.ModelStates[record.Model]
-		if record.Model == "" || state == nil || !state.Unavailable || state.Status == StatusDisabled || state.UpdatedAt.IsZero() || state.UpdatedAt.Equal(record.UpdatedAt) {
-			continue
-		}
-		// Rebase the SDK envelope only when its public fields still match.
-		// Otherwise an account timestamp makes the SDK mistake its reporting
-		// model's outer 429 for a newer independent model layer on restore.
-		projected := record
-		projected.Quota = sdkQuota(state.Quota)
-		projected.LastError = sdkError(state.LastError)
-		if !sdk.EqualCredentialCooldowns([]sdk.CooldownStateRecord{record}, []sdk.CooldownStateRecord{projected}) {
-			continue
-		}
-		if !cloned {
-			records = slices.Clone(records)
-			cloned = true
-		}
-		records[i].UpdatedAt = state.UpdatedAt
-	}
-	return records
-}
-
-// equalSchedulingCooldowns excludes quota response text from publication decisions.
-// Providers may report a decreasing relative delay beside an unchanged absolute
-// reset. Codes, deadlines, independent failures, and force provenance still count.
-func equalSchedulingCooldowns(a, b []sdk.CooldownStateRecord) bool {
-	left, right := sdk.CloneCredentialCooldowns(a), sdk.CloneCredentialCooldowns(b)
-	for _, records := range [][]sdk.CooldownStateRecord{left, right} {
-		for i := range records {
-			r := &records[i]
-			if r.Quota.Exceeded && r.LastError != nil && r.LastError.HTTPStatus == 429 &&
-				!sdk.IsModelSupportFailure(r.LastError) && !sdk.SkipsCredentialCooldown(r.LastError) {
-				r.LastError.Message = ""
-			}
-			if state := r.IndependentState; state != nil && state.Quota.Exceeded &&
-				state.LastError != nil && state.LastError.HTTPStatus == 429 &&
-				!sdk.IsModelSupportFailure(state.LastError) && !sdk.SkipsCredentialCooldown(state.LastError) {
-				if state.StatusMessage == state.LastError.Message {
-					state.StatusMessage = ""
-				}
-				state.LastError.Message = ""
-			}
-		}
-	}
-	return sdk.EqualCredentialCooldowns(left, right)
 }
 
 func sdkPublicAuth(a *Auth) *sdk.Auth {
@@ -174,7 +118,7 @@ func sdkSchedulingAuth(a *Auth, now time.Time, disableCooling bool) *sdk.Auth {
 		return nil
 	}
 	out := sdkPublicAuth(a)
-	sdk.RestoreCredentialCooldowns(out, sdkCooldownRecords(a), now, disableCooling)
+	sdk.RestoreProjectedCredentialCooldowns(out, a.CredentialCooldowns, now, disableCooling)
 	return out
 }
 
@@ -187,68 +131,31 @@ func (m *Manager) credentialResultPolicy(disableCooling bool) sdk.CredentialResu
 	return policy
 }
 
-func (m *Manager) applySDKResult(a *Auth, r Result, model string, now time.Time, disableCooling bool) {
-	model = publishedModelStateKey(a, model)
+func (r Result) sdkResult(id, model string, at time.Time) sdk.Result {
+	return sdk.Result{AuthID: id, Model: model, Provider: r.Provider, Success: r.Success,
+		Error: sdkError(r.Error), CredentialScope: r.CredentialScope, RetryAfter: r.retryHint(at),
+		ObservedAt: r.ObservedAt.UTC(), SkipQuotaObservation: true}
+}
+
+func (m *Manager) applySDKResult(a *Auth, r Result, model string, now time.Time, disableCooling bool) sdk.CredentialFeedback {
 	at := r.eventTime(now)
-	if !disableCooling && m.needsDevinQuotaRescope(a, at) {
-		rescopeDevinQuota(a, at)
-	}
+	rescoped := !disableCooling && m.needsDevinQuotaRescope(a, at) && rescopeDevinQuota(a, at)
 	s := sdkSchedulingAuth(a, at, disableCooling)
 	s.Metadata = maps.Clone(a.Metadata)
-	if !r.Success && r.Error != nil && sdk.SkipsCredentialCooldown(sdkError(r.Error)) {
-		state := ensureModelState(a, model)
-		if !state.Unavailable {
-			state.LastError = cloneError(r.Error)
-			state.StatusMessage = r.Error.Message
-			state.UpdatedAt = at
-		}
-		markModelObserved(state, r)
-		return
-	}
-	hadCredentialRetry := r.Success && !r.ObservedAt.IsZero() &&
-		hasActiveCredentialRetry(a.CredentialCooldowns, at) &&
-		hasActiveCredentialRetry(sdk.CredentialCooldowns(s, at, disableCooling), at)
-	outcome := sdk.Result{
-		AuthID:               a.ID,
-		Provider:             r.Provider,
-		CredentialScope:      r.CredentialScope,
-		Model:                model,
-		Success:              r.Success,
-		Error:                sdkError(r.Error),
-		SkipQuotaObservation: true,
-	}
-	outcome.RetryAfter = r.retryHint(at)
-	credentialScope := sdk.ApplyCredentialResult(s, outcome, at, m.credentialResultPolicy(disableCooling))
-	// Only a success that clears the account retry orders later credential feedback.
-	clearedCredentialRetry := hadCredentialRetry && !hasActiveCredentialRetry(sdk.CredentialCooldowns(s, at, disableCooling), at)
-	if (credentialScope || clearedCredentialRetry) && r.ObservedAt.After(a.CredentialObservedAt) {
-		a.CredentialObservedAt = r.ObservedAt.UTC()
+	effect := sdk.ApplyCredentialFeedback(s, r.sdkResult(a.ID, model, at), at, m.credentialResultPolicy(disableCooling))
+	if rescoped {
+		effect.SchedulingChanged, effect.RequiresAuthority = true, true
 	}
 	if !a.RuntimeProjection {
 		a.Metadata = s.Metadata
 	}
+	a.CredentialObservedAt = s.CredentialObservedAt
+	if effect.RecheckRefresh {
+		a.NextRefreshAfter = s.NextRefreshAfter
+	}
 	copySDKAvailability(a, s, now, disableCooling)
-	if !credentialScope {
-		if state := s.ModelStates[model]; state != nil {
-			a.ModelStates[model].UpdatedAt = state.UpdatedAt
-		}
-	}
-	// Older rows kept expired LastError values for the operator's history.
-	// Clear a mirrored summary after recovery while preserving that model history.
-	if r.Success && !a.Disabled && !a.Unavailable && a.Status == StatusError && authErrorMirroredByModel(a) && !hasModelError(a, now) {
-		a.LastError = nil
-		a.StatusMessage = ""
-		a.Status = StatusActive
-	}
-	if y := a.ModelStates[model]; !credentialScope && y != nil {
-		// An older independent failure may inherit an active account quota. It
-		// must not retire the model reset marker and let a late 429 reopen it.
-		if (r.Success || y.Quota.Exceeded) && (r.ObservedAt.IsZero() || r.ObservedAt.After(y.QuotaResetAt)) {
-			y.QuotaResetAt = time.Time{}
-		}
-		markModelObserved(y, r)
-	}
 	a.UpdatedAt = now
+	return effect
 }
 
 func copySDKAvailability(a *Auth, s *sdk.Auth, now time.Time, disableCooling bool) {
@@ -272,6 +179,7 @@ func copySDKModelAvailability(a *Auth, s *sdk.Auth) {
 			continue
 		}
 		y := ensureModelState(a, id)
+		y.UpdatedAt, y.LastObservedAt, y.QuotaResetAt = x.UpdatedAt, x.LastObservedAt, x.QuotaResetAt
 		y.Status = Status(x.Status)
 		y.StatusMessage = x.StatusMessage
 		y.Unavailable = x.Unavailable

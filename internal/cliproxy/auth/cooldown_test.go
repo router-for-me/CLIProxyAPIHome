@@ -119,7 +119,8 @@ func TestClearModelQuotaCooldownKeepsLegacyMergeTimestamp(t *testing.T) {
 	state := quotaCooldownModelState(observedAt, 10*time.Minute)
 	staleQuota := state.Clone()
 
-	if !clearModelQuotaCooldown(state, resetAt) {
+	fixture := &Auth{ModelStates: map[string]*ModelState{"model": state}}
+	if !clearQuotaCooldownState(fixture, []string{"model"}, resetAt, false).changed() {
 		t.Fatal("clearModelQuotaCooldown() = false, want quota cleared")
 	}
 	if !state.UpdatedAt.Equal(observedAt) {
@@ -493,7 +494,9 @@ func TestClearDisabledCooldownStatePreservesNewerUncoveredModelError(t *testing.
 		LastError:      &Error{Message: "model not supported", HTTPStatus: http.StatusBadRequest},
 		UpdatedAt:      observedAt.Add(30 * time.Second),
 	}
-	merged := MergePersistedModelState(persistedState, newerUnsupported)
+	shared := &Auth{ModelStates: map[string]*ModelState{"model": persistedState}}
+	MergePersistedCredentialFeedback(shared, &Auth{ModelStates: map[string]*ModelState{"model": newerUnsupported}}, clearAt)
+	merged := shared.ModelStates["model"]
 	if merged == nil || merged.LastError == nil || merged.LastError.HTTPStatus != http.StatusBadRequest || !merged.NextRetryAfter.Equal(newerUnsupported.NextRetryAfter) {
 		t.Fatalf("merged state = %#v, want newer uncovered model error preserved", merged)
 	}
@@ -1199,7 +1202,9 @@ func TestMergePersistedModelStatePreservesActiveQuotaWithNewerNonQuotaError(t *t
 		UpdatedAt:      localUpdated,
 	}
 
-	merged := MergePersistedModelState(persisted, local)
+	shared := &Auth{ModelStates: map[string]*ModelState{"model": persisted}}
+	MergePersistedCredentialFeedback(shared, &Auth{ModelStates: map[string]*ModelState{"model": local}}, now)
+	merged := shared.ModelStates["model"]
 	if merged == nil || merged.LastError == nil || merged.LastError.HTTPStatus != http.StatusServiceUnavailable {
 		t.Fatalf("merged state = %#v, want newer local 5xx", merged)
 	}

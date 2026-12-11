@@ -9,7 +9,7 @@ import (
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-func TestSDKCooldownRecordsRebaseOnlyMatchingModelEnvelope(t *testing.T) {
+func TestProjectionRestoresExecutionTimeWithoutRewritingRecord(t *testing.T) {
 	at := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	m := NewManager(nil, nil, nil)
 	t.Cleanup(m.Shutdown)
@@ -21,33 +21,10 @@ func TestSDKCooldownRecordsRebaseOnlyMatchingModelEnvelope(t *testing.T) {
 	quota.ObservedAt, quota.RetryAfter, quota.CredentialScope = at.Add(time.Second), &delay, true
 	m.applyResultTransition(a, quota, "model", quota.ObservedAt, false)
 	original := sdk.CloneCredentialCooldowns(a.CredentialCooldowns)
-	for _, changed := range []bool{false, true} {
-		candidate := a.Clone()
-		if changed {
-			candidate.ModelStates["model"].UpdatedAt = at.Add(2 * time.Second)
-			candidate.ModelStates["model"].LastError = &Error{HTTPStatus: http.StatusInternalServerError}
-		}
-		found := false
-		for _, record := range sdkCooldownRecords(candidate) {
-			if record.Model != "model" {
-				continue
-			}
-			found = true
-			want := at
-			if changed {
-				want = quota.ObservedAt
-			}
-			if !record.UpdatedAt.Equal(want) || record.IndependentState == nil || record.IndependentState.LastError == nil ||
-				record.IndependentState.LastError.HTTPStatus != http.StatusForbidden {
-				t.Fatalf("SDK envelope changed the wrong timestamp or lost the independent force: %+v; changed public fields=%t", record, changed)
-			}
-		}
-		if !found {
-			t.Fatal("model envelope is missing")
-		}
-		if !reflect.DeepEqual(candidate.CredentialCooldowns, original) {
-			t.Fatal("SDK projection mutated the stored cooldown records")
-		}
+	view := sdkSchedulingAuth(a, quota.ObservedAt, false)
+	if !view.ModelStates["model"].UpdatedAt.Equal(at) || !sdk.ReleaseCredentialQuota(view, quota.ObservedAt) ||
+		!view.ModelStates["model"].NextRetryAfter.Equal(at.Add(30*time.Minute)) || !reflect.DeepEqual(original, a.CredentialCooldowns) {
+		t.Fatal("restoring account feedback changed the independent execution or the persisted records")
 	}
 }
 
