@@ -31,7 +31,9 @@ func TestMergeModelStatesQuotaResetPreservesLocalNonQuotaError(t *testing.T) {
 		},
 	}
 
-	merged := mergeModelStates(incoming, local)
+	shared := &coreauth.Auth{ModelStates: incoming}
+	coreauth.MergePersistedCredentialFeedback(shared, &coreauth.Auth{ModelStates: local}, now)
+	merged := shared.ModelStates
 	state := merged["gpt-a"]
 	if state == nil || state.LastError == nil || state.LastError.HTTPStatus != http.StatusServiceUnavailable || !state.NextRetryAfter.Equal(localRetry) {
 		t.Fatalf("merged state = %#v, want local 5xx preserved", state)
@@ -63,7 +65,9 @@ func TestMergeModelStatesQuotaResetOverridesNewerLocalQuota(t *testing.T) {
 		},
 	}
 
-	merged := mergeModelStates(incoming, local)
+	shared := &coreauth.Auth{ModelStates: incoming}
+	coreauth.MergePersistedCredentialFeedback(shared, &coreauth.Auth{ModelStates: local}, now)
+	merged := shared.ModelStates
 	state := merged["gpt-a"]
 	if state == nil || state.Status != coreauth.StatusActive || state.Unavailable || state.LastError != nil || state.Quota.Exceeded {
 		t.Fatalf("merged state = %#v, want persisted quota reset", state)
@@ -99,7 +103,9 @@ func TestMergeModelStatesPreservesSharedQuotaWithNewerLocalError(t *testing.T) {
 		},
 	}
 
-	merged := mergeModelStates(incoming, local)
+	shared := &coreauth.Auth{ModelStates: incoming}
+	coreauth.MergePersistedCredentialFeedback(shared, &coreauth.Auth{ModelStates: local}, now)
+	merged := shared.ModelStates
 	state := merged["gpt-a"]
 	if state == nil || state.LastError == nil || state.LastError.HTTPStatus != http.StatusServiceUnavailable {
 		t.Fatalf("merged state = %#v, want newer local 5xx", state)
@@ -126,7 +132,9 @@ func TestMergeModelStatesNewerSuccessSupersedesLocalErrorWithoutResetMarker(t *t
 		},
 	}
 
-	merged := mergeModelStates(incoming, local)
+	shared := &coreauth.Auth{ModelStates: incoming}
+	coreauth.MergePersistedCredentialFeedback(shared, &coreauth.Auth{ModelStates: local}, now)
+	merged := shared.ModelStates
 	state := merged["gpt-a"]
 	if state == nil || state.Status != coreauth.StatusActive || state.Unavailable || state.LastError != nil {
 		t.Fatalf("merged state = %#v, want newer successful state", state)

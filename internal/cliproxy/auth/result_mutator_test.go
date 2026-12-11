@@ -602,7 +602,7 @@ func TestResultRoutingAndTransitionUseCapturedDisableCooling(t *testing.T) {
 			},
 		}
 
-		if needsGlobal := manager.resultNeedsGlobalTransition(auth, result, model, now, true); needsGlobal {
+		if needsGlobal := manager.applyResultTransition(auth.Clone(), result, model, now, true).RequiresAuthority; needsGlobal {
 			t.Fatal("captured disable-cooling result unexpectedly required a repeated global transition")
 		}
 		manager.applyResultTransition(auth, result, model, now, true)
@@ -617,7 +617,7 @@ func TestResultRoutingAndTransitionUseCapturedDisableCooling(t *testing.T) {
 		manager.SetConfig(&config.Config{DisableCooling: true})
 		auth := &Auth{ID: result.AuthID, Index: result.AuthID, Provider: result.Provider, Status: StatusActive}
 
-		if needsGlobal := manager.resultNeedsGlobalTransition(auth, result, model, now, false); !needsGlobal {
+		if needsGlobal := manager.applyResultTransition(auth.Clone(), result, model, now, false).RequiresAuthority; !needsGlobal {
 			t.Fatal("captured cooling-enabled result skipped its first global transition")
 		}
 		manager.applyResultTransition(auth, result, model, now, false)
@@ -653,11 +653,14 @@ func TestDisabledQuotaStateAlreadyAppliedAcceptsOtherModelQuota(t *testing.T) {
 	}
 	auth.Quota = aggregateModelQuota(auth.ModelStates)
 
-	if !disabledQuotaStateAlreadyApplied(auth, "gpt-5") {
+	m := NewManager(nil, nil, nil)
+	t.Cleanup(m.Shutdown)
+	result := quotaResult(auth.ID, "gpt-5")
+	if m.applyResultTransition(auth.Clone(), result, "gpt-5", now, true).RequiresAuthority {
 		t.Fatal("disabled quota marker was rejected because another model owns the aggregate quota")
 	}
 	auth.Quota = QuotaState{Exceeded: true, Scope: quotaScopeModel, Reason: "quota", NextRecoverAt: now.Add(2 * time.Minute), BackoffLevel: 3}
-	if disabledQuotaStateAlreadyApplied(auth, "gpt-5") {
+	if !m.applyResultTransition(auth.Clone(), result, "gpt-5", now, true).RequiresAuthority {
 		t.Fatal("disabled quota marker accepted a stale aggregate quota")
 	}
 }

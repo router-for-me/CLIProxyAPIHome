@@ -51,6 +51,7 @@ var ErrAuthNotLoaded = errors.New("auth manager: credential is not loaded")
 
 // markResultTransition captures the registry side effects derived from a result transition.
 type markResultTransition struct {
+	sdk.CredentialFeedback
 	shouldResumeModel  bool
 	shouldSuspendModel bool
 	suspendReason      string
@@ -73,8 +74,6 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 	var authSnapshot *Auth
 	var localAccountTransition *Auth
 	skipResultPersist := false
-	localOnlyDisabledQuota := false
-	localAvailabilityBefore := availabilityFingerprintValue{}
 	disableCooling := false
 	resultModel := canonicalModelKey(result.Model)
 	if resultModel == "" {
@@ -130,37 +129,25 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 	}
 	migratedModelState := migratePublishedModelState(auth, resultModel)
 	resultModel = publishedModelStateKey(auth, resultModel)
-	localOnlyDisabledQuota = statusCodeFromResult(result.Error) == http.StatusTooManyRequests &&
-		!isModelSupportResultError(result.Error) &&
-		disableCooling &&
-		disabledQuotaStateAlreadyApplied(auth, resultModel)
-	if localOnlyDisabledQuota {
-		localAvailabilityBefore = availabilityFingerprint(auth, resultModel)
-	}
+	wasRefreshDisabled := authRefreshDisabled(auth)
+	wasTOSSkipped := m.shouldSkipAntigravityTOSRefresh(auth)
+	// Evaluate once on an owned projection. The same transition runs again on
+	// the locked row if the result needs shared state.
+	candidate := auth.Clone()
+	transition = m.applyResultTransition(candidate, result, resultModel, now, disableCooling)
 	if stateMutator, ok := m.store.(StateMutator); ok {
 		stateMutatorAvailable = true
-		if migratedModelState || m.resultNeedsGlobalTransition(auth, result, resultModel, now, disableCooling) {
+		if migratedModelState || transition.RequiresAuthority {
 			mutator = stateMutator
 		}
 	}
-	if mutator != nil && !result.Success && result.CredentialScope {
+	if mutator != nil && transition.CredentialScope {
 		localAccountTransition = auth.Clone()
 	}
-	wasRefreshDisabled := authRefreshDisabled(auth)
-	wasTOSSkipped := m.shouldSkipAntigravityTOSRefresh(auth)
-	// A locally clean token-versioned success has no state to clear. Drop its
-	// transition rather than enqueue a stale row or read the database per success;
-	// cluster events reconcile any newer authoritative state.
 	if mutator == nil && !(stateMutatorAvailable && isTokenVersionedSuccessResult(result)) {
-		transition = m.applyResultTransition(auth, result, resultModel, now, disableCooling)
-		if localOnlyDisabledQuota {
-			localAvailabilityAfter := availabilityFingerprint(auth, resultModel)
-			// With cooling disabled, advancing a local observation alone must not
-			// enqueue a full auth save or publish a reload event.
-			localAvailabilityBefore.modelObservedAt, localAvailabilityAfter.modelObservedAt = time.Time{}, time.Time{}
-			skipResultPersist = localAvailabilityAfter == localAvailabilityBefore
-		}
-		authSnapshot = auth.Clone()
+		*auth = *candidate
+		authSnapshot = candidate.Clone()
+		skipResultPersist = !transition.SchedulingChanged
 	}
 	m.mu.Unlock()
 	unlockUpdate()
@@ -182,18 +169,14 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 			if m.shouldSkipAntigravityTOSRefresh(persisted) {
 				wasTOSSkipped = true
 			}
-			previousLayers := persisted.CredentialCooldowns
-			previousObserved := persisted.CredentialObservedAt
-			before := availabilityFingerprint(persisted, effectiveResultModel)
 			baseVersion := persisted.StateVersion
 			carriedLocalFailures := false
 			if !result.RequestScoped() && !m.resultObservationStale(persisted, result, effectiveResultModel) {
 				carriedLocalFailures = m.carryLocalIndependentCooldowns(persisted, localAccountTransition, now, effectiveDisableCooling)
 			}
 			transition = m.applyResultTransition(persisted, result, effectiveResultModel, now, effectiveDisableCooling)
-			after := availabilityFingerprint(persisted, effectiveResultModel)
-			layersChanged := !equalSchedulingCooldowns(previousLayers, persisted.CredentialCooldowns)
-			changed := migratedPersistedModelState || carriedLocalFailures || layersChanged || previousObserved != persisted.CredentialObservedAt || after != before
+			schedulingChanged := migratedPersistedModelState || carriedLocalFailures || transition.SchedulingChanged
+			changed := schedulingChanged || transition.ObservationAdvanced
 			if baseVersion > 0 {
 				transitionVersion = baseVersion
 				if changed {
@@ -205,8 +188,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 			}
 			// Peers read the authoritative fence before applying timestamped results.
 			// Advancing it alone must not trigger a full credential reload per request.
-			before.modelObservedAt, after.modelObservedAt = time.Time{}, time.Time{}
-			if !migratedPersistedModelState && !carriedLocalFailures && !layersChanged && before == after {
+			if !schedulingChanged {
 				return StateMutationObservation
 			}
 			return StateMutationChanged
@@ -236,15 +218,14 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 	if authSnapshot != nil {
 		nowRefreshDisabled := authRefreshDisabled(authSnapshot)
 		nowTOSSkipped := m.shouldSkipAntigravityTOSRefresh(authSnapshot)
-		shouldReschedule := (!result.Success && (nowRefreshDisabled || nowTOSSkipped)) ||
+		shouldReschedule := transition.RecheckRefresh || (!result.Success && (nowRefreshDisabled || nowTOSSkipped)) ||
 			nowRefreshDisabled != wasRefreshDisabled ||
 			(!nowRefreshDisabled && nowTOSSkipped != wasTOSSkipped)
 		if shouldReschedule {
 			m.queueRefreshReschedule(authSnapshot.ID)
 		}
 	}
-	resultStatus := statusCodeFromResult(result.Error)
-	if resultStatus == http.StatusTooManyRequests || isRequestErrorCooldownStatus(resultStatus) || isForceCooldownResultError(result.Error) {
+	if !result.Success && transition.SchedulingChanged {
 		m.reconcileCoveredCooldownAfterResult(ctx, resultAuthID)
 		return nil
 	}
@@ -277,7 +258,7 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 	refreshNextRetryAfter := auth.NextRetryAfter
 	refreshRuntimeBlocked := auth.RuntimeRefreshBlocked
 
-	m.applySDKResult(auth, result, resultModel, now, disableCooling)
+	transition.CredentialFeedback = m.applySDKResult(auth, result, resultModel, now, disableCooling)
 	if state := auth.ModelStates[resultModel]; state != nil {
 		transition.setModelQuota = state.Quota.Exceeded
 		transition.clearModelQuota = !state.Quota.Exceeded
@@ -300,72 +281,29 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 // SDK snapshots without reclassifying a failure or recalculating its deadline or
 // backoff. The failure timestamp, not a diagnostic observation, controls precedence.
 func (m *Manager) carryLocalIndependentCooldowns(persisted, local *Auth, now time.Time, disableCooling bool) bool {
-	if local == nil || local.ID != persisted.ID || persisted.Disabled || persisted.Status == StatusDisabled ||
+	return mergeCredentialFeedback(persisted, local, now, disableCooling, true)
+}
+
+// MergePersistedCredentialFeedback keeps the persisted credential authoritative
+// and adds model executions accumulated on this Home between cluster events.
+func MergePersistedCredentialFeedback(persisted, local *Auth, now time.Time) {
+	mergeCredentialFeedback(persisted, local, now, false, false)
+}
+
+func mergeCredentialFeedback(persisted, local *Auth, now time.Time, disabled, activeOnly bool) bool {
+	if persisted == nil || local == nil || local.ID != persisted.ID ||
 		(local.CredentialIdentityVersion != 0 && persisted.CredentialIdentityVersion != 0 &&
 			local.CredentialIdentityVersion != persisted.CredentialIdentityVersion) {
 		return false
 	}
-	localView := sdkSchedulingAuth(local, now, disableCooling)
-	// Only carry independent model layers, never a local account-quota overlay.
-	if localView.Quota.Reason == "credential_quota" {
-		wrapped := sdk.CredentialCooldowns(localView, now, disableCooling)
-		sdk.ReleaseCredentialQuota(localView, now)
-		// Release stamps restored models with now. Carrying a shadow is not a
-		// new failure, so retain its original execution timestamp for ordering.
-		for _, record := range wrapped {
-			if record.IndependentState == nil || !record.Quota.Exceeded ||
-				(!record.CredentialQuotaPropagated && record.Quota.Reason != "credential_quota") {
-				continue
-			}
-			if state := localView.ModelStates[record.Model]; state != nil {
-				state.UpdatedAt = record.IndependentState.UpdatedAt
-			}
-		}
+	dest := sdkSchedulingAuth(persisted, now, disabled)
+	src := sdkSchedulingAuth(local, now, disabled)
+	if !sdk.MergeCredentialModelFeedback(dest, src, now, disabled, activeOnly) {
+		return false
 	}
-	changed := false
-	for _, record := range sdk.CredentialCooldowns(localView, now, disableCooling) {
-		if record.Model == "" || record.UpdatedAt.IsZero() {
-			continue
-		}
-		if record.Quota.Reason == "quota" || record.Quota.Reason == "credential_quota" || record.QuotaForceCooldownUntil.After(now) {
-			// The shared snapshot owns every 429 layer. A newer independent
-			// failure does not prove that a local quota survived a remote reset.
-			if record.ForceCooldownUntil.Equal(record.QuotaForceCooldownUntil) {
-				record.ForceCooldownUntil = time.Time{}
-			}
-			record.Quota, record.QuotaForceCooldownUntil, record.CooldownSignals = sdk.QuotaState{}, time.Time{}, nil
-			record.NextRetryAfter = record.NonQuotaCooldownUntil
-			if record.ForceCooldownUntil.After(record.NextRetryAfter) {
-				record.NextRetryAfter = record.ForceCooldownUntil
-			}
-			if !record.NextRetryAfter.After(now) {
-				continue
-			}
-		}
-		source := local.ModelStates[publishedModelStateKey(local, record.Model)]
-		model := publishedModelStateKey(persisted, record.Model)
-		// Order the independent layer, not a quota diagnostic which may mask it.
-		observation := Result{ObservedAt: record.UpdatedAt}
-		if (disableCooling && !record.ForceCooldownUntil.After(now)) || m.resultObservationStale(persisted, observation, model) {
-			continue
-		}
-		record.Model = model
-		view := sdkSchedulingAuth(persisted, now, disableCooling)
-		sdk.RestoreCredentialCooldowns(view, []sdk.CooldownStateRecord{record}, now, disableCooling)
-		// Credential headers and Home reset fences remain authoritative.
-		copySDKModelAvailability(persisted, view)
-		persisted.CredentialCooldowns = sdk.CredentialCooldowns(view, now, disableCooling)
-		state := persisted.ModelStates[model]
-		if state != nil {
-			state.UpdatedAt = record.UpdatedAt
-		}
-		markModelObserved(state, observation)
-		if source != nil {
-			markModelObserved(state, Result{ObservedAt: source.LastObservedAt})
-		}
-		changed = true
-	}
-	return changed
+	copySDKModelAvailability(persisted, dest)
+	persisted.CredentialCooldowns = sdk.CredentialCooldowns(dest, now, disabled)
+	return true
 }
 
 // RequestScoped reports failures which must not participate in credential feedback.
@@ -382,12 +320,13 @@ func (m *Manager) resultObservationStale(auth *Auth, result Result, resultModel 
 	if auth == nil || result.ObservedAt.IsZero() {
 		return false
 	}
-	credentialScope := result.CredentialScope && m.credentialResultPolicy(false).CredentialScopedFailure(auth.Provider, sdkError(result.Error), true)
-	// A transient model-capacity 429 has a retry window but does not consume quota.
-	quotaFailure := statusCodeFromResult(result.Error) == http.StatusTooManyRequests &&
-		(credentialScope || result.Error.Code != sdk.ErrorCodeTransientRateLimit) && !sdk.SkipsCredentialCooldown(sdkError(result.Error))
-	if quotaFailure && strings.EqualFold(auth.Provider, "devin") && !result.ObservedAt.After(auth.DevinQuotaObservedAt) &&
-		(credentialScope || !(sdk.CredentialResultPolicy{DevinModelLevelCooling: true}).CredentialScopedFailure(auth.Provider, sdkError(result.Error), true)) {
+	policy := m.credentialResultPolicy(false)
+	feedback := result.sdkResult(auth.ID, resultModel, result.ObservedAt)
+	feedback.Provider = auth.Provider
+	credentialScope := policy.CredentialScopedFailure(auth.Provider, feedback.Error, result.CredentialScope)
+	feedback.CredentialScope = credentialScope
+	quotaFailure := policy.QuotaFailure(feedback)
+	if !result.ObservedAt.After(auth.DevinQuotaObservedAt) && policy.IsDevinQuotaFailure(feedback) {
 		return true
 	}
 	if (quotaFailure || result.Success) && !result.ObservedAt.After(auth.QuotaResetAt) {
@@ -431,80 +370,6 @@ func markModelObserved(state *ModelState, result Result) {
 	}
 }
 
-// resultNeedsGlobalTransition reports whether the result must be applied to
-// the persisted auth through the store's StateMutator so the transition stays
-// atomic across Home nodes. Unauthorized transitions must preserve credentials
-// that may be refreshed concurrently, while quota (429) and clearing successes
-// need shared availability state. Other failures stay on the local path.
-// Clean successes stay database-free; in-window quota failures persist only
-// their observation fence so a redelivery cannot reopen an expired window.
-func (m *Manager) resultNeedsGlobalTransition(auth *Auth, result Result, resultModel string, now time.Time, disableCooling bool) bool {
-	if auth == nil {
-		return false
-	}
-	if result.Success {
-		return authHasClearableAvailabilityState(auth, resultModel, now, result.eventTime(now))
-	}
-	statusCode := statusCodeFromResult(result.Error)
-	if result.CredentialScope {
-		return true
-	}
-	if statusCode == http.StatusUnauthorized {
-		return true
-	}
-	if isForceCooldownResultError(result.Error) && statusCode != http.StatusTooManyRequests {
-		return true
-	}
-	if statusCode != http.StatusTooManyRequests {
-		return false
-	}
-	if isModelSupportResultError(result.Error) {
-		return false
-	}
-	if disableCooling {
-		// Apply disabled 429 transitions to the persisted full auth. Minimal
-		// projections intentionally omit provider credentials and must never be
-		// written back as complete auth snapshots.
-		return !disabledQuotaStateAlreadyApplied(auth, resultModel)
-	}
-	state := auth.ModelStates[resultModel]
-	quota := QuotaState{}
-	if state != nil {
-		quota = state.Quota
-	}
-	next, nextBackoffLevel := quotaCooldownAfterFailure(quota, now, result)
-	if !authQuotaWindowOpen(auth, resultModel, now) {
-		return true
-	}
-	return state == nil ||
-		!state.NextRetryAfter.Equal(next) ||
-		!state.Quota.NextRecoverAt.Equal(next) ||
-		state.Quota.BackoffLevel != nextBackoffLevel ||
-		result.ObservedAt.After(state.LastObservedAt)
-}
-
-// disabledQuotaStateAlreadyApplied reports whether a disabled-cooling 429 can
-// update local diagnostics without changing persisted scheduling state.
-func disabledQuotaStateAlreadyApplied(auth *Auth, resultModel string) bool {
-	if auth == nil || resultModel == "" || auth.Status != StatusError ||
-		auth.Unavailable || !auth.NextRetryAfter.IsZero() ||
-		fingerprintQuota(auth.Quota) != fingerprintQuota(aggregateModelQuota(auth.ModelStates)) {
-		return false
-	}
-	state := auth.ModelStates[resultModel]
-	if state == nil {
-		return false
-	}
-	return state.Status == StatusError &&
-		!state.Unavailable &&
-		state.NextRetryAfter.IsZero() &&
-		state.QuotaResetAt.IsZero() &&
-		!state.Quota.Exceeded &&
-		state.Quota.Scope == quotaScopeModel &&
-		state.Quota.Reason == "quota" &&
-		state.Quota.NextRecoverAt.IsZero()
-}
-
 // reconcileCoveredCooldownAfterResult derives registry state from the current
 // manager view after a covered result. This closes the race where an older
 // result finishes after a config reload has already disabled and cleared cooling.
@@ -526,16 +391,6 @@ func (m *Manager) reconcileCoveredCooldownAfterResult(ctx context.Context, authI
 	m.ReconcileRegistryModelStates(ctx, authID)
 }
 
-// authQuotaWindowOpen reports whether the auth (or the given model state)
-// already tracks an unexpired quota cooldown window at the observation time.
-func authQuotaWindowOpen(auth *Auth, resultModel string, now time.Time) bool {
-	if auth == nil || resultModel == "" {
-		return false
-	}
-	state := auth.ModelStates[resultModel]
-	return state != nil && state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now)
-}
-
 func hasActiveCredentialRetry(layers []sdk.CooldownStateRecord, at time.Time) bool {
 	for _, layer := range layers {
 		if layer.Model == "" && layer.CredentialRetryAfter.After(at) {
@@ -543,96 +398,6 @@ func hasActiveCredentialRetry(layers []sdk.CooldownStateRecord, at time.Time) bo
 		}
 	}
 	return false
-}
-
-// authHasClearableAvailabilityState reports whether a success outcome would
-// clear availability state that other Home nodes can observe.
-func authHasClearableAvailabilityState(auth *Auth, resultModel string, now, eventAt time.Time) bool {
-	if auth == nil || resultModel == "" || auth.Disabled || auth.Status == StatusDisabled {
-		return false
-	}
-	if state := auth.ModelStates[resultModel]; state != nil {
-		if state.Unavailable || state.Quota.Exceeded || !state.NextRetryAfter.IsZero() || state.Status == StatusError || !state.QuotaResetAt.IsZero() {
-			return true
-		}
-	}
-	// Apply a delayed success against the retry window at completion,
-	// even if the window has expired by the time Home receives it.
-	return hasActiveCredentialRetry(auth.CredentialCooldowns, eventAt) ||
-		(auth.Status == StatusError && !hasModelError(auth, now))
-}
-
-// quotaFingerprint condenses the scheduling-relevant fields of a QuotaState.
-type quotaFingerprint struct {
-	exceeded    bool
-	scope       string
-	reason      string
-	recoverUnix int64
-	level       int
-}
-
-// availabilityFingerprintValue condenses the fields of an auth (and one model
-// state) that determine scheduling availability, so state mutations can
-// cheaply detect whether a transition changed anything worth persisting.
-// Observation fences are included because they must survive cross-node replays.
-// Volatile diagnostics such as LastError, StatusMessage, and UpdatedAt are excluded.
-type availabilityFingerprintValue struct {
-	status          Status
-	disabled        bool
-	unavailable     bool
-	nextRetryUnix   int64
-	quota           quotaFingerprint
-	modelPresent    bool
-	modelStatus     Status
-	modelUnavail    bool
-	modelRetryUnix  int64
-	modelResetUnix  int64
-	modelObservedAt time.Time
-	modelQuota      quotaFingerprint
-}
-
-// fingerprintUnix normalizes a time for fingerprint comparison.
-func fingerprintUnix(t time.Time) int64 {
-	if t.IsZero() {
-		return 0
-	}
-	return t.UnixNano()
-}
-
-// fingerprintQuota builds a quota fingerprint.
-func fingerprintQuota(quota QuotaState) quotaFingerprint {
-	return quotaFingerprint{
-		exceeded:    quota.Exceeded,
-		scope:       quota.Scope,
-		reason:      quota.Reason,
-		recoverUnix: fingerprintUnix(quota.NextRecoverAt),
-		level:       quota.BackoffLevel,
-	}
-}
-
-// availabilityFingerprint builds the comparable availability view of an auth.
-func availabilityFingerprint(auth *Auth, resultModel string) availabilityFingerprintValue {
-	fp := availabilityFingerprintValue{}
-	if auth == nil {
-		return fp
-	}
-	fp.status = auth.Status
-	fp.disabled = auth.Disabled
-	fp.unavailable = auth.Unavailable
-	fp.nextRetryUnix = fingerprintUnix(auth.NextRetryAfter)
-	fp.quota = fingerprintQuota(auth.Quota)
-	if resultModel != "" {
-		if state := auth.ModelStates[resultModel]; state != nil {
-			fp.modelPresent = true
-			fp.modelStatus = state.Status
-			fp.modelUnavail = state.Unavailable
-			fp.modelRetryUnix = fingerprintUnix(state.NextRetryAfter)
-			fp.modelResetUnix = fingerprintUnix(state.QuotaResetAt)
-			fp.modelObservedAt = state.LastObservedAt
-			fp.modelQuota = fingerprintQuota(state.Quota)
-		}
-	}
-	return fp
 }
 
 // adoptPersistedCredentialLocked replaces persisted credential fields while
@@ -718,10 +483,17 @@ func (m *Manager) adoptPersistedResultState(result Result, resultModel string, p
 			adoptPersistedCredential = true
 		}
 	}
+	persisted = persisted.Clone()
+	// A missing target in a legacy row clears undated diagnostics for that
+	// target; a dated independent execution can still win the SDK merge.
+	if state := local.ModelStates[resultModel]; persisted.ModelStates[resultModel] == nil && state != nil && state.UpdatedAt.IsZero() {
+		delete(local.ModelStates, resultModel)
+	}
+	MergePersistedCredentialFeedback(persisted, local, now)
 	if adoptPersistedCredential {
 		m.adoptPersistedCredentialLocked(local, persisted)
-		local.ModelStates = mergePersistedCooldownModelStates(persisted.ModelStates, local.ModelStates)
 	}
+	local.ModelStates = persisted.ModelStates
 	local.CredentialCooldowns = sdk.CloneCredentialCooldowns(persisted.CredentialCooldowns)
 	local.CredentialObservedAt = persisted.CredentialObservedAt
 	local.DevinQuotaObservedAt = persisted.DevinQuotaObservedAt
@@ -734,31 +506,6 @@ func (m *Manager) adoptPersistedResultState(result Result, resultModel string, p
 	local.StateVersion = persisted.StateVersion
 	local.LastRefreshError = cloneError(persisted.LastRefreshError)
 	local.NextRefreshAfter = persisted.NextRefreshAfter
-	migratePublishedModelState(local, resultModel)
-	if state := persisted.ModelStates[resultModel]; state != nil {
-		if local.ModelStates == nil {
-			local.ModelStates = make(map[string]*ModelState)
-		}
-		local.ModelStates[resultModel] = state.Clone()
-	} else if local.ModelStates != nil {
-		delete(local.ModelStates, resultModel)
-	}
-	// Adopt the persisted spelling without retaining a second SDK-equivalent
-	// cooldown. Merge by execution time so newer local failures still survive.
-	for model, state := range local.ModelStates {
-		if model != resultModel && strings.EqualFold(canonicalModelKey(model), canonicalModelKey(resultModel)) {
-			current := local.ModelStates[resultModel]
-			merged := MergePersistedModelState(current, state)
-			if current != nil {
-				markModelObserved(merged, Result{ObservedAt: current.LastObservedAt})
-			}
-			if state != nil {
-				markModelObserved(merged, Result{ObservedAt: state.LastObservedAt})
-			}
-			local.ModelStates[resultModel] = merged
-			delete(local.ModelStates, model)
-		}
-	}
 	updateAggregatedAvailability(local, now)
 	if persisted.Quota.Reason == "credential_quota" {
 		local.Quota = persisted.Quota

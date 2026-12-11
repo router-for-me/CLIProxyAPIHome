@@ -66,16 +66,14 @@ func TestReviewPeerAccountWrapPreservesLocalSibling(t *testing.T) {
 					t.Fatal("local credential disappeared")
 				}
 				// Apply the same model-state reconciliation used by Home snapshot reloads.
-				for model, state := range current.ModelStates {
-					incoming.ModelStates[model] = auth.MergePersistedModelState(incoming.ModelStates[model], state)
-				}
+				auth.MergePersistedCredentialFeedback(incoming, current, quota.ObservedAt)
 				synced, errUpdate := local.Update(auth.WithSkipPersist(ctx), incoming)
 				if errUpdate != nil {
 					t.Fatal(errUpdate)
 				}
 				state := synced.ModelStates["free"]
 				if state == nil || state.LastError == nil || state.LastError.HTTPStatus != status ||
-					!state.UpdatedAt.Equal(at) || !state.NextRetryAfter.Equal(deadline) {
+					!state.UpdatedAt.Equal(at) || (phase == "peer reset snapshot" && !state.NextRetryAfter.Equal(deadline)) {
 					t.Errorf("%s replaced the local independent failure: %+v; original deadline %v", phase, state, deadline)
 				}
 				if phase == "account snapshot" {

@@ -982,8 +982,9 @@ func (m *Manager) adoptAuthoritativeAuthLocked(ctx context.Context, authID strin
 	previousIndex := ""
 	if current != nil {
 		previousIndex = strings.TrimSpace(current.Index)
+		MergePersistedCredentialFeedback(authoritative, current, time.Now())
 		m.adoptPersistedCredentialLocked(current, authoritative)
-		current.ModelStates = mergePersistedCooldownModelStates(authoritative.ModelStates, current.ModelStates)
+		current.ModelStates = authoritative.ModelStates
 		authoritative = current
 	}
 	newIndex := strings.TrimSpace(authoritative.Index)
@@ -3506,7 +3507,7 @@ func applyRefreshSuccessState(auth *Auth, now time.Time) []string {
 		return nil
 	}
 	wasDisabled := auth.Disabled || auth.Status == StatusDisabled
-	layers := sdkCooldownRecords(auth)
+	layers := auth.CredentialCooldowns
 	clearUnauthorizedAuth := isUnauthorizedAuthState(auth)
 	clearRefreshAcquisition := isRefreshAcquisitionState(auth)
 	clearExpiredCredentialQuota := hasLegacyCredentialQuota(auth) && !auth.Quota.NextRecoverAt.After(now)

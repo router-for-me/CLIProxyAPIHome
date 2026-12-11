@@ -34,7 +34,7 @@ func TestMarkResultRequestScopedDoesNotPersistOrAdoptSharedState(t *testing.T) {
 			manager.resultPersistActive = map[string]struct{}{authID: {}}
 			manager.MarkResult(context.Background(), Result{AuthID: authID, Provider: "codex", Model: model, Error: &Error{Code: ErrorCodeRequestScoped, HTTPStatus: status, Message: "request-scoped failure"}})
 			after, _ := manager.GetByID(authID)
-			if !reflect.DeepEqual(availabilityFingerprint(before, model), availabilityFingerprint(after, model)) || before.StateVersion != after.StateVersion {
+			if !reflect.DeepEqual(sdkPublicAuth(before), sdkPublicAuth(after)) || before.StateVersion != after.StateVersion {
 				t.Errorf("request fault adopted shared availability: before=%#v after=%#v", before, after)
 			}
 			if after.Failed != before.Failed+1 {
