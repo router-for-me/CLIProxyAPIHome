@@ -103,8 +103,30 @@ func sdkCooldownRecords(a *Auth) []sdk.CooldownStateRecord {
 		state := a.ModelStates[record.Model]
 		return record.Model != "" && state != nil && !record.NextRetryAfter.Equal(state.NextRetryAfter)
 	}
+	cloned := false
 	if slices.ContainsFunc(records, stale) {
 		records = slices.DeleteFunc(slices.Clone(records), stale)
+		cloned = true
+	}
+	for i, record := range records {
+		state := a.ModelStates[record.Model]
+		if record.Model == "" || state == nil || !state.Unavailable || state.Status == StatusDisabled || state.UpdatedAt.IsZero() || state.UpdatedAt.Equal(record.UpdatedAt) {
+			continue
+		}
+		// Rebase the SDK envelope only when its public fields still match.
+		// Otherwise an account timestamp makes the SDK mistake its reporting
+		// model's outer 429 for a newer independent model layer on restore.
+		projected := record
+		projected.Quota = sdkQuota(state.Quota)
+		projected.LastError = sdkError(state.LastError)
+		if !sdk.EqualCredentialCooldowns([]sdk.CooldownStateRecord{record}, []sdk.CooldownStateRecord{projected}) {
+			continue
+		}
+		if !cloned {
+			records = slices.Clone(records)
+			cloned = true
+		}
+		records[i].UpdatedAt = state.UpdatedAt
 	}
 	return records
 }
@@ -206,6 +228,11 @@ func (m *Manager) applySDKResult(a *Auth, r Result, model string, now time.Time,
 		a.Metadata = s.Metadata
 	}
 	copySDKAvailability(a, s, now, disableCooling)
+	if !credentialScope {
+		if state := s.ModelStates[model]; state != nil {
+			a.ModelStates[model].UpdatedAt = state.UpdatedAt
+		}
+	}
 	// Older rows kept expired LastError values for the operator's history.
 	// Clear a mirrored summary after recovery while preserving that model history.
 	if r.Success && !a.Disabled && !a.Unavailable && a.Status == StatusError && authErrorMirroredByModel(a) && !hasModelError(a, now) {
@@ -237,7 +264,8 @@ func copySDKAvailability(a *Auth, s *sdk.Auth, now time.Time, disableCooling boo
 }
 
 // copySDKModelAvailability transfers model layers without replacing credential
-// headers or Home-owned observation and reset fences.
+// headers or Home-owned observation and reset fences. Account wrapping and
+// release are not model observations; callers stamp actual model executions.
 func copySDKModelAvailability(a *Auth, s *sdk.Auth) {
 	for id, x := range s.ModelStates {
 		if x == nil {
@@ -250,6 +278,5 @@ func copySDKModelAvailability(a *Auth, s *sdk.Auth) {
 		y.NextRetryAfter = x.NextRetryAfter
 		y.LastError = homeError(x.LastError, y.LastError)
 		y.Quota = homeQuota(x.Quota)
-		y.UpdatedAt = x.UpdatedAt
 	}
 }

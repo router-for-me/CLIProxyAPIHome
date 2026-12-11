@@ -63,16 +63,20 @@ func TestReviewWrapped403DoesNotOverrideNewerSharedSuccess(t *testing.T) {
 	}
 }
 
-func TestCarryWrappedForbiddenKeepsOriginalTimestamp(t *testing.T) {
+func TestCarryWrappedIndependentKeepsOriginalTimestamp(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
+		status   int
 		code     string
 		message  string
 		attempts int
 	}{
-		{name: "ordinary", attempts: 1},
-		{name: "forced", code: ErrorCodeForceCooldown, attempts: 1},
-		{name: "cloudflare", message: "cloudflare challenge", attempts: 2},
+		{name: "payment required", status: http.StatusPaymentRequired, attempts: 1},
+		{name: "not found", status: http.StatusNotFound, attempts: 1},
+		{name: "internal server error", status: http.StatusInternalServerError, attempts: 1},
+		{name: "ordinary forbidden", status: http.StatusForbidden, attempts: 1},
+		{name: "forced", status: http.StatusForbidden, code: ErrorCodeForceCooldown, attempts: 1},
+		{name: "cloudflare", status: http.StatusForbidden, message: "cloudflare challenge", attempts: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			at := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
@@ -82,7 +86,7 @@ func TestCarryWrappedForbiddenKeepsOriginalTimestamp(t *testing.T) {
 			for i := range tc.attempts {
 				failedAt := at.Add(time.Duration(2+i) * time.Second)
 				m.applyResultTransition(local, Result{Model: "model", ObservedAt: failedAt,
-					Error: &Error{HTTPStatus: http.StatusForbidden, Code: tc.code, Message: tc.message}}, "model", failedAt, false)
+					Error: &Error{HTTPStatus: tc.status, Code: tc.code, Message: tc.message}}, "model", failedAt, false)
 			}
 			original := local.ModelStates["model"].Clone()
 			quota := quotaResult(local.ID, "sibling")
@@ -97,14 +101,14 @@ func TestCarryWrappedForbiddenKeepsOriginalTimestamp(t *testing.T) {
 			persisted := &Auth{ID: local.ID, Provider: local.Provider, Status: StatusActive}
 			succeededAt := at.Add(time.Second)
 			m.applyResultTransition(persisted, Result{Model: "model", ObservedAt: succeededAt, Success: true}, "model", succeededAt, false)
-			if !m.carryLocalForbiddenCooldowns(persisted, local, at.Add(5*time.Second), false) {
-				t.Fatal("genuinely newer wrapped 403 was not carried")
+			if !m.carryLocalIndependentCooldowns(persisted, local, at.Add(5*time.Second), false) {
+				t.Fatal("genuinely newer wrapped independent cooldown was not carried")
 			}
 			state := persisted.ModelStates["model"]
 			if state == nil || !state.UpdatedAt.Equal(original.UpdatedAt) || !state.LastObservedAt.Equal(diagnosticAt) ||
 				!state.NextRetryAfter.Equal(original.NextRetryAfter) || state.Quota != original.Quota ||
-				state.LastError == nil || state.LastError.HTTPStatus != http.StatusForbidden || state.LastError.Code != tc.code {
-				t.Fatalf("wrapped 403 lost its original timestamp, deadline, or backoff: %+v, want %+v", state, original)
+				state.LastError == nil || state.LastError.HTTPStatus != tc.status || state.LastError.Code != tc.code {
+				t.Fatalf("wrapped independent cooldown lost its original timestamp, deadline, or backoff: %+v, want %+v", state, original)
 			}
 			if !sdk.EqualCredentialCooldowns(sourceRecords, local.CredentialCooldowns) {
 				t.Fatal("carrying a wrapped failure modified the source snapshot")
@@ -129,7 +133,7 @@ func TestCarryLocalForbiddenKeepsOriginalDeadline(t *testing.T) {
 	}
 	persisted := &Auth{ID: local.ID, Provider: local.Provider, Status: StatusActive}
 	now := diagnosticAt.Add(time.Minute)
-	if !m.carryLocalForbiddenCooldowns(persisted, local, now, false) {
+	if !m.carryLocalIndependentCooldowns(persisted, local, now, false) {
 		t.Fatal("active local 403 was not carried")
 	}
 	state := persisted.ModelStates["model"]
@@ -145,7 +149,7 @@ func TestCarryLocalForbiddenKeepsOriginalDeadline(t *testing.T) {
 	shared := &Auth{ID: local.ID, Provider: local.Provider, Status: StatusActive}
 	succeededAt := at.Add(time.Minute)
 	m.applyResultTransition(shared, Result{AuthID: shared.ID, Model: "model", ObservedAt: succeededAt, Success: true}, "model", succeededAt, false)
-	if m.carryLocalForbiddenCooldowns(shared, local, now, false) || shared.ModelStates["model"].Unavailable {
+	if m.carryLocalIndependentCooldowns(shared, local, now, false) || shared.ModelStates["model"].Unavailable {
 		t.Fatal("diagnostic-only feedback resurrected a failure cleared by a newer shared success")
 	}
 }
@@ -165,7 +169,7 @@ func TestCarryLocalForbiddenHonorsQuotaReset(t *testing.T) {
 	persisted := &Auth{ID: local.ID, Provider: local.Provider, Status: StatusActive, QuotaResetAt: resetAt,
 		ModelStates: map[string]*ModelState{"model": {Status: StatusActive, QuotaResetAt: resetAt}},
 	}
-	if !m.carryLocalForbiddenCooldowns(persisted, local, resetAt, false) {
+	if !m.carryLocalIndependentCooldowns(persisted, local, resetAt, false) {
 		t.Fatal("quota reset discarded an independent 403")
 	}
 	state := persisted.ModelStates["model"]
@@ -199,7 +203,7 @@ func TestCarryLocalForbiddenKeepsAuthoritativeQuotaDeadline(t *testing.T) {
 	quota.ObservedAt, quota.RetryAfter = at.Add(time.Minute), &sharedDelay
 	m.applyResultTransition(persisted, quota, "model", quota.ObservedAt, false)
 	sharedQuota := persisted.ModelStates["model"].Quota
-	if !m.carryLocalForbiddenCooldowns(persisted, local, forbiddenAt, false) {
+	if !m.carryLocalIndependentCooldowns(persisted, local, forbiddenAt, false) {
 		t.Fatal("independent 403 was not carried")
 	}
 	state := persisted.ModelStates["model"]
@@ -224,7 +228,7 @@ func TestCarryLocalForbiddenRespectsDisabledCooling(t *testing.T) {
 		}
 		m.applyResultTransition(local, Result{AuthID: local.ID, Model: "model", ObservedAt: at, Error: failure}, "model", at, false)
 		persisted := &Auth{ID: local.ID, Provider: local.Provider, Status: StatusActive}
-		if got := m.carryLocalForbiddenCooldowns(persisted, local, at.Add(time.Minute), true); got != force {
+		if got := m.carryLocalIndependentCooldowns(persisted, local, at.Add(time.Minute), true); got != force {
 			t.Fatalf("carry with cooling disabled = %v, force = %v", got, force)
 		}
 	}
@@ -260,7 +264,7 @@ func TestCarryLocalCloudflareKeepsBackoff(t *testing.T) {
 	}
 	persisted := &Auth{ID: local.ID, Provider: local.Provider, Status: StatusActive}
 	now := at.Add(2 * time.Second)
-	if !m.carryLocalForbiddenCooldowns(persisted, local, now, false) {
+	if !m.carryLocalIndependentCooldowns(persisted, local, now, false) {
 		t.Fatal("active local Cloudflare cooldown was not carried")
 	}
 	state := persisted.ModelStates["model"]

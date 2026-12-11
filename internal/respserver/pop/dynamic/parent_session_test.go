@@ -9,7 +9,7 @@ import (
 )
 
 func TestRESPParentSessionWithNativeHeaders(t *testing.T) {
-	for _, header := range []string{"Session-Id", "X-Conversation-Id", "X-Thread-Id"} {
+	for _, header := range []string{"Session-Id", "Session_id", "Thread-Id", "Thread_id", "X-Conversation-Id", "X-Thread-Id"} {
 		t.Run(header, func(t *testing.T) {
 			rt, _ := newConcurrencyDispatchRuntime(t, []string{"cred-a", "cred-b"})
 			rt.CoreManager().SetSelector(coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{Fallback: &coreauth.FillFirstSelector{}}))
