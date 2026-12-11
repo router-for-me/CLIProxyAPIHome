@@ -168,15 +168,31 @@ func publishedNativeSourceModelKey(auth *Auth, model string) (string, bool) {
 	return native, true
 }
 
+// existingModelStateKey matches the SDK's case-insensitive cooldown lookup.
+// Keep the stored spelling so observation fences and cooldowns share one key
+// without changing public route names.
+func existingModelStateKey(auth *Auth, model string) string {
+	if auth != nil && auth.ModelStates[model] == nil {
+		for stateModel, state := range auth.ModelStates {
+			if state != nil && strings.EqualFold(canonicalModelKey(stateModel), canonicalModelKey(model)) {
+				return stateModel
+			}
+		}
+	}
+	return model
+}
+
 // publishedModelStateKey returns the active ModelStates key for a published
 // source model, falling back to an unqualified legacy key when newer or
 // alone. Unqualified public aliases must never be matched here.
 func publishedModelStateKey(auth *Auth, model string) string {
+	model = existingModelStateKey(auth, model)
 	native, ok := publishedNativeSourceModelKey(auth, model)
 	if !ok {
 		return model
 	}
-	canonical := canonicalModelKey(model)
+	native = existingModelStateKey(auth, native)
+	canonical := existingModelStateKey(auth, canonicalModelKey(model))
 	legacy := auth.ModelStates[native]
 	if legacy == nil {
 		return model
@@ -203,7 +219,8 @@ func migratePublishedModelState(auth *Auth, model string) bool {
 	if !ok {
 		return false
 	}
-	canonical := canonicalModelKey(model)
+	native = existingModelStateKey(auth, native)
+	canonical := existingModelStateKey(auth, canonicalModelKey(model))
 	if _, exists := auth.ModelStates[native]; !exists {
 		return false
 	}

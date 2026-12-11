@@ -109,6 +109,31 @@ func sdkCooldownRecords(a *Auth) []sdk.CooldownStateRecord {
 	return records
 }
 
+// equalSchedulingCooldowns excludes quota response text from publication decisions.
+// Providers may report a decreasing relative delay beside an unchanged absolute
+// reset. Codes, deadlines, independent failures, and force provenance still count.
+func equalSchedulingCooldowns(a, b []sdk.CooldownStateRecord) bool {
+	left, right := sdk.CloneCredentialCooldowns(a), sdk.CloneCredentialCooldowns(b)
+	for _, records := range [][]sdk.CooldownStateRecord{left, right} {
+		for i := range records {
+			r := &records[i]
+			if r.Quota.Exceeded && r.LastError != nil && r.LastError.HTTPStatus == 429 &&
+				!sdk.IsModelSupportFailure(r.LastError) && !sdk.SkipsCredentialCooldown(r.LastError) {
+				r.LastError.Message = ""
+			}
+			if state := r.IndependentState; state != nil && state.Quota.Exceeded &&
+				state.LastError != nil && state.LastError.HTTPStatus == 429 &&
+				!sdk.IsModelSupportFailure(state.LastError) && !sdk.SkipsCredentialCooldown(state.LastError) {
+				if state.StatusMessage == state.LastError.Message {
+					state.StatusMessage = ""
+				}
+				state.LastError.Message = ""
+			}
+		}
+	}
+	return sdk.EqualCredentialCooldowns(left, right)
+}
+
 func sdkPublicAuth(a *Auth) *sdk.Auth {
 	out := sdkSchedulingBase(a)
 	if len(a.ModelStates) > 0 {
@@ -141,6 +166,7 @@ func (m *Manager) credentialResultPolicy(disableCooling bool) sdk.CredentialResu
 }
 
 func (m *Manager) applySDKResult(a *Auth, r Result, model string, now time.Time, disableCooling bool) {
+	model = publishedModelStateKey(a, model)
 	at := r.eventTime(now)
 	if !disableCooling && m.needsDevinQuotaRescope(a, at) {
 		rescopeDevinQuota(a, at)
@@ -206,6 +232,13 @@ func copySDKAvailability(a *Auth, s *sdk.Auth, now time.Time, disableCooling boo
 	a.Unavailable = s.Unavailable
 	a.NextRetryAfter = s.NextRetryAfter
 	a.Quota = homeQuota(s.Quota)
+	copySDKModelAvailability(a, s)
+	a.CredentialCooldowns = sdk.CredentialCooldowns(s, now, disableCooling)
+}
+
+// copySDKModelAvailability transfers model layers without replacing credential
+// headers or Home-owned observation and reset fences.
+func copySDKModelAvailability(a *Auth, s *sdk.Auth) {
 	for id, x := range s.ModelStates {
 		if x == nil {
 			continue
@@ -219,5 +252,4 @@ func copySDKAvailability(a *Auth, s *sdk.Auth, now time.Time, disableCooling boo
 		y.Quota = homeQuota(x.Quota)
 		y.UpdatedAt = x.UpdatedAt
 	}
-	a.CredentialCooldowns = sdk.CredentialCooldowns(s, now, disableCooling)
 }

@@ -34,14 +34,10 @@ func sessionAffinityQuotaBlocked(auth *Auth, model string, now time.Time) bool {
 		return true
 	}
 	projected := sdkSchedulingAuth(auth, now, false)
-	deadline := auth.NextRetryAfter
-	if state := auth.ModelStates[model]; state != nil {
-		deadline = state.NextRetryAfter
-	}
-	if len(auth.CredentialCooldowns) == 0 && !deadline.IsZero() && !deadline.After(now) {
-		if blocked, _, _ := sdk.ModelAvailability(projected, model, now); !blocked {
-			return false
-		}
+	// Historical diagnostics are not a current reason to rewrite a binding.
+	// Apply the same active-layer check to legacy rows and SDK snapshots.
+	if blocked, _, _ := sdk.ModelAvailability(projected, model, now); !blocked {
+		return false
 	}
 	return sdk.SessionQuotaBlocked(projected, model, now)
 }

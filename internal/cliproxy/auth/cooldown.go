@@ -843,6 +843,14 @@ func MergePersistedModelState(persistedState, localState *ModelState) *ModelStat
 	}
 
 	if !persistedState.QuotaResetAt.IsZero() {
+		// The shared copy of this same execution already has its quota-owned
+		// deadline removed. Do not restore the local composite retry window.
+		if modelHasNonQuotaState(persistedState) && !persistedState.UpdatedAt.IsZero() &&
+			persistedState.UpdatedAt.Equal(localState.UpdatedAt) {
+			merged := persistedState.Clone()
+			markModelObserved(merged, Result{ObservedAt: localState.LastObservedAt})
+			return merged
+		}
 		// A reset owns quota state even when a repeated in-window 429 gave the
 		// local copy a newer execution timestamp.
 		if modelHasNonQuotaState(localState) {

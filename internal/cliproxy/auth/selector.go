@@ -931,7 +931,27 @@ func sessionHeaderValue(headers http.Header, names ...string) string {
 // fallbackID: parent session identity (or short message hash without assistant)
 func extractSessionIDs(headers http.Header, payload []byte, metadata map[string]any) (string, string) {
 	primary, parent := sdk.ExtractSessionIDs(headers, payload, maps.Clone(metadata))
-	return forwardedSessionKey(primary, sessionHeaderValue(headers, "X-Session-ID")), forwardedSessionKey(parent, sessionHeaderValue(headers, "X-Parent-Session-ID"))
+	rawParent := sessionHeaderValue(headers, "X-Parent-Session-ID")
+	if parent == "" && rawParent != "" {
+		// Legacy RESP forwards the generic parent header even when the child
+		// uses a native session header. Resolve its parent in the same namespace
+		// without replacing an explicit parent already selected by the SDK.
+		for _, candidate := range []struct{ header, prefix string }{
+			{"Session-Id", "codex:"},
+			{"X-Conversation-Id", "conv:"},
+			{"X-Thread-Id", "thread:"},
+		} {
+			if strings.HasPrefix(primary, candidate.prefix) && sessionHeaderValue(headers, candidate.header) != "" {
+				if hasKnownSessionPrefix(rawParent) {
+					parent = rawParent
+				} else {
+					parent, _ = sdk.ExtractSessionIDs(http.Header{candidate.header: {rawParent}}, nil, nil)
+				}
+				break
+			}
+		}
+	}
+	return forwardedSessionKey(primary, sessionHeaderValue(headers, "X-Session-ID")), forwardedSessionKey(parent, rawParent)
 }
 
 // Forwarded CPA headers may already contain canonical IDs used as database
