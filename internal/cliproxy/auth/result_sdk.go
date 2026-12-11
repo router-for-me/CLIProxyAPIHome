@@ -134,7 +134,7 @@ func (m *Manager) credentialResultPolicy(disableCooling bool) sdk.CredentialResu
 func (r Result) sdkResult(id, model string, at time.Time) sdk.Result {
 	return sdk.Result{AuthID: id, Model: model, Provider: r.Provider, Success: r.Success,
 		Error: sdkError(r.Error), CredentialScope: r.CredentialScope, RetryAfter: r.retryHint(at),
-		ObservedAt: r.ObservedAt.UTC(), SkipQuotaObservation: true}
+		StartedAt: r.StartedAt.UTC(), ObservedAt: r.ObservedAt.UTC(), SkipQuotaObservation: true}
 }
 
 func (m *Manager) applySDKResult(a *Auth, r Result, model string, now time.Time, disableCooling bool) sdk.CredentialFeedback {
@@ -171,8 +171,7 @@ func copySDKAvailability(a *Auth, s *sdk.Auth, now time.Time, disableCooling boo
 }
 
 // copySDKModelAvailability transfers model layers without replacing credential
-// headers or Home-owned observation and reset fences. Account wrapping and
-// release are not model observations; callers stamp actual model executions.
+// headers. Execution, observation and reset timestamps come from the SDK.
 func copySDKModelAvailability(a *Auth, s *sdk.Auth) {
 	for id, x := range s.ModelStates {
 		if x == nil {

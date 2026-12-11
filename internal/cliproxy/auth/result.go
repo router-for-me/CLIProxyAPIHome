@@ -320,44 +320,13 @@ func (m *Manager) resultObservationStale(auth *Auth, result Result, resultModel 
 	if auth == nil || result.ObservedAt.IsZero() {
 		return false
 	}
-	policy := m.credentialResultPolicy(false)
-	feedback := result.sdkResult(auth.ID, resultModel, result.ObservedAt)
-	feedback.Provider = auth.Provider
-	credentialScope := policy.CredentialScopedFailure(auth.Provider, feedback.Error, result.CredentialScope)
-	feedback.CredentialScope = credentialScope
-	quotaFailure := policy.QuotaFailure(feedback)
-	if !result.ObservedAt.After(auth.DevinQuotaObservedAt) && policy.IsDevinQuotaFailure(feedback) {
-		return true
+	base := sdkSchedulingBase(auth)
+	base.Quota.ObservedAt = auth.DevinQuotaObservedAt
+	if state := auth.ModelStates[resultModel]; state != nil {
+		base.ModelStates = map[string]*sdk.ModelState{resultModel: sdkModelState(state)}
 	}
-	if (quotaFailure || result.Success) && !result.ObservedAt.After(auth.QuotaResetAt) {
-		return true
-	}
-	if credentialScope {
-		return !result.ObservedAt.After(auth.CredentialObservedAt)
-	}
-	if result.Success && !result.ObservedAt.After(auth.CredentialObservedAt) {
-		return true
-	}
-	state := auth.ModelStates[resultModel]
-	// Only a quota report can reopen the cleared quota, and a success can
-	// erase its reset marker. Order independent failures by LastObservedAt.
-	if state != nil && (quotaFailure || result.Success) && !state.QuotaResetAt.IsZero() && !result.ObservedAt.After(state.QuotaResetAt) {
-		return true
-	}
-	if result.Success && !result.StartedAt.IsZero() {
-		if !result.StartedAt.After(auth.CredentialObservedAt) {
-			if auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(result.ObservedAt) {
-				return true
-			}
-			if hasActiveCredentialRetry(auth.CredentialCooldowns, result.ObservedAt) {
-				return true
-			}
-		}
-		if state != nil && state.Unavailable && state.NextRetryAfter.After(result.ObservedAt) && !result.StartedAt.After(state.LastObservedAt) {
-			return true
-		}
-	}
-	return state != nil && !state.LastObservedAt.IsZero() && !result.ObservedAt.After(state.LastObservedAt)
+	return m.credentialResultPolicy(false).FeedbackStale(&base,
+		result.sdkResult(auth.ID, resultModel, result.ObservedAt), auth.CredentialCooldowns)
 }
 
 // markModelObserved advances the model's observation fence to the result event time.
