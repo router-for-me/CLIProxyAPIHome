@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	log "github.com/sirupsen/logrus"
@@ -253,7 +254,7 @@ func (c *RefreshController) applyForwardedRefreshFailureInMemory(ctx context.Con
 			lastError.Code = "refresh_temporarily_unavailable"
 			lastError.Message = "credential refresh temporarily unavailable"
 		}
-		coreauth.ApplyRefreshFailureState(auth, lastError, now)
+		coreauth.ApplyRefreshFailureState(auth, lastError, now, core.RefreshPolicy())
 	case "refresh_unsupported":
 		if strings.TrimSpace(lastError.Message) == "" {
 			lastError.Message = "token refresh is not supported for this provider"
@@ -436,7 +437,7 @@ func (c *RefreshController) refreshLocal(ctx context.Context, authIndex, observe
 		if coreauth.AuthIsNewerThanObserved(updated, observedAccessTokenSHA256) {
 			return home.BuildRefreshPayload(updated, c.runtime.Config())
 		}
-		if coreauth.CanUseObservedTokenAfterRefreshFailure(updated, observedAccessTokenSHA256, refreshErr, time.Now().UTC()) {
+		if coreauth.CanUseObservedTokenAfterRefreshFailure(updated, observedAccessTokenSHA256, refreshErr, time.Now().UTC(), core.RefreshPolicy()) {
 			return home.BuildRefreshPayload(updated, c.runtime.Config())
 		}
 		return nil, refreshErr
@@ -484,7 +485,7 @@ func (c *RefreshController) finalizeRefreshLease(ctx context.Context, targetUUID
 			refreshSuperseded = true
 			return true
 		}
-		merged := mergeClusterRefreshOutcome(current, leased, refreshed, errRefresh, time.Now().UTC())
+		merged := mergeClusterRefreshOutcome(current, leased, refreshed, errRefresh, time.Now().UTC(), c.runtime.CoreManager().RefreshPolicy())
 		clearRefreshLease(merged)
 		*current = *merged
 		return true
@@ -561,7 +562,7 @@ func codexRefreshGrantReplaced(current, before *coreauth.Auth) bool {
 	return strings.TrimSpace(currentToken) != strings.TrimSpace(beforeToken)
 }
 
-func mergeClusterRefreshOutcome(current, base, refreshed *coreauth.Auth, errRefresh error, now time.Time) *coreauth.Auth {
+func mergeClusterRefreshOutcome(current, base, refreshed *coreauth.Auth, errRefresh error, now time.Time, policies ...sdk.RefreshPolicy) *coreauth.Auth {
 	if current == nil {
 		return refreshed
 	}
@@ -624,7 +625,7 @@ func mergeClusterRefreshOutcome(current, base, refreshed *coreauth.Auth, errRefr
 		merged.NextRefreshAfter = refreshed.NextRefreshAfter
 		merged.LastRefreshError = refreshError
 	default:
-		coreauth.ApplyRefreshFailureState(merged, errRefresh, now)
+		coreauth.ApplyRefreshFailureState(merged, errRefresh, now, policies...)
 		if !refreshed.NextRefreshAfter.IsZero() && (merged.NextRefreshAfter.IsZero() || refreshed.NextRefreshAfter.Before(merged.NextRefreshAfter)) {
 			merged.NextRefreshAfter = refreshed.NextRefreshAfter
 		}

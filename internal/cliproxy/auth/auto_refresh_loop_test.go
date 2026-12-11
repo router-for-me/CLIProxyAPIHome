@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"gopkg.in/yaml.v3"
 )
@@ -199,7 +200,6 @@ func TestNextRefreshCheckAtUsesProviderExpiryLead(t *testing.T) {
 		want     time.Time
 		wantDue  bool
 	}{
-		{name: "Codex", provider: "codex", lead: 5 * 24 * time.Hour, expiry: now.Add(10 * 24 * time.Hour), want: now.Add(5 * 24 * time.Hour)},
 		{name: "Claude", provider: "claude", lead: 4 * time.Hour, expiry: now.Add(10 * 24 * time.Hour), want: now.Add(10*24*time.Hour - 4*time.Hour)},
 		{name: "Antigravity", provider: "antigravity", lead: 30 * time.Minute, expiry: now.Add(10 * 24 * time.Hour), want: now.Add(10*24*time.Hour - 30*time.Minute)},
 		{name: "Kimi", provider: "kimi", lead: 5 * time.Minute, expiry: now.Add(10 * 24 * time.Hour), want: now.Add(10*24*time.Hour - 5*time.Minute)},
@@ -250,7 +250,7 @@ func TestNextRefreshCheckAtUsesRelativeAntigravityExpiry(t *testing.T) {
 	}
 
 	next, ok := nextRefreshCheckAt(now, auth, 15*time.Minute)
-	want := issuedAt.Add(time.Hour - antigravityRefreshLead)
+	want := issuedAt.Add(time.Hour - *sdk.ProviderRefreshLead("antigravity", nil))
 	if !ok || !next.Equal(want) {
 		t.Fatalf("nextRefreshCheckAt() = (%v, %t), want %v, true", next, ok, want)
 	}
@@ -413,7 +413,7 @@ func TestAutoRefreshReschedulesResolvedFullAuth(t *testing.T) {
 	if providerCalls != 0 {
 		t.Fatalf("provider refresh calls = %d, want 0", providerCalls)
 	}
-	want := expiry.Add(-codexRefreshLead)
+	want := expiry.Add(-*sdk.ProviderRefreshLead("codex", nil))
 	item := loop.index[minimal.ID]
 	if item == nil || !item.next.Equal(want) {
 		t.Fatalf("scheduled refresh = %#v, want %v", item, want)
@@ -448,7 +448,7 @@ func TestAutoRefreshRefreshesTrulyDueFullAuthOnce(t *testing.T) {
 	full.Metadata = map[string]any{
 		"access_token":  "test-access",
 		"refresh_token": "test-refresh",
-		"expires_at":    start.Add(antigravityRefreshLead).Format(time.RFC3339Nano),
+		"expires_at":    start.Add(*sdk.ProviderRefreshLead("antigravity", nil)).Format(time.RFC3339Nano),
 	}
 
 	manager := NewManager(nil, nil, nil)
@@ -477,7 +477,7 @@ func TestAutoRefreshRefreshesTrulyDueFullAuthOnce(t *testing.T) {
 	if providerCalls != 1 {
 		t.Fatalf("provider refresh calls = %d, want 1", providerCalls)
 	}
-	want := refreshedExpiry.Add(-antigravityRefreshLead)
+	want := refreshedExpiry.Add(-*sdk.ProviderRefreshLead("antigravity", nil))
 	item := loop.index[minimal.ID]
 	if item == nil || !item.next.Equal(want) {
 		t.Fatalf("scheduled refresh = %#v, want %v", item, want)
@@ -670,5 +670,18 @@ func TestManagerStartAutoRefreshUsesConfiguredWorkerCount(t *testing.T) {
 	manager.mu.RUnlock()
 	if defaultLoop == nil || defaultLoop.concurrency != refreshMaxConcurrency {
 		t.Fatalf("default refreshLoop concurrency = %+v, want %d", defaultLoop, refreshMaxConcurrency)
+	}
+}
+
+func TestCodexRefreshMatchesStandaloneSDK(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	expiry := now.Add(10 * 24 * time.Hour)
+	a := &Auth{Provider: "codex", Metadata: map[string]any{"access_token": "access", "refresh_token": "refresh", "expired": expiry.Format(time.RFC3339)}}
+	m := NewManager(nil, nil, nil)
+	t.Cleanup(m.Shutdown)
+	want := (sdk.RefreshPolicy{}).CredentialCheck(a.policyCredential(), now, time.Minute, true, sdk.RefreshCapabilities{})
+	next, scheduled := m.nextRefreshCheckAt(now, a, time.Minute)
+	if !scheduled || !next.Equal(want.Next) || m.ShouldRefreshCredential(a, next.Add(-time.Nanosecond)) || !m.ShouldRefreshCredential(a, next) {
+		t.Fatalf("Home refresh boundary %v, SDK boundary %v", next, want.Next)
 	}
 }

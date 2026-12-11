@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	cpaauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -610,20 +609,9 @@ func (a *Auth) ExpirationTime() (time.Time, bool) {
 	return time.Time{}, false
 }
 
-var (
-	refreshLeadMu        sync.RWMutex
-	refreshLeadFactories = make(map[string]func() *time.Duration)
-)
-
-// RegisterRefreshLeadProvider handles a register refresh lead provider.
+// RegisterRefreshLeadProvider installs a runtime override in the shared provider registry.
 func RegisterRefreshLeadProvider(provider string, factory func() *time.Duration) {
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	if provider == "" || factory == nil {
-		return
-	}
-	refreshLeadMu.Lock()
-	refreshLeadFactories[provider] = factory
-	refreshLeadMu.Unlock()
+	cpaauth.RegisterRefreshLeadProvider(provider, factory)
 }
 
 var expireKeys = [...]string{"expired", "expire", "expires_at", "expiresAt", "expiry", "expires"}
@@ -691,24 +679,7 @@ func parseRelativeExpiryTimestamp(meta map[string]any) (time.Time, bool) {
 
 // ProviderRefreshLead handles a provider refresh lead.
 func ProviderRefreshLead(provider string, runtime any) *time.Duration {
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	if runtime != nil {
-		if eval, ok := runtime.(interface{ RefreshLead() *time.Duration }); ok {
-			if lead := eval.RefreshLead(); lead != nil && *lead > 0 {
-				return lead
-			}
-		}
-	}
-	refreshLeadMu.RLock()
-	factory := refreshLeadFactories[provider]
-	refreshLeadMu.RUnlock()
-	if factory == nil {
-		return nil
-	}
-	if lead := factory(); lead != nil && *lead > 0 {
-		return lead
-	}
-	return nil
+	return cpaauth.ProviderRefreshLead(provider, runtime)
 }
 
 // parseTimeValue parses a time value.

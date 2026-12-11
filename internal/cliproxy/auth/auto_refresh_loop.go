@@ -3,7 +3,6 @@ package auth
 import (
 	"container/heap"
 	"context"
-	"strings"
 	"sync"
 	"time"
 
@@ -460,67 +459,28 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 
 // nextRefreshCheckAt applies manager-level refresh policy before generic expiry scheduling.
 func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	policy := m.refreshPolicy()
-	// Lazy mode skips proactive refresh, not retries for refresh-blocked tokens.
-	if auth == nil || (!policy.Background(auth.Provider) && !RefreshBlocksDispatch(auth)) || m.shouldSkipAntigravityTOSRefresh(auth) {
+	if m.shouldSkipAntigravityTOSRefresh(auth) {
 		return time.Time{}, false
 	}
-	return nextRefreshWithPolicy(now, auth, interval, policy)
+	check := credentialRefreshCheck(auth, now, interval, m.RefreshPolicy(), true)
+	return check.Next, !check.Next.IsZero()
 }
 
-// nextRefreshCheckAt returns a next refresh check at.
 func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	return nextRefreshWithPolicy(now, auth, interval, sdk.RefreshPolicy{})
+	check := credentialRefreshCheck(auth, now, interval, sdk.RefreshPolicy{}, true)
+	return check.Next, !check.Next.IsZero()
 }
 
-func nextRefreshWithPolicy(now time.Time, auth *Auth, interval time.Duration, policy sdk.RefreshPolicy) (time.Time, bool) {
-	// Resolve credential context before calling upstream OAuth services.
-	if authRefreshDisabled(auth) {
-		return time.Time{}, false
+func credentialRefreshCheck(a *Auth, now time.Time, interval time.Duration, policy sdk.RefreshPolicy, background bool) sdk.CredentialRefreshCheck {
+	if authRefreshDisabled(a) {
+		return sdk.CredentialRefreshCheck{}
 	}
-
-	accountType, _ := auth.AccountInfo()
-	if accountType == "api_key" {
-		return time.Time{}, false
-	}
-
-	if !auth.NextRefreshAfter.IsZero() && now.Before(auth.NextRefreshAfter) {
-		return auth.NextRefreshAfter, true
-	}
-
-	if evaluator, ok := auth.Runtime.(RefreshEvaluator); ok && evaluator != nil {
-		if interval <= 0 {
-			interval = refreshCheckInterval
-		}
-		return now.Add(interval), true
-	}
-
-	builtInRefresh := authSupportsBuiltInRefresh(auth)
-	if builtInRefresh && accessTokenForFingerprint(auth) == "" {
-		return now, true
-	}
-
-	lastRefresh := auth.LastRefreshedAt
-	if lastRefresh.IsZero() {
-		if ts, ok := authLastRefreshTimestamp(auth); ok {
-			lastRefresh = ts
-		}
-	}
-
-	expiry, hasExpiry := auth.ExpirationTime()
-
-	if preferred := authPreferredInterval(auth); preferred > 0 {
-		return sdk.NextTokenRefresh(now, lastRefresh, expiry, preferred, nil)
-	}
-	provider := strings.ToLower(auth.Provider)
-	lead := policy.Lead(provider, ProviderRefreshLead(provider, auth.Runtime))
-	if lead != nil && builtInRefresh && (!hasExpiry || expiry.IsZero()) {
-		if interval <= 0 {
-			interval = refreshCheckInterval
-		}
-		return now.Add(interval), true
-	}
-	return sdk.NextTokenRefresh(now, lastRefresh, expiry, 0, lead)
+	_, custom := a.Runtime.(RefreshEvaluator)
+	managed := authSupportsBuiltInRefresh(a)
+	return policy.CredentialCheck(a.policyCredential(), now, interval, background, sdk.RefreshCapabilities{
+		RuntimeEvaluator: custom, AcquireMissingToken: managed && accessTokenForFingerprint(a) == "", CheckUnknownExpiry: managed,
+		RetryBlocked: RefreshBlocksDispatch(a) && isRefreshAcquisitionState(a),
+	})
 }
 
 type refreshHeapItem struct {
