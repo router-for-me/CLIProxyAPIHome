@@ -13,15 +13,15 @@ import (
 	"testing"
 	"time"
 
-	codexauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/codex"
+	codexauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 )
 
-func TestCodexRefreshIgnoresLegacyPendingJournal(t *testing.T) {
+func TestCodexRefreshHonorsLegacyPendingJournal(t *testing.T) {
 	ctx := context.Background()
 	repo := newRefreshTestRepository(t)
 	grant := t.Name()
-	key := fmt.Sprintf("%x", sha256.Sum256([]byte(codexauth.ClientID+"\x00"+grant)))
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(codexauth.CodexClientID+"\x00"+grant)))
 	auth := &coreauth.Auth{ID: grant, Index: grant, Provider: "codex", Status: coreauth.StatusError,
 		Unavailable: true, RuntimeRefreshBlocked: true,
 		LastError:        &coreauth.Error{Code: coreauth.ErrorCodeRefreshOutcomeUnknown, Retryable: false},
@@ -29,15 +29,13 @@ func TestCodexRefreshIgnoresLegacyPendingJournal(t *testing.T) {
 		NextRefreshAfter: time.Now().Add(-time.Minute),
 		Metadata: map[string]any{
 			"access_token": "previous", "refresh_token": grant,
-			codexauth.RefreshOutcomeMetadataKey: map[string]any{"outer": map[string]any{"grant_sha256": key, "stage": "pending"}},
+			codexauth.CodexRefreshOutcomeMetadataKey: map[string]any{"outer": map[string]any{"grant_sha256": key, "stage": "pending"}},
 		},
 	}
 	if _, errUpsert := repo.UpsertAuth(ctx, auth, "register"); errUpsert != nil {
 		t.Fatal(errUpsert)
 	}
-	if errCreate := repo.db.Create(&CodexRefreshRecord{Grant: key, Owner: "old-owner", Receipt: JSONB(`{"stage":"pending"}`)}).Error; errCreate != nil {
-		t.Fatal(errCreate)
-	}
+
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
 	calls := 0
@@ -51,13 +49,14 @@ func TestCodexRefreshIgnoresLegacyPendingJournal(t *testing.T) {
 	http.DefaultTransport = transport
 	runtime := newRefreshTestRuntime(t, repo, auth, transport)
 	controller := NewRefreshController(nil, runtime, repo, nil)
-	if _, errRefresh := controller.refreshLocalWithLock(ctx, auth.ID, ""); errRefresh != nil {
-		t.Fatalf("legacy journal blocked recovery: %v", errRefresh)
+	if _, errRefresh := controller.refreshLocalWithLock(ctx, auth.ID, ""); !coreauth.IsRefreshOutcomeUnknown(errRefresh) {
+		t.Fatalf("legacy pending claim: %v", errRefresh)
 	}
 	stored, _, errGet := repo.GetAuth(ctx, auth.ID)
-	if errGet != nil || calls != 1 || stored.Disabled || stored.Unavailable || stored.RuntimeRefreshBlocked || stored.LastRefreshError != nil || stored.Metadata["access_token"] != "recovered" || stored.Metadata["refresh_token"] != grant {
-		t.Fatalf("refresh did not recover: error=%v calls=%d", errGet, calls)
+	if errGet != nil || calls != 0 || stored.LastRefreshError == nil || stored.LastRefreshError.Code != coreauth.ErrorCodeRefreshOutcomeUnknown || stored.LastRefreshError.Retryable || stored.Metadata["refresh_token"] != grant {
+		t.Fatalf("legacy pending claim lost: err=%v calls=%d", errGet, calls)
 	}
+
 }
 
 func TestCodexLegacyJournalSnapshotCompatibility(t *testing.T) {
@@ -102,5 +101,85 @@ func TestCodexLegacyJournalSnapshotCompatibility(t *testing.T) {
 				t.Fatalf("v%d snapshot lost legacy journal data", version)
 			}
 		})
+	}
+}
+
+func TestCodexRotationLostResponseAcrossHomeNodes(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "rotation.db")
+	first := openRefreshTestRepositoryAt(t, dbPath, true)
+	second := openRefreshTestRepositoryAt(t, dbPath, false)
+	original := &coreauth.Auth{ID: t.Name(), Index: t.Name(), Provider: "codex", Status: coreauth.StatusActive,
+		Metadata: map[string]any{"refresh_token": "lost-" + t.Name(), "access_token": "outdated"}}
+	if _, err := first.UpsertAuth(ctx, original, "register"); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	transport := refreshRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if err := req.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		switch req.Form.Get("refresh_token") {
+		case "lost-" + t.Name():
+			return nil, io.ErrUnexpectedEOF
+		case "fresh-" + t.Name():
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Request: req, Body: io.NopCloser(strings.NewReader(`{"access_token":"new-access","refresh_token":"rotated","expires_in":3600}`))}, nil
+		default:
+			t.Fatal("unexpected grant")
+		}
+		return nil, nil
+	})
+	controller := func(repo *Repository) *RefreshController {
+		return NewRefreshController(nil, newRefreshTestRuntime(t, repo, original, transport), repo, nil)
+	}
+	nodeA, nodeB := controller(first), controller(second)
+	if _, err := nodeA.refreshLocalWithLock(ctx, original.ID, ""); !coreauth.IsRefreshOutcomeUnknown(err) {
+		t.Fatalf("lost response = %v", err)
+	}
+	// Restore a pre-failure credential image, as a peer with an expired lease
+	// or a delayed credential import can do. The journal must independently fence it.
+	if _, err := second.UpsertAuth(ctx, original.Clone(), "register"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nodeB.refreshLocalWithLock(ctx, original.ID, ""); !coreauth.IsRefreshOutcomeUnknown(err) || calls != 1 {
+		t.Fatalf("second acquisition = %v; total requests = %d, want 1", err, calls)
+	}
+	fresh := original.Clone()
+	fresh.Metadata["refresh_token"] = "fresh-" + t.Name()
+	if _, err := second.UpsertAuth(ctx, fresh, "register"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nodeB.refreshLocalWithLock(ctx, original.ID, ""); err != nil || calls != 2 {
+		t.Fatalf("replacement acquisition = %v; total requests = %d", err, calls)
+	}
+	// An old auth row and the v17 success envelope can coexist after restore.
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(codexauth.CodexClientID+"\x00"+"fresh-"+t.Name())))
+	var receipt CodexRefreshRecord
+	if err := first.db.Where("grant_sha256 = ?", key).Take(&receipt).Error; err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(receipt.Receipt, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc["value"]) == 0 {
+		t.Fatal("missing completed acquisition")
+	}
+	doc["tokens"] = doc["value"]
+	delete(doc, "value")
+	legacy, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = first.db.Model(&receipt).Update("receipt", JSONB(legacy)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err = first.UpsertAuth(ctx, fresh, "register"); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := nodeA.refreshLocalWithLock(ctx, original.ID, "")
+	if err != nil || calls != 2 || !strings.Contains(string(payload), "new-access") || strings.Contains(string(payload), "rotated") {
+		t.Fatalf("completed receipt recovery: err=%v, total requests=%d", err, calls)
 	}
 }

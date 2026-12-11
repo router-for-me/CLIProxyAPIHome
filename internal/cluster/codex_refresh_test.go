@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	codexauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/codex"
+	codexauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
@@ -34,7 +34,7 @@ func TestCodexRefreshPersistsPlanTypeAndReloadsModels(t *testing.T) {
 	originalTransport := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = originalTransport })
 	http.DefaultTransport = refreshRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		if req.Method != http.MethodPost || req.URL.String() != codexauth.TokenURL {
+		if req.Method != http.MethodPost || req.URL.String() != codexauth.CodexTokenEndpoint {
 			t.Fatalf("refresh request = %s %s", req.Method, req.URL)
 		}
 		return &http.Response{

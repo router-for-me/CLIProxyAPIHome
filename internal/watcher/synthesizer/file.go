@@ -10,9 +10,8 @@ import (
 	"strconv"
 	"strings"
 
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/auth/codex"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/auth/kimi"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -119,7 +118,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		return nil, nil
 	}
 	if provider == "kimi" || provider == "kimi-ai" {
-		if kimi.ResolveKimiDomain(provider, nil, metadata) == kimi.KimiAIDomain {
+		if sdkauth.KimiCredentialDomain(provider, nil, metadata) == sdkauth.KimiAIDomain {
 			provider = "kimi-ai"
 		} else {
 			provider = "kimi"
@@ -224,13 +223,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 	ApplyAuthExcludedModelsMeta(a, perAccountExcluded, "oauth")
 	// For codex auth files, extract plan_type from the JWT id_token.
 	if provider == "codex" {
-		if idTokenRaw, ok := metadata["id_token"].(string); ok && strings.TrimSpace(idTokenRaw) != "" {
-			if claims, errParse := codex.ParseJWTToken(idTokenRaw); errParse == nil && claims != nil {
-				if pt := strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType); pt != "" {
-					a.Attributes["plan_type"] = pt
-				}
-			}
-		}
+		sdkauth.ApplyCodexPlan(metadata, a.Attributes)
 	}
 	applyClusterUUID(ctx, a)
 	return []*coreauth.Auth{a}, errExcluded

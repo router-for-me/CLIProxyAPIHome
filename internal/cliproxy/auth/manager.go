@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
@@ -204,11 +205,18 @@ func (m *Manager) SetRoundTripperProvider(p RoundTripperProvider) {
 
 // AuthRoundTripper returns the transport configured for a credential.
 func (m *Manager) AuthRoundTripper(auth *Auth) http.RoundTripper {
+	return m.credentialTransport(auth, false)
+}
+
+func (m *Manager) credentialTransport(auth *Auth, forGrant bool) http.RoundTripper {
 	m.mu.RLock()
 	p := m.rtProvider
 	m.mu.RUnlock()
 	if p == nil || auth == nil {
 		return nil
+	}
+	if provider, ok := p.(interface{ GrantRoundTripperFor(*Auth) http.RoundTripper }); forGrant && ok {
+		return provider.GrantRoundTripperFor(auth)
 	}
 	return p.RoundTripperFor(auth)
 }
@@ -1592,13 +1600,11 @@ func classifyDispatchAvailability(auth *Auth, blockedModel string, blocked bool,
 // unqualified source key) so rebinding an alias never inherits another source's cooldown.
 // Returning the checked model lets diagnostics identify the state that blocks dispatch.
 func dispatchModelBlockStatus(auth *Auth, resolvedModel, routeModel string, now time.Time) (string, bool, blockReason, time.Time) {
-	blockedModel := publishedModelStateKey(auth, resolvedModel)
+	keys := credentialModelKeys(auth, resolvedModel, routeModel)
+	blockedModel := keys.Current
 	blocked, reason, next := isAuthBlockedForModel(auth, blockedModel, now)
-	if blocked || isPublishedSourceModelKey(auth, resolvedModel) {
-		return blockedModel, blocked, reason, next
-	}
-	if resolvedModel != canonicalModelKey(routeModel) {
-		blockedModel = routeModel
+	if !blocked && keys.RouteFallback != "" {
+		blockedModel = keys.RouteFallback
 		blocked, reason, next = isAuthBlockedForModel(auth, blockedModel, now)
 	}
 	return blockedModel, blocked, reason, next
@@ -2354,6 +2360,27 @@ func (m *Manager) shouldSkipAntigravityTOSRefresh(auth *Auth) bool {
 	return HasAntigravityTOSViolation(auth)
 }
 
+// withGrantJournal binds the attempt to the database backing this manager.
+func (m *Manager) withGrantJournal(ctx context.Context) context.Context {
+	m.mu.RLock()
+	store := m.store
+	m.mu.RUnlock()
+	if source, ok := store.(interface {
+		CodexRefreshJournal() grants.CodexRefreshJournal
+	}); ok {
+		if journal := source.CodexRefreshJournal(); journal != nil {
+			return grants.WithCodexRefreshJournal(ctx, journal)
+		}
+	}
+	return ctx
+}
+
+func IsRefreshOutcomeUnknown(err error) bool {
+	var unknown *grants.CodexRefreshOutcomeUnknown
+	var forwarded *Error
+	return errors.As(err, &unknown) || errors.As(err, &forwarded) && forwarded.Code == ErrorCodeRefreshOutcomeUnknown
+}
+
 // ApplyRefreshFailureState backs off credential acquisition after a transient
 // refresh failure. A known-valid Antigravity access token remains dispatchable
 // outside the request safety window while Home retries the refresh.
@@ -2361,7 +2388,7 @@ func ApplyRefreshFailureState(auth *Auth, errRefresh error, now time.Time, polic
 	if auth == nil || errRefresh == nil {
 		return nil
 	}
-	if isTerminalRefreshAuthError(errRefresh) {
+	if !IsRefreshOutcomeUnknown(errRefresh) && isTerminalRefreshAuthError(errRefresh) {
 		refreshFailure := newUnauthorizedRefreshErrorFrom(errRefresh)
 		disableAuthAfterUnauthorized(auth, nil, refreshFailure, now)
 		return refreshFailure
@@ -2378,6 +2405,12 @@ func ApplyRefreshFailureState(auth *Auth, errRefresh error, now time.Time, polic
 		}
 	}
 	refreshFailure := newTransientRefreshErrorFrom(errRefresh)
+	if IsRefreshOutcomeUnknown(errRefresh) {
+		refreshFailure.Code = ErrorCodeRefreshOutcomeUnknown
+		refreshFailure.Message = "credential refresh outcome unknown; reconcile the grant or sign in again"
+		refreshFailure.Retryable = false
+		refreshFailure.Upstream = nil
+	}
 	if refreshFailure.Diagnostic != "" && !strings.Contains(refreshFailure.Diagnostic, "retry_at=") {
 		refreshFailure.Diagnostic = logging.SafeDiagnosticForLog(refreshFailure.Diagnostic + " retry_at=" + retryAt.UTC().Format(time.RFC3339Nano))
 	}
@@ -2744,6 +2777,10 @@ func isTerminalRefreshAuthError(errRefresh error) bool {
 	if errRefresh == nil || errors.Is(errRefresh, context.Canceled) || errors.Is(errRefresh, context.DeadlineExceeded) {
 		return false
 	}
+	var builtIn *providerRefreshError
+	if errors.As(errRefresh, &builtIn) {
+		return sdk.IsTerminalCredentialRefresh(&sdk.Auth{Provider: builtIn.provider}, builtIn.cause)
+	}
 	// Hub 2.36.0 protection: HTTP 408 Request Timeout and HTTP 429 Too Many Requests
 	// must never classify as terminal credential revocation regardless of body text.
 	if hasNonTerminalRefreshHTTPStatus(errRefresh) {
@@ -2798,7 +2835,14 @@ func authSupportsBuiltInRefresh(auth *Auth) bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
-	case "codex", "claude", "kimi", "kimi-ai", "antigravity", "xai", "copilot":
+	case "codex":
+		a := auth.policyCredential()
+		_, outer, _ := sdk.CodexOuterNeedsRefresh(a, time.Now())
+		_, inner, _ := sdk.CodexSIWCNeedsRefresh(a, time.Now())
+		return outer || inner
+	case "claude":
+		return metaStringValue(auth.Metadata, "refresh_token") != "" || metaStringValue(auth.Metadata, "refreshToken") != ""
+	case "kimi", "kimi-ai", "antigravity", "xai", "copilot":
 		return metaStringValue(auth.Metadata, "refresh_token") != ""
 	case "meta":
 		return extractMetaDCAToken(auth) != ""
@@ -3101,18 +3145,27 @@ func (m *Manager) RefreshNowObserved(ctx context.Context, authIndex, observedAcc
 	refreshAttempted := handledPluginRefresh
 	if !handledPluginRefresh {
 		refreshAttempted = authSupportsBuiltInRefresh(target)
-		updated, errRefresh = refreshCredential(refreshCtx, cfg, target.Clone(), m.AuthRoundTripper(target))
+		updated, errRefresh = refreshCredential(m.withGrantJournal(refreshCtx), cfg, target.Clone(), m.credentialTransport(target, true))
 	}
 	cancelRefresh()
 	now = time.Now().UTC()
 	if errRefresh != nil {
-		if errors.Is(errRefresh, context.Canceled) || ctx.Err() != nil {
+		if (errors.Is(errRefresh, context.Canceled) || ctx.Err() != nil) && !IsRefreshOutcomeUnknown(errRefresh) {
 			return nil, errRefresh
 		}
 		snapshot := target.Clone()
+		if !handledPluginRefresh && updated != nil {
+			snapshot = updated
+		}
 		refreshFailure := ApplyRefreshFailureState(snapshot, errRefresh, now, m.RefreshPolicy())
 		logCredentialRefreshFailure(ctx, snapshot, refreshFailure)
-		updatedPersisted, errUpdate := m.Update(ctx, snapshot)
+		storeCtx := ctx
+		if IsRefreshOutcomeUnknown(errRefresh) && ctx.Err() != nil {
+			var cancel context.CancelFunc
+			storeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), refreshProviderCallTimeout)
+			defer cancel()
+		}
+		updatedPersisted, errUpdate := m.Update(storeCtx, snapshot)
 		if errUpdate != nil {
 			return nil, errUpdate
 		}
@@ -3218,15 +3271,18 @@ func (m *Manager) RefreshAuthCredential(ctx context.Context, target *Auth) (*Aut
 	refreshAttempted := handledPluginRefresh
 	if !handledPluginRefresh {
 		refreshAttempted = authSupportsBuiltInRefresh(target)
-		updated, errRefresh = refreshCredential(refreshCtx, cfg, target.Clone(), m.AuthRoundTripper(target))
+		updated, errRefresh = refreshCredential(m.withGrantJournal(refreshCtx), cfg, target.Clone(), m.credentialTransport(target, true))
 	}
 	cancelRefresh()
 	now := time.Now().UTC()
 	if errRefresh != nil {
-		if errors.Is(errRefresh, context.Canceled) || ctx.Err() != nil {
+		if (errors.Is(errRefresh, context.Canceled) || ctx.Err() != nil) && !IsRefreshOutcomeUnknown(errRefresh) {
 			return target.Clone(), errRefresh
 		}
 		snapshot := target.Clone()
+		if !handledPluginRefresh && updated != nil {
+			snapshot = updated
+		}
 		refreshFailure := ApplyRefreshFailureState(snapshot, errRefresh, now, m.RefreshPolicy())
 		logCredentialRefreshFailure(ctx, snapshot, refreshFailure)
 		return snapshot, cloneError(refreshFailure)

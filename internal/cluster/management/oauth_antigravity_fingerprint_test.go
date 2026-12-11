@@ -2,124 +2,15 @@ package management
 
 import (
 	"crypto/tls"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
-
-	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 )
 
 type antigravityLoginTransport func(*http.Request) (*http.Response, error)
 
 func (f antigravityLoginTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
-}
-
-func TestAntigravityLoadCodeAssistUsesSDKFingerprint(t *testing.T) {
-	previous := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = previous })
-	calls := 0
-	http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
-		calls++
-		if req.URL.String() != "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist" {
-			t.Errorf("unexpected project discovery URL: %s", req.URL)
-		}
-		gotUA := req.Header.Get("User-Agent")
-		if want := home.AntigravityRequestUserAgent(""); gotUA != want {
-			t.Errorf("User-Agent = %q, want Home Hub fingerprint %q", gotUA, want)
-		}
-		if !strings.Contains(gotUA, "antigravity/hub/2.37.0") || !strings.Contains(gotUA, "cl=1033035865") {
-			t.Errorf("User-Agent = %q, want Hub 2.37.0 floor with cl=1033035865", gotUA)
-		}
-		for _, name := range []string{"Accept", "X-Goog-Api-Client"} {
-			if got := req.Header.Get(name); got != "" {
-				t.Errorf("%s = %q, want omitted", name, got)
-			}
-		}
-		if req.Header.Get("Authorization") != "Bearer diagnostic-token" || req.Header.Get("Content-Type") != "application/json" {
-			t.Error("missing authentication or JSON content type")
-		}
-		body, errRead := io.ReadAll(req.Body)
-		if errRead != nil {
-			t.Fatal(errRead)
-		}
-		if string(body) != `{"metadata":{"ideType":"ANTIGRAVITY"},"mode":"FULL_ELIGIBILITY_CHECK"}` {
-			t.Errorf("project discovery body = %s", body)
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     make(http.Header),
-			Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"diagnostic-project","paidTier":{"id":"g1-pro-tier"}}`)),
-			Request:    req,
-		}, nil
-	})
-	project, errFetch := (&Handler{}).fetchAntigravityProjectID(t.Context(), "diagnostic-token")
-	if errFetch != nil {
-		t.Fatal(errFetch)
-	}
-	if project != "diagnostic-project" || calls != 1 {
-		t.Fatalf("project=%q requests=%d", project, calls)
-	}
-}
-
-func TestAntigravityOnboardUserUsesPureGoHubFingerprintAndCamelCaseProtoJSON(t *testing.T) {
-	previous := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = previous })
-
-	calls := 0
-	http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
-		calls++
-		if req.URL.String() != "https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser" {
-			t.Errorf("unexpected onboardUser URL: %s", req.URL)
-		}
-		wantUA := home.AntigravityRequestUserAgent("")
-		gotUA := req.Header.Get("User-Agent")
-		if gotUA != wantUA {
-			t.Errorf("User-Agent = %q, want %q", gotUA, wantUA)
-		}
-		if !strings.Contains(gotUA, "antigravity/hub/2.37.0") || !strings.Contains(gotUA, "cl=1033035865") {
-			t.Errorf("User-Agent = %q, want Hub 2.37.0 floor with cl=1033035865", gotUA)
-		}
-		if strings.Contains(gotUA, "google-api-nodejs-client/") || strings.Contains(gotUA, "gl-node") {
-			t.Errorf("User-Agent still carries legacy nodejs suffix: %q", gotUA)
-		}
-		for _, name := range []string{"Accept", "X-Goog-Api-Client"} {
-			if got := req.Header.Get(name); got != "" {
-				t.Errorf("%s = %q, want omitted", name, got)
-			}
-		}
-		bodyBytes, errRead := io.ReadAll(req.Body)
-		if errRead != nil {
-			t.Fatal(errRead)
-		}
-		body := string(bodyBytes)
-		for _, want := range []string{`"tierId":"free-tier"`, `"ideType":"ANTIGRAVITY"`} {
-			if !strings.Contains(body, want) {
-				t.Errorf("onboardUser body missing %s: %s", want, body)
-			}
-		}
-		for _, forbidden := range []string{`"tier_id"`, `"ide_type"`, `"ide_version"`, `"ide_name"`} {
-			if strings.Contains(body, forbidden) {
-				t.Errorf("onboardUser body unexpectedly contains snake_case %s: %s", forbidden, body)
-			}
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     make(http.Header),
-			Body:       io.NopCloser(strings.NewReader(`{"done":true,"response":{"cloudaicompanionProject":{"id":"onboarded-project"}}}`)),
-			Request:    req,
-		}, nil
-	})
-
-	project, errOnboard := (&Handler{}).onboardAntigravityUser(t.Context(), "diagnostic-token", "free-tier")
-	if errOnboard != nil {
-		t.Fatalf("onboardAntigravityUser() error = %v", errOnboard)
-	}
-	if project != "onboarded-project" || calls != 1 {
-		t.Fatalf("project=%q calls=%d", project, calls)
-	}
 }
 
 func TestOAuthAntigravityHTTPClientUsesHTTP11NoALPN(t *testing.T) {

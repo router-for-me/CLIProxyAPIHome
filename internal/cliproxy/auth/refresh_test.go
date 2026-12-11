@@ -48,19 +48,23 @@ func TestAntigravityOAuthRefreshErrorClassification(t *testing.T) {
 		{
 			name:         "invalid grant",
 			body:         `{"error":"invalid_grant","error_description":"Bad Request"}`,
-			wantTerminal: true,
+			wantTerminal: false,
 		},
 		{
 			name:         "expired description",
 			body:         `{"error":"bad_request","error_description":"Token has been expired or revoked."}`,
-			wantTerminal: true,
+			wantTerminal: false,
 		},
 		{
 			name:         "revoked refresh token description",
 			body:         `{"error":"bad_request","error_description":"The refresh_token has been revoked."}`,
-			wantTerminal: true,
+			wantTerminal: false,
 		},
 		{
+			name:         "explicit invalid grant with revoked refresh token",
+			body:         `{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`,
+			wantTerminal: true,
+		}, {
 			name:         "other bad request",
 			body:         `{"error":"invalid_request","error_description":"Malformed request"}`,
 			wantTerminal: false,

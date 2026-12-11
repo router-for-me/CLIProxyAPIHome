@@ -197,6 +197,12 @@ func (r *Repository) upsertAuthWithResult(ctx context.Context, auth *coreauth.Au
 	result := UpsertResultUnchanged
 	out := record
 	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+			if err := seedCodexClaim(tx, auth.Metadata); err != nil {
+				return err
+			}
+		}
+
 		existing := AuthRecord{}
 		query := tx.Unscoped().Where("uuid = ?", record.UUID)
 		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {

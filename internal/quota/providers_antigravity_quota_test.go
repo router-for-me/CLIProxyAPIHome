@@ -3685,14 +3685,15 @@ func TestCollectorAntigravityStrictSingleScopeAndExact1hCooldown(t *testing.T) {
 	const legacyCodeAssistBody = `{"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}`
 
 	cases := []struct {
-		name string
-		body string
+		name      string
+		body      string
+		malformed bool
 	}{
 		{name: "missing_scope", body: `{"access_token":"aicode-tok","expires_in":3600}`},
 		{name: "multi_scope", body: `{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cloud-platform"}`},
 		{name: "wrong_scope", body: `{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}`},
-		{name: "zero_expires_in", body: `{"access_token":"aicode-tok","expires_in":0,"scope":"https://www.googleapis.com/auth/aicode"}`},
-		{name: "empty_access_token", body: `{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`},
+		{name: "zero_expires_in", malformed: true, body: `{"access_token":"aicode-tok","expires_in":0,"scope":"https://www.googleapis.com/auth/aicode"}`},
+		{name: "empty_access_token", malformed: true, body: `{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3740,6 +3741,12 @@ func TestCollectorAntigravityStrictSingleScopeAndExact1hCooldown(t *testing.T) {
 			collector.storeAntigravityAICodeToken(cacheKey, "stale-tok", now.Add(time.Minute), now)
 
 			res, fail := collector.probeAntigravity(context.Background(), auth)
+			if tc.malformed {
+				if fail == nil || !fail.retryable || fail.code != "UPSTREAM_RESPONSE_INVALID" || tokenCalls.Load() != 1 || legacyQuotaCalls.Load() != 0 || collector.isAntigravityAICodeInScopeCooldown(cacheKey, now) {
+					t.Fatal("malformed grant should return a retryable probe error without setting a scope cooldown")
+				}
+				return
+			}
 			if fail != nil || len(res.windows) != 2 {
 				t.Fatalf("probeAntigravity() = (%+v, %+v), want clean v1internal fallback", res, fail)
 			}
