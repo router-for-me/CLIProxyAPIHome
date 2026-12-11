@@ -13,6 +13,7 @@ func (cfg *Config) captureConfigTree(source, flat *yaml.Node) error {
 	if err := flat.Decode(&shared); err != nil {
 		return err
 	}
+	cfg.providerGrantConfig = &sdkconfig.Config{Claude: shared.Claude, Codex: shared.Codex}
 	cfg.CredentialRules = sdk.ResultPolicyForConfig(&shared)
 	cfg.CredentialRefresh = sdk.RefreshPolicyForConfig(&shared)
 	cfg.RawConfig = nil
@@ -71,4 +72,17 @@ func (cfg *Config) captureConfigTree(source, flat *yaml.Node) error {
 		}
 	}
 	return nil
+}
+
+// ProviderGrantConfig projects host settings for a direct provider acquisition.
+func (cfg *Config) ProviderGrantConfig() *sdkconfig.Config {
+	if cfg == nil {
+		return nil
+	}
+	var shared sdkconfig.Config
+	if cfg.providerGrantConfig != nil {
+		shared = *cfg.providerGrantConfig
+	}
+	shared.ProxyURL = cfg.ProxyURL
+	return &shared
 }

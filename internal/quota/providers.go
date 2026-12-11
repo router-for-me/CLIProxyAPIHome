@@ -19,6 +19,7 @@ import (
 	"unicode"
 
 	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -1946,17 +1947,13 @@ func (c *Collector) ensureAntigravityAICodeAccessToken(ctx context.Context, auth
 	}
 	defer cooldownReg.ReleaseExchange(guard)
 
-	form := url.Values{}
-	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", refreshToken)
-	form.Set("client_id", antigravityauth.ClientID)
-	form.Set("client_secret", antigravityauth.ClientSecret)
-	form.Set("scope", antigravityAICodeScope)
+	form := sdkgrant.AntigravityAICodeGrantForm(refreshToken)
 
 	headers := http.Header{
 		"Content-Type": []string{"application/x-www-form-urlencoded"},
 		"Accept":       []string{"application/json"},
 	}
+	requestedAt := c.options.Now().UTC()
 	rawBody, statusCode, respHeaders, failure := c.probeHTTPRequestRawHTTP11NoALPNNoRedirect(ctx, auth, http.MethodPost, c.options.AntigravityOAuthTokenURL, []byte(form.Encode()), headers)
 	if failure != nil {
 		if (statusCode == http.StatusBadRequest || statusCode == http.StatusForbidden) &&
@@ -1975,40 +1972,20 @@ func (c *Collector) ensureAntigravityAICodeAccessToken(ctx context.Context, auth
 		}
 		return "", antigravityRPCProbeError(rpcErr, respHeaders), false
 	}
-	trimmedBody := bytes.TrimSpace(rawBody)
-	if len(trimmedBody) == 0 || !ojson.ValidBytes(trimmedBody) {
-		return "", &probeError{code: "UPSTREAM_RESPONSE_INVALID", message: "Antigravity AICode token response was invalid.", retryable: true}, false
-	}
-	top := ojson.ParseBytes(trimmedBody)
-	if !top.IsObject() {
-		return "", &probeError{code: "UPSTREAM_RESPONSE_INVALID", message: "Antigravity AICode token response was invalid.", retryable: true}, false
-	}
-	// Hub 2.36.0 strict single-scope /token gate:
-	// require non-empty string access_token, positive expires_in, and exact single scope https://www.googleapis.com/auth/aicode.
-	accessTokenNode := top.Get("access_token")
-	token := ""
-	if accessTokenNode.Type == ojson.String {
-		token = strings.TrimSpace(accessTokenNode.Str)
-	}
-	if token == "" {
-		if errNode := top.Get("error"); errNode.Exists() && errNode.Type != ojson.Null {
-			return "", quotaHTTPProbeError(http.StatusBadGateway, quotaResponseRequestID(respHeaders)), false
-		}
-	}
-	expiresIn, okExpires := parseAntigravityExactJSONInt64(top.Get("expires_in"))
-	scopeNode := top.Get("scope")
-	scopeOK := false
-	if scopeNode.Type == ojson.String {
-		scopes := strings.Fields(scopeNode.Str)
-		scopeOK = len(scopes) == 1 && scopes[0] == antigravityAICodeScope
-	}
-	if token == "" || !okExpires || expiresIn <= 0 || !scopeOK {
+	token, expiresAt, errGrant := sdkgrant.ParseAntigravityAICodeGrant(rawBody, requestedAt)
+	if errors.Is(errGrant, sdkgrant.ErrAntigravityAICodeScope) {
 		c.markAntigravityAICodeScopeMissing(cacheKey, c.options.Now().UTC())
 		return "", nil, true
 	}
+	if errGrant != nil {
+		return "", &probeError{code: "UPSTREAM_RESPONSE_INVALID", message: "Antigravity AICode token response was invalid.", retryable: true}, false
+	}
 	commitNow := c.options.Now().UTC()
+	if !expiresAt.After(commitNow) {
+		return "", &probeError{code: "UPSTREAM_RESPONSE_INVALID", message: "Antigravity AICode token expired during exchange.", retryable: true}, false
+	}
 	committed := cooldownReg.CommitExchange(guard, commitNow, func() {
-		c.storeAntigravityAICodeTokenWithGeneration(cacheKey, token, commitNow.Add(time.Duration(expiresIn)*time.Second), commitNow, guard.Generation())
+		c.storeAntigravityAICodeTokenWithGeneration(cacheKey, token, expiresAt, commitNow, guard.Generation())
 	})
 	if !committed {
 		return "", nil, true

@@ -5,28 +5,19 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	copilotauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/copilot"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
-	claudeauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/claude"
-	codexauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/codex"
-	kimiauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/kimi"
-	metaauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/meta"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/auth/oautherror"
-	xaiauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/util"
-	log "github.com/sirupsen/logrus"
 )
 
 // refreshCredential refreshes auth metadata when a refresh token or Meta DCA token is present.
@@ -40,140 +31,87 @@ func refreshCredential(ctx context.Context, cfg *config.Config, auth *Auth, rt h
 		ctx = context.Background()
 	}
 
-	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
-	switch provider {
+	projected := providerCredential(auth)
+	sdkCfg := cfg.ProviderGrantConfig()
+	client := credentialHTTPClient(rt)
+	var updated *sdk.Auth
+	var err error
+	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
 	case "codex":
-		return refreshCodex(ctx, cfg, auth)
-	case "claude":
-		return refreshClaude(ctx, cfg, auth)
-	case "kimi", "kimi-ai":
-		return refreshKimi(ctx, cfg, auth)
+		return refreshCodex(ctx, cfg, auth, rt)
 	case "antigravity":
 		return refreshAntigravity(ctx, cfg, auth, rt)
+	case "claude":
+		updated, err = sdkauth.RefreshClaude(ctx, sdkCfg, projected, client, nil)
+	case "kimi", "kimi-ai":
+		updated, err = sdkauth.RefreshKimi(ctx, sdkCfg, projected, client)
 	case "xai":
-		return refreshXAI(ctx, cfg, auth)
+		updated, err = sdkauth.RefreshXAI(ctx, sdkCfg, projected, client)
 	case "meta":
-		return refreshMeta(ctx, cfg, auth)
+		grant := sdkauth.MetaDCAToken(projected)
+		if grant == "" {
+			return auth, nil
+		}
+		updated, err = sdkauth.RefreshMeta(ctx, sdkCfg, projected, grant, client)
 	case "copilot":
-		return refreshCopilot(ctx, cfg, auth, rt)
+		if client == nil {
+			var proxy config.SDKConfig
+			if cfg != nil {
+				proxy = cfg.SDKConfig
+			}
+			if auth.ProxyURL != "" {
+				proxy.ProxyURL = auth.ProxyURL
+			}
+			client = util.SetProxy(&proxy, &http.Client{Timeout: 30 * time.Second})
+		}
+		updated, err = sdkauth.RefreshCopilot(ctx, client, projected, metaStringValue(auth.Metadata, "refresh_token"))
 	default:
 		return auth, nil
 	}
-}
-
-// refreshCodex refreshes a codex.
-func refreshCodex(ctx context.Context, cfg *config.Config, auth *Auth) (*Auth, error) {
-	// Resolve credential context before calling upstream OAuth services.
-	refreshToken := metaStringValue(auth.Metadata, "refresh_token")
-	if refreshToken == "" {
-		return auth, nil
-	}
-
-	svc := codexauth.NewCodexAuthWithProxyURL(cfg, auth.ProxyURL)
-	td, err := svc.RefreshTokensWithRetry(ctx, refreshToken, 3)
-	if err != nil {
-		return nil, builtInRefreshError("codex", "provider_refresh", err)
-	}
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	// Keep the model tier synchronized with refreshed subscription claims.
-	if claims, errParse := codexauth.ParseJWTToken(td.IDToken); errParse == nil && claims != nil {
-		if planType := strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType); planType != "" {
-			if auth.Attributes == nil {
-				auth.Attributes = make(map[string]string)
-			}
-			auth.Attributes["plan_type"] = planType
-		}
-	}
-	delete(auth.Metadata, codexauth.RefreshOutcomeMetadataKey)
-	auth.Metadata["id_token"] = td.IDToken
-	auth.Metadata["access_token"] = td.AccessToken
-	if td.RefreshToken != "" {
-		auth.Metadata["refresh_token"] = td.RefreshToken
-	}
-	if td.AccountID != "" {
-		auth.Metadata["account_id"] = td.AccountID
-	}
-	auth.Metadata["email"] = td.Email
-	auth.Metadata["expired"] = td.Expire
-	auth.Metadata["type"] = "codex"
-	auth.Metadata["last_refresh"] = time.Now().Format(time.RFC3339)
-	return auth, nil
-}
-
-// refreshClaude refreshes a claude.
-func refreshClaude(ctx context.Context, cfg *config.Config, auth *Auth) (*Auth, error) {
-	// Resolve credential context before calling upstream OAuth services.
-	refreshToken := metaStringValue(auth.Metadata, "refresh_token")
-	if refreshToken == "" {
-		return auth, nil
-	}
-	svc := claudeauth.NewClaudeAuthWithProxyURL(cfg, auth.ProxyURL)
-	td, err := svc.RefreshTokensWithRetry(ctx, refreshToken, 3)
-	if err != nil {
-		return nil, builtInRefreshError("claude", "provider_refresh", err)
-	}
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	auth.Metadata["access_token"] = td.AccessToken
-	if td.RefreshToken != "" {
-		auth.Metadata["refresh_token"] = td.RefreshToken
-	}
-	auth.Metadata["email"] = td.Email
-	auth.Metadata["expired"] = td.Expire
-	auth.Metadata["type"] = "claude"
-	auth.Metadata["last_refresh"] = time.Now().Format(time.RFC3339)
-	return auth, nil
-}
-
-// refreshKimi refreshes a kimi.
-func refreshKimi(ctx context.Context, cfg *config.Config, auth *Auth) (*Auth, error) {
-	// Resolve credential context before calling upstream OAuth services.
-	refreshToken := metaStringValue(auth.Metadata, "refresh_token")
-	if strings.TrimSpace(refreshToken) == "" {
-		return auth, nil
-	}
-	domain := kimiauth.ResolveKimiDomain(auth.Provider, auth.Attributes, auth.Metadata)
-	client := kimiauth.NewDeviceFlowClientWithDeviceIDAndProxyURL(cfg, resolveKimiDeviceID(auth), auth.ProxyURL, domain)
-	td, err := client.RefreshToken(ctx, refreshToken)
 	if err != nil {
 		return nil, builtInRefreshError(auth.Provider, "provider_refresh", err)
 	}
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	auth.Metadata["access_token"] = td.AccessToken
-	if td.RefreshToken != "" {
-		auth.Metadata["refresh_token"] = td.RefreshToken
-	}
-	if td.ExpiresAt > 0 {
-		auth.Metadata["expired"] = time.Unix(td.ExpiresAt, 0).UTC().Format(time.RFC3339)
-	}
-	provider := "kimi"
-	if domain == kimiauth.KimiAIDomain {
-		provider = "kimi-ai"
-	}
-	auth.Metadata["type"] = provider
-	auth.Metadata["domain"] = domain
-	auth.Metadata["last_refresh"] = time.Now().Format(time.RFC3339)
-	return auth, nil
+	return applyProviderCredential(auth, updated), nil
 }
 
-// resolveKimiDeviceID resolves a kimi device id.
-func resolveKimiDeviceID(auth *Auth) string {
-	if auth == nil || auth.Metadata == nil {
-		return ""
+// refreshCodex refreshes a codex.
+func refreshCodex(ctx context.Context, cfg *config.Config, auth *Auth, rt http.RoundTripper) (*Auth, error) {
+	projected := providerCredential(auth)
+	client := sdkauth.NewCodexGrantClient(cfg.ProviderGrantConfig(), auth.ProxyURL, credentialHTTPClient(rt))
+	acquired, err := sdkauth.RefreshCodexGrants(ctx, client, projected, time.Now())
+	if err != nil {
+		failure := builtInRefreshError("codex", "provider_refresh", err)
+		if acquired {
+			return applyProviderCredential(auth, projected), failure
+		}
+		return nil, failure
 	}
-	if v, ok := auth.Metadata["device_id"].(string); ok {
-		return strings.TrimSpace(v)
+	delete(projected.Metadata, sdkauth.CodexRefreshOutcomeMetadataKey)
+	return applyProviderCredential(auth, projected), nil
+}
+
+func credentialHTTPClient(rt http.RoundTripper) *http.Client {
+	if rt == nil {
+		return nil
 	}
-	return ""
+	return &http.Client{Transport: rt, Timeout: 30 * time.Second}
+}
+
+func providerCredential(auth *Auth) *sdk.Auth {
+	projected := auth.policyCredential()
+	projected.ID, projected.Index, projected.ProxyURL, projected.Prefix = auth.ID, auth.Index, auth.ProxyURL, auth.Prefix
+	return projected
+}
+
+func applyProviderCredential(auth *Auth, updated *sdk.Auth) *Auth {
+	auth.Metadata = updated.Metadata
+	auth.Attributes = updated.Attributes
+	return auth
 }
 
 // providerRefreshError carries diagnostics returned by a built-in provider.
 type providerRefreshError struct {
+	provider   string
 	diagnostic string
 	cause      error
 }
@@ -243,6 +181,7 @@ func builtInRefreshError(provider, stage string, errRefresh error) error {
 		prefix += ": stage=" + stage
 	}
 	return &providerRefreshError{
+		provider:   provider,
 		diagnostic: fmt.Sprintf("%s err=%s", prefix, diagnostic),
 		cause:      errRefresh,
 	}
@@ -253,15 +192,13 @@ func builtInRefreshError(provider, stage string, errRefresh error) error {
 // and HTTP 429 (Too Many Requests) responses are never classified as terminal
 // invalid_grant/unauthorized errors regardless of response body.
 func antigravityOAuthRefreshError(statusCode int, body []byte) error {
-	upstream := oautherror.NewResponseError(statusCode, body)
-	code := strings.TrimSpace(upstream.OAuthError())
-	if code == "" {
-		code = strings.TrimSpace(upstream.Code())
-	}
-	cause := error(upstream)
-	if statusCode != http.StatusRequestTimeout && statusCode != http.StatusTooManyRequests &&
-		(strings.EqualFold(code, "invalid_grant") || isTerminalOAuthRefreshDescription(strings.Join([]string{upstream.ErrorDescription(), upstream.Message(), upstream.Detail()}, " "))) {
-		cause = fmt.Errorf("%w: %w", newUnauthorizedRefreshError(), upstream)
+	return antigravityGrantFailure(sdkauth.NewAntigravityGrantError(statusCode, nil, body, http.StatusText(statusCode)))
+}
+func antigravityGrantFailure(grant *sdkauth.AntigravityGrantError) error {
+	upstream := oautherror.NewResponseError(grant.Status, grant.Body)
+	cause := errors.Join(grant, upstream)
+	if sdk.IsTerminalCredentialRefresh(&sdk.Auth{Provider: "antigravity"}, grant) {
+		cause = errors.Join(newUnauthorizedRefreshError(), cause)
 	}
 	return builtInRefreshError("antigravity", "upstream_response", cause)
 }
@@ -346,51 +283,36 @@ func isTerminalOAuthRefreshDescription(description string) bool {
 // refreshAntigravity refreshes an antigravity.
 func refreshAntigravity(ctx context.Context, cfg *config.Config, auth *Auth, rt http.RoundTripper) (*Auth, error) {
 	// Resolve credential context before calling upstream OAuth services.
-	_ = cfg
 	refreshToken := metaStringValue(auth.Metadata, "refresh_token")
 	if refreshToken == "" {
 		return auth, nil
 	}
 
-	form := url.Values{}
-	form.Set("client_id", antigravity.ClientID)
-	form.Set("client_secret", antigravity.ClientSecret)
-	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", refreshToken)
-
-	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/token", strings.NewReader(form.Encode()))
-	if errReq != nil {
-		return nil, builtInRefreshError("antigravity", "request_build", errReq)
+	if rt == nil {
+		var proxy config.SDKConfig
+		if cfg != nil {
+			proxy = cfg.SDKConfig
+		}
+		if auth.ProxyURL != "" {
+			proxy.ProxyURL = auth.ProxyURL
+		}
+		if proxy.ProxyURL != "" {
+			rt = util.SetProxy(&proxy, &http.Client{}).Transport
+		}
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
 	client, cleanup := newAntigravityOAuthRefreshHTTPClient(rt)
 	defer cleanup()
-	resp, errDo := client.Do(req)
-	if errDo != nil {
-		return nil, builtInRefreshError("antigravity", "transport", errDo)
-	}
-	defer func() {
-		if errClose := resp.Body.Close(); errClose != nil {
-			log.Errorf("antigravity refresh: response body close error: %v", errClose)
+	grant, err := sdkauth.ExchangeAntigravityGrant(ctx, client, refreshToken, time.Now)
+	if err != nil {
+		var upstream *sdkauth.AntigravityGrantError
+		if errors.As(err, &upstream) {
+			return nil, antigravityGrantFailure(upstream)
 		}
-	}()
-	body, errRead := io.ReadAll(resp.Body)
-	if errRead != nil {
-		return nil, builtInRefreshError("antigravity", "response_read", errRead)
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, antigravityOAuthRefreshError(resp.StatusCode, body)
-	}
-
-	var tokenResp struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresIn    int64  `json:"expires_in"`
-		TokenType    string `json:"token_type"`
-	}
-	if errUnmarshal := json.Unmarshal(body, &tokenResp); errUnmarshal != nil {
-		return nil, builtInRefreshError("antigravity", "response_decode", errUnmarshal)
+		var acquisition *sdkauth.GrantAcquisitionError
+		if errors.As(err, &acquisition) {
+			return nil, builtInRefreshError("antigravity", acquisition.Stage, acquisition.Err)
+		}
+		return nil, builtInRefreshError("antigravity", "transport", err)
 	}
 	if auth.Metadata == nil {
 		auth.Metadata = make(map[string]any)
@@ -402,10 +324,7 @@ func refreshAntigravity(ctx context.Context, cfg *config.Config, auth *Auth, rt 
 	} else if grantIdentity != "" {
 		auth.Metadata[AntigravitySignatureGrantScopeMetadataKey] = grantIdentity
 	}
-	auth.Metadata["access_token"] = tokenResp.AccessToken
-	if tokenResp.RefreshToken != "" {
-		auth.Metadata["refresh_token"] = tokenResp.RefreshToken
-	}
+	sdkauth.ApplyAntigravityGrant(auth.Metadata, grant)
 	updatedBinding := AntigravitySignatureGrantBinding(auth)
 	if retained := strings.TrimSpace(metaStringValue(auth.Metadata, AntigravitySignatureGrantScopeMetadataKey)); retained != "" {
 		auth.Metadata[AntigravitySignatureGrantBindingMetadataKey] = updatedBinding
@@ -418,12 +337,6 @@ func refreshAntigravity(ctx context.Context, cfg *config.Config, auth *Auth, rt 
 	} else {
 		delete(auth.Metadata, AntigravitySignatureGrantHomeBindingMetadataKey)
 	}
-	now := time.Now()
-	auth.Metadata["expires_in"] = tokenResp.ExpiresIn
-	auth.Metadata["timestamp"] = now.UnixMilli()
-	auth.Metadata["expired"] = now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339)
-	auth.Metadata["type"] = "antigravity"
-	auth.Metadata["last_refresh"] = now.Format(time.RFC3339)
 	return auth, nil
 }
 
@@ -540,164 +453,11 @@ func AntigravitySignatureGrantIdentity(auth *Auth) string {
 	return binding
 }
 
-// refreshXAI refreshes an xAI OAuth credential.
-func refreshXAI(ctx context.Context, cfg *config.Config, auth *Auth) (*Auth, error) {
-	// Resolve credential context before calling upstream OAuth services.
-	refreshToken := metaStringValue(auth.Metadata, "refresh_token")
-	if refreshToken == "" {
-		return auth, nil
-	}
-	tokenEndpoint := metaStringValue(auth.Metadata, "token_endpoint")
-	svc := xaiauth.NewXAIAuthWithProxyURL(cfg, auth.ProxyURL)
-	if tokenEndpoint == "" {
-		discovery, errDiscover := svc.Discover(ctx)
-		if errDiscover != nil {
-			return nil, builtInRefreshError("xai", "discovery", errDiscover)
-		}
-		tokenEndpoint = discovery.TokenEndpoint
-	}
-	td, errRefresh := svc.RefreshTokens(ctx, refreshToken, tokenEndpoint)
-	if errRefresh != nil {
-		return nil, builtInRefreshError("xai", "provider_refresh", errRefresh)
-	}
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	auth.Metadata["access_token"] = td.AccessToken
-	if td.RefreshToken != "" {
-		auth.Metadata["refresh_token"] = td.RefreshToken
-	}
-	if td.IDToken != "" {
-		auth.Metadata["id_token"] = td.IDToken
-	}
-	if td.TokenType != "" {
-		auth.Metadata["token_type"] = td.TokenType
-	}
-	if td.ExpiresIn > 0 {
-		auth.Metadata["expires_in"] = td.ExpiresIn
-	}
-	if td.Expire != "" {
-		auth.Metadata["expired"] = td.Expire
-	}
-	if td.Email != "" {
-		auth.Metadata["email"] = td.Email
-	}
-	if td.Subject != "" {
-		auth.Metadata["sub"] = td.Subject
-	}
-	auth.Metadata["token_endpoint"] = tokenEndpoint
-	if _, ok := auth.Metadata["base_url"]; !ok {
-		auth.Metadata["base_url"] = xaiauth.DefaultAPIBaseURL
-	}
-	auth.Metadata["type"] = "xai"
-	auth.Metadata["auth_kind"] = "oauth"
-	auth.Metadata["last_refresh"] = time.Now().Format(time.RFC3339)
-	return auth, nil
-}
-
-// refreshCopilot exchanges the GitHub credential for a short-lived Copilot token.
-func refreshCopilot(ctx context.Context, cfg *config.Config, auth *Auth, rt http.RoundTripper) (*Auth, error) {
-	client := &http.Client{Transport: rt, Timeout: 30 * time.Second}
-	if rt == nil && cfg != nil {
-		sdkCfg := cfg.SDKConfig
-		sdkCfg.ProxyURL = cfg.ProxyURL
-		client = util.SetProxy(&sdkCfg, client)
-	}
-	token, errExchange := copilotauth.Exchange(ctx, client, metaStringValue(auth.Metadata, "refresh_token"))
-	if errExchange != nil {
-		var status copilotauth.HTTPError
-		if errors.As(errExchange, &status) && status.Code == http.StatusUnauthorized {
-			errExchange = fmt.Errorf("%w: %w", newUnauthorizedRefreshError(), errExchange)
-		}
-		return nil, builtInRefreshError(copilotauth.Provider, "token_exchange", errExchange)
-	}
-	base, errBase := token.API()
-	if errBase != nil {
-		return nil, builtInRefreshError(copilotauth.Provider, "token_endpoint", errBase)
-	}
-	auth.Metadata["access_token"] = token.Value
-	auth.Metadata["base_url"] = base
-	auth.Metadata["expired"] = time.Unix(token.ExpiresAt, 0).UTC().Format(time.RFC3339)
-	if _, exists := auth.Attributes["base_url"]; exists {
-		auth.Attributes["base_url"] = base
-	}
-	return auth, nil
-}
-
-// refreshMeta mints an LLM API key from a Meta DCA token.
-func refreshMeta(ctx context.Context, cfg *config.Config, auth *Auth) (*Auth, error) {
-	dcaToken := extractMetaDCAToken(auth)
-	if dcaToken == "" {
-		return auth, nil
-	}
-	svc := metaauth.NewMetaAuthWithProxyURL(cfg, auth.ProxyURL)
-	minted, errMint := svc.MintAPIKey(ctx, dcaToken)
-	if errMint != nil {
-		return nil, errMint
-	}
-	if minted == nil || strings.TrimSpace(minted.APIKey) == "" {
-		return nil, fmt.Errorf("meta refresh: mint API key returned empty key")
-	}
-
-	baseURL := metaStringValue(auth.Metadata, "base_url")
-	if baseURL == "" && auth.Attributes != nil {
-		baseURL = strings.TrimSpace(auth.Attributes["base_url"])
-	}
-	if mintedURL := strings.TrimSpace(minted.BaseURL); mintedURL != "" {
-		baseURL = mintedURL
-	}
-	if baseURL == "" {
-		baseURL = metaauth.DefaultAPIBaseURL
-	}
-
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	auth.Metadata["base_url"] = baseURL
-	auth.Metadata["api_key"] = minted.APIKey
-	auth.Metadata["access_token"] = minted.APIKey
-	auth.Metadata["dca_token"] = dcaToken
-	delete(auth.Metadata, "expired")
-	if minted.UserEmail != "" {
-		auth.Metadata["email"] = minted.UserEmail
-	}
-	if minted.UserFullName != "" {
-		auth.Metadata["name"] = minted.UserFullName
-	}
-	auth.Metadata["type"] = "meta"
-	auth.Metadata["auth_kind"] = "oauth"
-	auth.Metadata["last_refresh"] = time.Now().UTC().Format(time.RFC3339)
-
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	auth.Attributes["base_url"] = baseURL
-	auth.Attributes["api_key"] = minted.APIKey
-	auth.Attributes["access_token"] = minted.APIKey
-	auth.Attributes["dca_token"] = dcaToken
-	auth.Attributes["auth_kind"] = "oauth"
-	return auth, nil
-}
-
 func extractMetaDCAToken(auth *Auth) string {
 	if auth == nil {
 		return ""
 	}
-	if auth.Attributes != nil {
-		if dca := strings.TrimSpace(auth.Attributes["dca_token"]); dca != "" {
-			return dca
-		}
-		if access := strings.TrimSpace(auth.Attributes["access_token"]); strings.HasPrefix(access, "dca:") {
-			return access
-		}
-	}
-	if dca := metaStringValue(auth.Metadata, "dca_token"); dca != "" {
-		return dca
-	}
-	if access := metaStringValue(auth.Metadata, "access_token"); strings.HasPrefix(access, "dca:") {
-		return access
-	}
-	return ""
+	return sdkauth.MetaDCAToken(providerCredential(auth))
 }
 
 // metaStringValue handles a meta string value.

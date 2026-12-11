@@ -249,11 +249,7 @@ func (c *RefreshController) applyForwardedRefreshFailureInMemory(ctx context.Con
 		if lastError.HTTPStatus == 0 {
 			lastError.HTTPStatus = http.StatusServiceUnavailable
 		}
-		lastError.Retryable = true
-		if lastError.Code == coreauth.ErrorCodeRefreshOutcomeUnknown {
-			lastError.Code = "refresh_temporarily_unavailable"
-			lastError.Message = "credential refresh temporarily unavailable"
-		}
+		lastError.Retryable = lastError.Code != coreauth.ErrorCodeRefreshOutcomeUnknown
 		coreauth.ApplyRefreshFailureState(auth, lastError, now, core.RefreshPolicy())
 	case "refresh_unsupported":
 		if strings.TrimSpace(lastError.Message) == "" {
@@ -559,7 +555,19 @@ func codexRefreshGrantReplaced(current, before *coreauth.Auth) bool {
 	}
 	currentToken, _ := current.Metadata["refresh_token"].(string)
 	beforeToken, _ := before.Metadata["refresh_token"].(string)
-	return strings.TrimSpace(currentToken) != strings.TrimSpace(beforeToken)
+	if strings.TrimSpace(currentToken) != strings.TrimSpace(beforeToken) {
+		return true
+	}
+	currentSIWC, _ := current.Metadata["siwc"].(map[string]any)
+	beforeSIWC, _ := before.Metadata["siwc"].(map[string]any)
+	for _, field := range []string{"client_id", "refresh_token", "access_token"} {
+		old, _ := beforeSIWC[field].(string)
+		latest, _ := currentSIWC[field].(string)
+		if strings.TrimSpace(old) != strings.TrimSpace(latest) {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeClusterRefreshOutcome(current, base, refreshed *coreauth.Auth, errRefresh error, now time.Time, policies ...sdk.RefreshPolicy) *coreauth.Auth {
@@ -591,6 +599,12 @@ func mergeClusterRefreshOutcome(current, base, refreshed *coreauth.Auth, errRefr
 		}
 		return merged
 	}
+	// A Codex outcome can carry a completed sibling rotation. Merge only
+	// changed grant fields while the row still has the leased credential.
+	if base != nil && strings.EqualFold(refreshed.Provider, "codex") {
+		merged.Attributes = mergeRefreshStringMap(current.Attributes, base.Attributes, refreshed.Attributes)
+		merged.Metadata = mergeRefreshMetadata(current.Metadata, base.Metadata, refreshed.Metadata)
+	}
 	if refreshed.Disabled || refreshed.Status == coreauth.StatusDisabled {
 		merged.Disabled = refreshed.Disabled
 		merged.Unavailable = refreshed.Unavailable
@@ -617,7 +631,7 @@ func mergeClusterRefreshOutcome(current, base, refreshed *coreauth.Auth, errRefr
 	}
 	unsupportedRefresh := refreshError != nil && strings.EqualFold(strings.TrimSpace(refreshError.Code), "refresh_unsupported")
 	switch {
-	case errors.Is(errRefresh, context.Canceled), errors.Is(errRefresh, context.DeadlineExceeded):
+	case !coreauth.IsRefreshOutcomeUnknown(errRefresh) && (errors.Is(errRefresh, context.Canceled) || errors.Is(errRefresh, context.DeadlineExceeded)):
 		// Keep the lease backoff without turning a canceled acquisition into a
 		// credential availability failure.
 	case unsupportedRefresh:

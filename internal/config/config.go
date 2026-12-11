@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/crypto/bcrypt"
@@ -32,6 +33,7 @@ var ErrInvalidProviderCredentialID = errors.New("provider credential id must be 
 
 // Config represents the application's configuration, loaded from a YAML file.
 type Config struct {
+	providerGrantConfig *sdkconfig.Config
 	// RawConfig is the complete submitted configuration, not an execution-field remainder.
 	// Runtime fields below are a read projection; configuration writes update the tree.
 	RawConfig map[string]any `yaml:"-" json:"-"`

@@ -12,7 +12,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 )
 
-func TestCodexForwardedLegacyOutcomeBecomesRetryable(t *testing.T) {
+func TestCodexForwardedUnknownOutcomeStaysNonRetryable(t *testing.T) {
 	repo := newRefreshTestRepository(t)
 	auth := &coreauth.Auth{ID: t.Name(), Index: t.Name(), Provider: "codex", Status: coreauth.StatusActive,
 		Metadata: map[string]any{"access_token": "previous", "refresh_token": "previous-refresh"},
@@ -27,8 +27,8 @@ func TestCodexForwardedLegacyOutcomeBecomesRetryable(t *testing.T) {
 	}
 	current, ok := runtime.CoreManager().GetByID(auth.ID)
 	if !ok || current.Disabled || !current.RuntimeRefreshBlocked || current.LastRefreshError == nil ||
-		current.LastRefreshError.Code != "refresh_temporarily_unavailable" || !current.LastRefreshError.Retryable {
-		t.Fatal("legacy forwarded outcome did not become a retryable refresh failure")
+		current.LastRefreshError.Code != coreauth.ErrorCodeRefreshOutcomeUnknown || current.LastRefreshError.Retryable {
+		t.Fatal("forwarded unknown rotation lost its non-retryable disposition")
 	}
 }
 

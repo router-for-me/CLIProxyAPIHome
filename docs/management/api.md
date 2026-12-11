@@ -2536,11 +2536,11 @@ Single-credential success returns `{"ok":true,"auth":{...}}`, where `auth` has t
 
 Batch requests return `200` even when individual refreshes fail; inspect `results[].success`. Invalid input returns `400`, an unknown single credential returns `404`, a failed single refresh returns `500 refresh_failed`, and an unavailable coordinator returns `503`.
 
-Codex refresh uses bounded provider retries for transient transport, response-read, decoding, and missing-access-token failures. Exhausted attempts enter the normal refresh backoff and remain retryable. Explicit grant rejection (`invalid_grant`, expired, revoked, or reused refresh tokens) still requires credential recovery. A missing access token alone does not require replacement credentials.
+Codex claims the refresh grant in the shared database before submission. Only a confirmed pre-send failure releases the grant for retry. An ambiguous rotation produces `refresh_outcome_unknown`. Replace the credential or recover a completed receipt before retrying.
 
 Concurrent Codex refresh waiters honor their own cancellation and deadlines without canceling the shared exchange or other callers. The initiating caller retains the exchange outcome, including any returned token rotation.
 
-Home retains its existing refresh lease coordination and concurrent credential-update protections. Legacy `codex_refresh_outcomes` metadata and `codex_refresh_journal` entries no longer block refresh attempts. The legacy journal table remains part of database snapshots for compatibility with v17 backups; historical receipts can contain credentials, so protect existing database backups accordingly.
+Home stores pending and completed Codex rotations in `codex_refresh_journal`. Database backups must include this table. Requests on another Home node can recover a completed rotation from its receipt. During a rolling upgrade, route Codex refresh work to updated Home nodes because older refresh workers ignore the journal.
 
 ### GET `/oauth/auth-url`
 

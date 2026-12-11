@@ -8,8 +8,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
-	codexauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/codex"
+	codexauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 )
 
 func TestRefreshCodexSyncsPlanType(t *testing.T) {
@@ -26,12 +27,12 @@ func TestRefreshCodexSyncsPlanType(t *testing.T) {
 		{name: "plus to free", claims: `{"https://api.openai.com/auth":{"chatgpt_plan_type":"free"}}`, oldPlan: "plus", wantPlan: "free"},
 		{name: "trim plan", claims: `{"https://api.openai.com/auth":{"chatgpt_plan_type":" pro "}}`, oldPlan: "plus", wantPlan: "pro"},
 		{name: "initialize attributes", claims: `{"https://api.openai.com/auth":{"chatgpt_plan_type":"plus"}}`, nilAttributes: true, wantPlan: "plus"},
-		{name: "missing plan", claims: `{}`, oldPlan: "plus", wantPlan: "plus"},
-		{name: "empty plan", claims: `{"https://api.openai.com/auth":{"chatgpt_plan_type":""}}`, oldPlan: "plus", wantPlan: "plus"},
-		{name: "blank plan", claims: `{"https://api.openai.com/auth":{"chatgpt_plan_type":"  "}}`, oldPlan: "plus", wantPlan: "plus"},
-		{name: "invalid token", invalidToken: true, oldPlan: "plus", wantPlan: "plus"},
-		{name: "missing token", oldPlan: "plus", wantPlan: "plus"},
-		{name: "missing plan without attributes", claims: `{}`, nilAttributes: true},
+		{name: "missing plan", claims: `{}`, oldPlan: "plus", wantPlan: "free"},
+		{name: "empty plan", claims: `{"https://api.openai.com/auth":{"chatgpt_plan_type":""}}`, oldPlan: "plus", wantPlan: "free"},
+		{name: "blank plan", claims: `{"https://api.openai.com/auth":{"chatgpt_plan_type":"  "}}`, oldPlan: "plus", wantPlan: "free"},
+		{name: "invalid token", invalidToken: true, oldPlan: "plus", wantPlan: "free"},
+		{name: "missing token", oldPlan: "plus", wantPlan: "free"},
+		{name: "missing plan without attributes", claims: `{}`, nilAttributes: true, wantPlan: "free"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			idToken := ""
@@ -56,13 +57,13 @@ func TestRefreshCodexSyncsPlanType(t *testing.T) {
 			calls := 0
 			http.DefaultTransport = refreshTestRoundTripper(func(req *http.Request) (*http.Response, error) {
 				calls++
-				if req.Method != http.MethodPost || req.URL.String() != codexauth.TokenURL {
+				if req.Method != http.MethodPost || req.URL.String() != codexauth.CodexTokenEndpoint {
 					t.Fatalf("refresh request = %s %s", req.Method, req.URL)
 				}
 				if errParseForm := req.ParseForm(); errParseForm != nil {
 					t.Fatalf("parse refresh form: %v", errParseForm)
 				}
-				if req.Form.Get("grant_type") != "refresh_token" || req.Form.Get("refresh_token") != "old-refresh-token" {
+				if req.Form.Get("grant_type") != "refresh_token" || req.Form.Get("refresh_token") != t.Name() {
 					t.Fatal("unexpected refresh form")
 				}
 				return &http.Response{
@@ -77,7 +78,7 @@ func TestRefreshCodexSyncsPlanType(t *testing.T) {
 				Metadata: map[string]any{
 					"id_token":      "old-id-token",
 					"access_token":  "old-access-token",
-					"refresh_token": "old-refresh-token",
+					"refresh_token": t.Name(),
 				},
 			}
 			if !tc.nilAttributes {
@@ -103,5 +104,31 @@ func TestRefreshCodexSyncsPlanType(t *testing.T) {
 				t.Fatal("refreshed token metadata was not updated")
 			}
 		})
+	}
+}
+
+func TestCodexRefreshesOnlyDueSIWCThroughHostTransport(t *testing.T) {
+	now := time.Now().UTC()
+	fields := map[string]any{"access_token": "outer", "refresh_token": "outer-must-not-be-used", "expired": now.Add(8 * 24 * time.Hour).Format(time.RFC3339),
+		"siwc": map[string]any{"access_token": "inner", "refresh_token": t.Name(), "client_id": "issued", "expired": now.Add(-time.Minute).Format(time.RFC3339), "host_field": true}}
+	calls := 0
+	rt := refreshTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if err := req.ParseForm(); err != nil || req.Form.Get("refresh_token") != t.Name() || req.Form.Get("client_id") != "issued" {
+			t.Fatal("unexpected Codex partition or transport")
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Request: req, Body: io.NopCloser(strings.NewReader(`{"access_token":"inner-new","refresh_token":"inner-rotated","expires_in":3600}`))}, nil
+	})
+	out, err := refreshCredential(t.Context(), nil, &Auth{ID: t.Name(), Provider: "codex", Metadata: fields}, rt)
+	if err != nil || calls != 1 {
+		t.Fatalf("SIWC refresh: %v, calls=%d", err, calls)
+	}
+	inner := out.Metadata["siwc"].(map[string]any)
+	if out.Metadata["access_token"] != "outer" || inner["access_token"] != "inner-new" || inner["refresh_token"] != "inner-rotated" || inner["host_field"] != true {
+		t.Fatal("incorrect partition merge")
+	}
+	delete(fields, "refresh_token")
+	if !authSupportsBuiltInRefresh(out) {
+		t.Fatal("SIWC-only credential cannot be refreshed")
 	}
 }
