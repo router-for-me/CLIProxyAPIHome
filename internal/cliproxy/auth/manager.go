@@ -2273,39 +2273,14 @@ func (m *Manager) executionModelCandidates(auth *Auth, routeModel string) []stri
 
 // shouldRefresh reports whether should refresh.
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
-	// Resolve credential context before calling upstream OAuth services.
-	if authRefreshDisabled(a) || m.shouldSkipAntigravityTOSRefresh(a) {
+	if m.shouldSkipAntigravityTOSRefresh(a) {
 		return false
 	}
-	if !a.NextRefreshAfter.IsZero() && now.Before(a.NextRefreshAfter) {
-		return false
+	check := credentialRefreshCheck(a, now, refreshCheckInterval, m.RefreshPolicy(), false)
+	if check.EvaluateRuntime {
+		return a.Runtime.(RefreshEvaluator).ShouldRefresh(now, a)
 	}
-	if evaluator, ok := a.Runtime.(RefreshEvaluator); ok && evaluator != nil {
-		return evaluator.ShouldRefresh(now, a)
-	}
-	builtInRefresh := authSupportsBuiltInRefresh(a)
-	if builtInRefresh && accessTokenForFingerprint(a) == "" {
-		return true
-	}
-
-	lastRefresh := a.LastRefreshedAt
-	if lastRefresh.IsZero() {
-		if ts, ok := authLastRefreshTimestamp(a); ok {
-			lastRefresh = ts
-		}
-	}
-
-	expiry, hasExpiry := a.ExpirationTime()
-
-	if preferred := authPreferredInterval(a); preferred > 0 {
-		return sdk.TokenRefreshDue(now, lastRefresh, expiry, preferred, nil)
-	}
-	if builtInRefresh && (!hasExpiry || expiry.IsZero()) {
-		return false
-	}
-	provider := strings.ToLower(a.Provider)
-	lead := m.refreshPolicy().Lead(provider, ProviderRefreshLead(provider, a.Runtime))
-	return sdk.TokenRefreshDue(now, lastRefresh, expiry, 0, lead)
+	return !check.Next.IsZero() && !check.Next.After(now)
 }
 
 // ShouldRefreshCredential reports whether the credential is due for refresh.
@@ -2350,7 +2325,8 @@ func metaBoolValue(meta map[string]any, key string) bool {
 	}
 }
 
-func (m *Manager) refreshPolicy() sdk.RefreshPolicy {
+// RefreshPolicy returns the current credential policy for refresh workers and lease transactions.
+func (m *Manager) RefreshPolicy() sdk.RefreshPolicy {
 	if m != nil {
 		if cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config); cfg != nil {
 			return cfg.CredentialRefresh
@@ -2381,7 +2357,7 @@ func (m *Manager) shouldSkipAntigravityTOSRefresh(auth *Auth) bool {
 // ApplyRefreshFailureState backs off credential acquisition after a transient
 // refresh failure. A known-valid Antigravity access token remains dispatchable
 // outside the request safety window while Home retries the refresh.
-func ApplyRefreshFailureState(auth *Auth, errRefresh error, now time.Time) *Error {
+func ApplyRefreshFailureState(auth *Auth, errRefresh error, now time.Time, policies ...sdk.RefreshPolicy) *Error {
 	if auth == nil || errRefresh == nil {
 		return nil
 	}
@@ -2393,10 +2369,11 @@ func ApplyRefreshFailureState(auth *Auth, errRefresh error, now time.Time) *Erro
 
 	wasRefreshBlocked := RefreshBlocksDispatch(auth) && isRefreshAcquisitionState(auth)
 	retryAt := now.Add(refreshFailureBackoff)
-	safeAntigravityToken := antigravityTokenSafeForDispatch(auth, now)
+	policy := refreshFailurePolicy(policies)
+	safeAntigravityToken := antigravityTokenSafeForDispatch(auth, now, policy)
 	if safeAntigravityToken {
 		expiresAt, _ := auth.ExpirationTime()
-		if safetyDeadline := expiresAt.Add(-refreshFailureBackoff); safetyDeadline.Before(retryAt) {
+		if safetyDeadline := expiresAt.Add(-policy.AntigravityRequestWindow()); safetyDeadline.Before(retryAt) {
 			retryAt = safetyDeadline
 		}
 	}
@@ -2431,8 +2408,15 @@ func ApplyRefreshFailureState(auth *Auth, errRefresh error, now time.Time) *Erro
 	return refreshFailure
 }
 
-func antigravityTokenSafeForDispatch(auth *Auth, now time.Time) bool {
-	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") || accessTokenForFingerprint(auth) == "" {
+func refreshFailurePolicy(policies []sdk.RefreshPolicy) sdk.RefreshPolicy {
+	if len(policies) > 0 {
+		return policies[0]
+	}
+	return sdk.RefreshPolicy{}
+}
+
+func antigravityTokenSafeForDispatch(auth *Auth, now time.Time, policy sdk.RefreshPolicy) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 		return false
 	}
 	if isUnauthorizedAuthState(auth) {
@@ -2443,8 +2427,7 @@ func antigravityTokenSafeForDispatch(auth *Auth, now time.Time) bool {
 			return false
 		}
 	}
-	expiresAt, okExpiry := auth.ExpirationTime()
-	return okExpiry && expiresAt.After(now.Add(refreshFailureBackoff))
+	return policy.AntigravityRequestTokenReady(auth.policyCredential(), now)
 }
 
 func hasHigherPriorityExecutionError(auth *Auth, now time.Time) bool {
@@ -2842,12 +2825,12 @@ func AuthIsNewerThanObserved(auth *Auth, observedAccessTokenSHA256 string) bool 
 // CanUseObservedTokenAfterRefreshFailure reports whether a downstream caller
 // can safely keep using the exact Antigravity token it observed when refresh
 // fails. This compatibility path never accepts terminal or canceled refreshes.
-func CanUseObservedTokenAfterRefreshFailure(auth *Auth, observedAccessTokenSHA256 string, errRefresh error, now time.Time) bool {
+func CanUseObservedTokenAfterRefreshFailure(auth *Auth, observedAccessTokenSHA256 string, errRefresh error, now time.Time, policies ...sdk.RefreshPolicy) bool {
 	if authRefreshDisabled(auth) || errRefresh == nil ||
 		errors.Is(errRefresh, context.Canceled) || errors.Is(errRefresh, context.DeadlineExceeded) ||
 		isTerminalRefreshAuthError(errRefresh) ||
 		(auth.LastError != nil && isTerminalRefreshAuthError(auth.LastError)) ||
-		!antigravityTokenSafeForDispatch(auth, now) {
+		!antigravityTokenSafeForDispatch(auth, now, refreshFailurePolicy(policies)) {
 		return false
 	}
 	observedHash, okObserved := normalizeSHA256Hex(observedAccessTokenSHA256)
@@ -2931,164 +2914,6 @@ func (m *Manager) markRefreshPending(id string, now time.Time) bool {
 	m.auths[id] = auth
 	m.mu.Unlock()
 	return true
-}
-
-// authPreferredInterval handles an auth preferred interval.
-func authPreferredInterval(a *Auth) time.Duration {
-	if a == nil {
-		return 0
-	}
-	if d := durationFromMetadata(a.Metadata, "refresh_interval_seconds", "refreshIntervalSeconds", "refresh_interval", "refreshInterval"); d > 0 {
-		return d
-	}
-	if d := durationFromAttributes(a.Attributes, "refresh_interval_seconds", "refreshIntervalSeconds", "refresh_interval", "refreshInterval"); d > 0 {
-		return d
-	}
-	return 0
-}
-
-// durationFromMetadata derives duration from metadata.
-func durationFromMetadata(meta map[string]any, keys ...string) time.Duration {
-	if len(meta) == 0 {
-		return 0
-	}
-	for _, key := range keys {
-		if val, ok := meta[key]; ok {
-			if dur := parseDurationValue(val); dur > 0 {
-				return dur
-			}
-		}
-	}
-	return 0
-}
-
-// durationFromAttributes derives duration from attributes.
-func durationFromAttributes(attrs map[string]string, keys ...string) time.Duration {
-	if len(attrs) == 0 {
-		return 0
-	}
-	for _, key := range keys {
-		if val, ok := attrs[key]; ok {
-			if dur := parseDurationString(val); dur > 0 {
-				return dur
-			}
-		}
-	}
-	return 0
-}
-
-// parseDurationValue parses a duration value.
-func parseDurationValue(val any) time.Duration {
-	// Validate input data before converting it into runtime state.
-	switch v := val.(type) {
-	case time.Duration:
-		if v <= 0 {
-			return 0
-		}
-		return v
-	case int:
-		if v <= 0 {
-			return 0
-		}
-		return time.Duration(v) * time.Second
-	case int32:
-		if v <= 0 {
-			return 0
-		}
-		return time.Duration(v) * time.Second
-	case int64:
-		if v <= 0 {
-			return 0
-		}
-		return time.Duration(v) * time.Second
-	case uint:
-		if v == 0 {
-			return 0
-		}
-		return time.Duration(v) * time.Second
-	case uint32:
-		if v == 0 {
-			return 0
-		}
-		return time.Duration(v) * time.Second
-	case uint64:
-		if v == 0 {
-			return 0
-		}
-		return time.Duration(v) * time.Second
-	case float32:
-		if v <= 0 {
-			return 0
-		}
-		return time.Duration(float64(v) * float64(time.Second))
-	case float64:
-		if v <= 0 {
-			return 0
-		}
-		return time.Duration(v * float64(time.Second))
-	case json.Number:
-		if i, err := v.Int64(); err == nil {
-			if i <= 0 {
-				return 0
-			}
-			return time.Duration(i) * time.Second
-		}
-		if f, err := v.Float64(); err == nil && f > 0 {
-			return time.Duration(f * float64(time.Second))
-		}
-	case string:
-		return parseDurationString(v)
-	}
-	return 0
-}
-
-// parseDurationString parses a duration string.
-func parseDurationString(raw string) time.Duration {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0
-	}
-	if dur, err := time.ParseDuration(s); err == nil && dur > 0 {
-		return dur
-	}
-	if secs, err := strconv.ParseFloat(s, 64); err == nil && secs > 0 {
-		return time.Duration(secs * float64(time.Second))
-	}
-	return 0
-}
-
-// authLastRefreshTimestamp handles an auth last refresh timestamp.
-func authLastRefreshTimestamp(a *Auth) (time.Time, bool) {
-	if a == nil {
-		return time.Time{}, false
-	}
-	if a.Metadata != nil {
-		if ts, ok := lookupMetadataTime(a.Metadata, "last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt"); ok {
-			return ts, true
-		}
-	}
-	if a.Attributes != nil {
-		for _, key := range []string{"last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt"} {
-			if val := strings.TrimSpace(a.Attributes[key]); val != "" {
-				if ts, ok := parseTimeValue(val); ok {
-					return ts, true
-				}
-			}
-		}
-	}
-	return time.Time{}, false
-}
-
-// lookupMetadataTime handles a lookup metadata time.
-func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
-	for _, key := range keys {
-		if val, ok := meta[key]; ok {
-			if ts, ok1 := parseTimeValue(val); ok1 {
-				return ts, true
-			}
-		}
-	}
-	return time.Time{}, false
 }
 
 // queueRefreshReschedule queues a refresh reschedule.
@@ -3262,7 +3087,7 @@ func (m *Manager) RefreshNowObserved(ctx context.Context, authIndex, observedAcc
 		} else if isRefreshAcquisitionState(target) && target.LastError != nil {
 			errRefresh = cloneError(target.LastError)
 		}
-		if CanUseObservedTokenAfterRefreshFailure(target, observedAccessTokenSHA256, errRefresh, now) {
+		if CanUseObservedTokenAfterRefreshFailure(target, observedAccessTokenSHA256, errRefresh, now, m.RefreshPolicy()) {
 			return target.Clone(), nil
 		}
 		return nil, errRefresh
@@ -3285,7 +3110,7 @@ func (m *Manager) RefreshNowObserved(ctx context.Context, authIndex, observedAcc
 			return nil, errRefresh
 		}
 		snapshot := target.Clone()
-		refreshFailure := ApplyRefreshFailureState(snapshot, errRefresh, now)
+		refreshFailure := ApplyRefreshFailureState(snapshot, errRefresh, now, m.RefreshPolicy())
 		logCredentialRefreshFailure(ctx, snapshot, refreshFailure)
 		updatedPersisted, errUpdate := m.Update(ctx, snapshot)
 		if errUpdate != nil {
@@ -3304,7 +3129,7 @@ func (m *Manager) RefreshNowObserved(ctx context.Context, authIndex, observedAcc
 		if updatedPersisted.LastRefreshError != nil {
 			persistedFailure = cloneError(updatedPersisted.LastRefreshError)
 		}
-		if CanUseObservedTokenAfterRefreshFailure(updatedPersisted, observedAccessTokenSHA256, persistedFailure, now) {
+		if CanUseObservedTokenAfterRefreshFailure(updatedPersisted, observedAccessTokenSHA256, persistedFailure, now, m.RefreshPolicy()) {
 			return updatedPersisted, nil
 		}
 		return nil, cloneError(persistedFailure)
@@ -3329,7 +3154,7 @@ func (m *Manager) RefreshNowObserved(ctx context.Context, authIndex, observedAcc
 		if updatedPersisted.LastRefreshError != nil {
 			persistedFailure = cloneError(updatedPersisted.LastRefreshError)
 		}
-		if CanUseObservedTokenAfterRefreshFailure(updatedPersisted, observedAccessTokenSHA256, persistedFailure, now) {
+		if CanUseObservedTokenAfterRefreshFailure(updatedPersisted, observedAccessTokenSHA256, persistedFailure, now, m.RefreshPolicy()) {
 			return updatedPersisted, nil
 		}
 		return nil, cloneError(persistedFailure)
@@ -3402,7 +3227,7 @@ func (m *Manager) RefreshAuthCredential(ctx context.Context, target *Auth) (*Aut
 			return target.Clone(), errRefresh
 		}
 		snapshot := target.Clone()
-		refreshFailure := ApplyRefreshFailureState(snapshot, errRefresh, now)
+		refreshFailure := ApplyRefreshFailureState(snapshot, errRefresh, now, m.RefreshPolicy())
 		logCredentialRefreshFailure(ctx, snapshot, refreshFailure)
 		return snapshot, cloneError(refreshFailure)
 	}
