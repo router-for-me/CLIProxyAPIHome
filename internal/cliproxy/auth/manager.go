@@ -1600,13 +1600,11 @@ func classifyDispatchAvailability(auth *Auth, blockedModel string, blocked bool,
 // unqualified source key) so rebinding an alias never inherits another source's cooldown.
 // Returning the checked model lets diagnostics identify the state that blocks dispatch.
 func dispatchModelBlockStatus(auth *Auth, resolvedModel, routeModel string, now time.Time) (string, bool, blockReason, time.Time) {
-	blockedModel := publishedModelStateKey(auth, resolvedModel)
+	keys := credentialModelKeys(auth, resolvedModel, routeModel)
+	blockedModel := keys.Current
 	blocked, reason, next := isAuthBlockedForModel(auth, blockedModel, now)
-	if blocked || isPublishedSourceModelKey(auth, resolvedModel) {
-		return blockedModel, blocked, reason, next
-	}
-	if resolvedModel != canonicalModelKey(routeModel) {
-		blockedModel = routeModel
+	if !blocked && keys.RouteFallback != "" {
+		blockedModel = keys.RouteFallback
 		blocked, reason, next = isAuthBlockedForModel(auth, blockedModel, now)
 	}
 	return blockedModel, blocked, reason, next

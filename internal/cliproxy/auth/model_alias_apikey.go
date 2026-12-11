@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
@@ -115,25 +117,11 @@ func isCopilotAuth(auth *Auth) bool {
 }
 
 func usesPublishedModelRoutes(auth *Auth) bool {
-	if auth == nil {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
-	case "copilot", "devin":
-		return true
-	default:
-		return false
-	}
+	return auth != nil && sdk.UsesPublishedCredentialModels(auth.Provider)
 }
 
 func publishedSourceModelID(sourceID, metadataID string, legacyCopilot bool) string {
-	// Older Copilot registrations stored the source in the metadata field.
-	if sourceID == "" && legacyCopilot {
-		if metadataID = strings.TrimSpace(metadataID); metadataID != "" {
-			return "copilot/" + strings.TrimPrefix(metadataID, "copilot/")
-		}
-	}
-	return strings.TrimSpace(sourceID)
+	return sdk.PublishedCredentialSource(sourceID, metadataID, legacyCopilot)
 }
 
 func publishedModelRouteForAuth(reg *registry.ModelRegistry, auth *Auth, routeModel string) (*registry.ModelInfo, suffixResult) {
@@ -147,127 +135,41 @@ func publishedModelRouteForAuth(reg *registry.ModelRegistry, auth *Auth, routeMo
 	return route, suffix
 }
 
-func isPublishedSourceModelKey(auth *Auth, resolvedModel string) bool {
-	if !usesPublishedModelRoutes(auth) {
-		return false
+func modelQuotaResetAt(s *ModelState) *time.Time { return &s.QuotaResetAt }
+func credentialModelKeys(auth *Auth, model, route string) sdk.CredentialModelKeys {
+	if auth == nil {
+		return sdk.ResolveCredentialModelKeys("", model, route, nil, sdkModelState)
 	}
-	prefix := strings.ToLower(strings.TrimSpace(auth.Provider)) + "/"
-	return strings.HasPrefix(canonicalModelKey(resolvedModel), prefix)
+	return sdk.ResolveCredentialModelKeys(auth.Provider, model, route, auth.ModelStates, sdkModelState)
 }
-
-func publishedNativeSourceModelKey(auth *Auth, model string) (string, bool) {
-	if !isPublishedSourceModelKey(auth, model) {
-		return "", false
-	}
-	canonical := canonicalModelKey(model)
-	prefix := strings.ToLower(strings.TrimSpace(auth.Provider)) + "/"
-	native, qualified := strings.CutPrefix(canonical, prefix)
-	if !qualified || native == "" {
-		return "", false
-	}
-	return native, true
+func isPublishedSourceModelKey(auth *Auth, model string) bool {
+	return credentialModelKeys(auth, model, "").Legacy != ""
 }
-
-// existingModelStateKey matches the SDK's case-insensitive cooldown lookup.
-// Keep the stored spelling so observation fences and cooldowns share one key
-// without changing public route names.
-func existingModelStateKey(auth *Auth, model string) string {
-	if auth != nil && auth.ModelStates[model] == nil {
-		for stateModel, state := range auth.ModelStates {
-			if state != nil && strings.EqualFold(canonicalModelKey(stateModel), canonicalModelKey(model)) {
-				return stateModel
-			}
-		}
-	}
-	return model
-}
-
-// publishedModelStateKey returns the active ModelStates key for a published
-// source model, falling back to an unqualified legacy key when newer or
-// alone. Unqualified public aliases must never be matched here.
 func publishedModelStateKey(auth *Auth, model string) string {
-	model = existingModelStateKey(auth, model)
-	native, ok := publishedNativeSourceModelKey(auth, model)
-	if !ok {
-		return model
-	}
-	native = existingModelStateKey(auth, native)
-	canonical := existingModelStateKey(auth, canonicalModelKey(model))
-	legacy := auth.ModelStates[native]
-	if legacy == nil {
-		return model
-	}
-	current := auth.ModelStates[canonical]
-	if current == nil {
-		return native
-	}
-	if !legacy.LastObservedAt.IsZero() && !current.LastObservedAt.IsZero() {
-		if legacy.LastObservedAt.After(current.LastObservedAt) {
-			return native
-		}
-	} else if legacy.UpdatedAt.After(current.UpdatedAt) {
-		return native
-	}
-	return model
+	return credentialModelKeys(auth, model, "").Current
 }
 
-// migratePublishedModelState consolidates a legacy unqualified source state
-// into its canonical provider-qualified source key before applying feedback.
-// The caller must own the auth snapshot or hold the manager's write lock.
 func migratePublishedModelState(auth *Auth, model string) bool {
-	native, ok := publishedNativeSourceModelKey(auth, model)
-	if !ok {
+	if auth == nil {
 		return false
 	}
-	native = existingModelStateKey(auth, native)
-	canonical := existingModelStateKey(auth, canonicalModelKey(model))
-	if _, exists := auth.ModelStates[native]; !exists {
-		return false
-	}
-	if publishedModelStateKey(auth, canonical) == native {
-		if auth.ModelStates == nil {
-			auth.ModelStates = make(map[string]*ModelState)
-		}
-		auth.ModelStates[canonical] = auth.ModelStates[native]
-	}
-	delete(auth.ModelStates, native)
-	return true
+	var changed bool
+	auth.CredentialCooldowns, changed = sdk.ConsolidateCredentialModelState(credentialModelKeys(auth, model, ""), auth.ModelStates, auth.CredentialCooldowns, modelQuotaResetAt)
+	return changed
 }
 
 // publishedResultModelKey normalizes bare native execution models reported by
 // older nodes to the published canonical source key when known from the
 // credential's published routes or existing canonical state.
 func publishedResultModelKey(reg *registry.ModelRegistry, auth *Auth, model string) string {
-	canonical := canonicalModelKey(model)
-	if canonical == "" || !usesPublishedModelRoutes(auth) {
-		return canonical
+	if !usesPublishedModelRoutes(auth) {
+		return canonicalModelKey(model)
 	}
-	prefix := strings.ToLower(strings.TrimSpace(auth.Provider)) + "/"
-	if strings.HasPrefix(canonical, prefix) {
-		return canonical
-	}
+	var routes []*registry.ModelInfo
 	if reg != nil && auth.ID != "" {
-		legacyCopilot := isCopilotAuth(auth)
-		for _, info := range reg.GetModelsForClient(auth.ID) {
-			if info == nil {
-				continue
-			}
-			sourceID := canonicalModelKey(publishedSourceModelID(info.SourceModelID, info.MetadataModelID, legacyCopilot))
-			if sourceID == "" {
-				continue
-			}
-			if native, qualified := strings.CutPrefix(sourceID, prefix); qualified && native == canonical {
-				return sourceID
-			}
-			if info.SourceModelID != "" && canonicalModelKey(info.MetadataModelID) == canonical {
-				return sourceID
-			}
-		}
+		routes = reg.GetModelsForClient(auth.ID)
 	}
-	if auth.ModelStates[prefix+canonical] != nil {
-		return prefix + canonical
-	}
-	return canonical
+	return sdk.PublishedFeedbackModel(auth.Provider, model, auth.ModelStates, routes, func(info *registry.ModelInfo) (string, string) { return info.SourceModelID, info.MetadataModelID })
 }
 
 // resolveDispatchModel resolves the auth-specific upstream model used for execution and runtime state.

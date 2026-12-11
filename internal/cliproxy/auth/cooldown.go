@@ -121,18 +121,7 @@ func (m *Manager) ClearQuotaCooldown(ctx context.Context, credentialID, model st
 				resolvedModel = resolved.Key
 			}
 			result.Model = resolvedModel
-			modelKeys = append(modelKeys, resolvedModel)
-			if native, ok := publishedNativeSourceModelKey(auth, resolvedModel); ok {
-				modelKeys = append(modelKeys, native)
-			}
-			if requestedModel != resolvedModel && !isPublishedSourceModelKey(auth, resolvedModel) {
-				// Clear the pre-upstream-key route state too so rolling upgrades do
-				// not leave non-published routes blocked by their compatibility fallback.
-				modelKeys = append(modelKeys, requestedModel)
-			}
-		}
-		for i, modelKey := range modelKeys {
-			modelKeys[i] = existingModelStateKey(auth, modelKey)
+			modelKeys = credentialModelKeys(auth, resolvedModel, requestedModel).ResetKeys()
 		}
 		transition = clearQuotaCooldownState(auth, modelKeys, now, false)
 		if requestedModel == "" && transition.changed() {
