@@ -10,7 +10,7 @@ import (
 )
 
 func TestLegacySessionParent(t *testing.T) {
-	for _, header := range []string{"Session-Id", "X-Conversation-Id", "X-Thread-Id"} {
+	for _, header := range []string{"Session-Id", "Session_id", "Thread-Id", "Thread_id", "X-Conversation-Id", "X-Thread-Id"} {
 		t.Run(header, func(t *testing.T) {
 			ctx := t.Context()
 			s := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &FillFirstSelector{}})
@@ -32,6 +32,9 @@ func TestLegacySessionParent(t *testing.T) {
 func TestLegacySessionParentPrecedence(t *testing.T) {
 	for _, tc := range []struct{ header, parentHeader, prefix string }{
 		{"Session-Id", "X-Codex-Parent-Thread-Id", "codex:"},
+		{"Session_id", "X-Codex-Parent-Thread-Id", "codex:"},
+		{"Thread-Id", "X-Codex-Parent-Thread-Id", "codex:"},
+		{"Thread_id", "X-Codex-Parent-Thread-Id", "codex:"},
 		{"X-Conversation-Id", "X-Parent-Conversation-Id", "conv:"},
 		{"X-Thread-Id", "X-Parent-Thread-Id", "thread:"},
 	} {
@@ -115,7 +118,7 @@ func TestCarryLocalForbiddenCooldownsRespectsSharedState(t *testing.T) {
 			persisted := &Auth{ID: local.ID, Provider: local.Provider, Status: StatusActive, CredentialIdentityVersion: 1}
 			tc.prepare(persisted)
 			before := persisted.Clone()
-			if got := m.carryLocalForbiddenCooldowns(persisted, local, now, false); got != tc.carry {
+			if got := m.carryLocalIndependentCooldowns(persisted, local, now, false); got != tc.carry {
 				t.Fatalf("carried local failure = %t, want %t", got, tc.carry)
 			}
 			if tc.carry {

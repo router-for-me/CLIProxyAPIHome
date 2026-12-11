@@ -132,6 +132,9 @@ func (m *Manager) ClearQuotaCooldown(ctx context.Context, credentialID, model st
 				modelKeys = append(modelKeys, requestedModel)
 			}
 		}
+		for i, modelKey := range modelKeys {
+			modelKeys[i] = existingModelStateKey(auth, modelKey)
+		}
 		released := false
 		if auth.Quota.Reason == "credential_quota" {
 			if requestedModel != "" && auth.Quota.NextRecoverAt.After(now) {
@@ -874,8 +877,13 @@ func MergePersistedModelState(persistedState, localState *ModelState) *ModelStat
 
 func mergePersistedQuotaIntoLocalState(persistedState, localState *ModelState) *ModelState {
 	merged := localState.Clone()
-	merged.Quota = persistedState.Quota
 	merged.QuotaResetAt = persistedState.QuotaResetAt
+	if persistedState.Quota.Exceeded && persistedState.Quota.Reason == "credential_quota" {
+		// The credential header owns account quota. Folding its window into
+		// this model would lose the independent expiry on the next reset.
+		return merged
+	}
+	merged.Quota = persistedState.Quota
 	if !persistedState.Quota.Exceeded {
 		return merged
 	}

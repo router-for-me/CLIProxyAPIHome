@@ -33,6 +33,74 @@ func TestPreferredRefreshIntervalSkipsProviderLookup(t *testing.T) {
 	}
 }
 
+func TestReviewLazyRefreshFailureHasRecoveryPath(t *testing.T) {
+	now := time.Now().UTC()
+	failedAt := now.Add(-time.Hour)
+	a := newHomeTestAntigravityAuthForTOSSkip(t.Name(), failedAt)
+	var cfg internalconfig.Config
+	if errUnmarshal := yaml.Unmarshal([]byte("config-version: 8\noauth:\n  providers:\n    antigravity:\n      refresh-mode: lazy\n"), &cfg); errUnmarshal != nil {
+		t.Fatal(errUnmarshal)
+	}
+	manager := NewManager(nil, nil, nil)
+	t.Cleanup(manager.Shutdown)
+	manager.SetConfig(&cfg)
+	if _, scheduled := manager.nextRefreshCheckAt(now, a, time.Minute); scheduled {
+		t.Fatal("lazy mode scheduled routine refresh for an expired token")
+	}
+
+	ApplyRefreshFailureState(a, errors.New("temporary token endpoint outage"), failedAt)
+	due := a.NextRefreshAfter
+	if !RefreshBlocksDispatch(a) || !manager.ShouldRefreshCredential(a, now) {
+		t.Fatal("fixture must be refresh-blocked and due after backoff")
+	}
+	beforeDue := due.Add(-time.Nanosecond)
+	if next, scheduled := manager.nextRefreshCheckAt(beforeDue, a, time.Minute); !scheduled || !next.Equal(due) {
+		t.Fatalf("failed lazy refresh schedule = (%v, %t), want backoff deadline %v", next, scheduled, due)
+	}
+	if manager.ShouldRefreshCredential(a, beforeDue) {
+		t.Fatal("lazy recovery bypassed refresh backoff")
+	}
+	if next, scheduled := manager.nextRefreshCheckAt(due, a, time.Minute); !scheduled || !next.Equal(due) {
+		t.Fatalf("failed lazy refresh has no recovery at backoff expiry: (%v, %t)", next, scheduled)
+	}
+	if _, errRegister := manager.Register(WithSkipPersist(t.Context()), a); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	calls := 0
+	manager.SetAutoRefreshHandler(func(ctx context.Context, selected *Auth) error {
+		calls++
+		selected.Metadata["access_token"] = "refreshed-access-token"
+		selected.Metadata["expired"] = now.Add(time.Hour).Format(time.RFC3339Nano)
+		ApplyRefreshSuccessState(selected, now)
+		_, errUpdate := manager.Update(ctx, selected)
+		return errUpdate
+	})
+	loop := newAuthAutoRefreshLoop(manager, time.Minute, 1)
+	loop.rebuild(failedAt)
+	loop.handleDue(t.Context(), beforeDue)
+	if len(loop.jobs) != 0 {
+		t.Fatal("refresh was enqueued before backoff expiry")
+	}
+	loop.handleDue(t.Context(), due)
+	select {
+	case authID := <-loop.jobs:
+		resolved := manager.refreshAuth(t.Context(), authID)
+		loop.rescheduleAfterRefresh(now, authID, resolved)
+	default:
+		t.Fatal("refresh was not enqueued after backoff expiry")
+	}
+	if calls != 1 {
+		t.Fatalf("recovery refresh calls = %d, want 1", calls)
+	}
+	recovered, ok := manager.GetByID(a.ID)
+	if !ok || RefreshBlocksDispatch(recovered) || recovered.LastRefreshError != nil {
+		t.Fatal("successful retry did not clear the refresh block")
+	}
+	if _, scheduled := manager.nextRefreshCheckAt(now, recovered, time.Minute); scheduled || len(loop.index) != 0 {
+		t.Fatal("successful recovery enabled routine proactive refresh in lazy mode")
+	}
+}
+
 func TestAntigravityRefreshModeAndLeadFromSDK(t *testing.T) {
 	expiry := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 	now := expiry.Add(-15 * time.Minute)

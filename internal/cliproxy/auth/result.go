@@ -188,7 +188,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 			baseVersion := persisted.StateVersion
 			carriedLocalFailures := false
 			if !result.RequestScoped() && !m.resultObservationStale(persisted, result, effectiveResultModel) {
-				carriedLocalFailures = m.carryLocalForbiddenCooldowns(persisted, localAccountTransition, now, effectiveDisableCooling)
+				carriedLocalFailures = m.carryLocalIndependentCooldowns(persisted, localAccountTransition, now, effectiveDisableCooling)
 			}
 			transition = m.applyResultTransition(persisted, result, effectiveResultModel, now, effectiveDisableCooling)
 			after := availabilityFingerprint(persisted, effectiveResultModel)
@@ -295,11 +295,11 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 	return transition
 }
 
-// carryLocalForbiddenCooldowns transfers active, locally accumulated model 403s
-// before an account transition wraps them. Restore the original SDK snapshots
-// without reclassifying a failure or recalculating its deadline/backoff. The
-// failure timestamp, not a later diagnostic observation, controls precedence.
-func (m *Manager) carryLocalForbiddenCooldowns(persisted, local *Auth, now time.Time, disableCooling bool) bool {
+// carryLocalIndependentCooldowns transfers active, locally accumulated non-quota
+// model cooldowns before an account transition wraps them. Restore the original
+// SDK snapshots without reclassifying a failure or recalculating its deadline or
+// backoff. The failure timestamp, not a diagnostic observation, controls precedence.
+func (m *Manager) carryLocalIndependentCooldowns(persisted, local *Auth, now time.Time, disableCooling bool) bool {
 	if local == nil || local.ID != persisted.ID || persisted.Disabled || persisted.Status == StatusDisabled ||
 		(local.CredentialIdentityVersion != 0 && persisted.CredentialIdentityVersion != 0 &&
 			local.CredentialIdentityVersion != persisted.CredentialIdentityVersion) {
@@ -324,18 +324,12 @@ func (m *Manager) carryLocalForbiddenCooldowns(persisted, local *Auth, now time.
 	}
 	changed := false
 	for _, record := range sdk.CredentialCooldowns(localView, now, disableCooling) {
-		if record.Model == "" || record.LastError == nil || record.LastError.HTTPStatus != http.StatusForbidden || record.UpdatedAt.IsZero() {
+		if record.Model == "" || record.UpdatedAt.IsZero() {
 			continue
 		}
-		source := local.ModelStates[publishedModelStateKey(local, record.Model)]
-		model := publishedModelStateKey(persisted, record.Model)
-		observation := Result{ObservedAt: record.UpdatedAt, Error: homeError(record.LastError, nil)}
-		if (disableCooling && !isForceCooldownResultError(observation.Error)) || m.resultObservationStale(persisted, observation, model) {
-			continue
-		}
-		if record.Quota.Reason == "quota" {
-			// The shared snapshot owns every 429 layer. A newer 403 timestamp
-			// does not prove that a local quota survived a remote reset.
+		if record.Quota.Reason == "quota" || record.Quota.Reason == "credential_quota" || record.QuotaForceCooldownUntil.After(now) {
+			// The shared snapshot owns every 429 layer. A newer independent
+			// failure does not prove that a local quota survived a remote reset.
 			if record.ForceCooldownUntil.Equal(record.QuotaForceCooldownUntil) {
 				record.ForceCooldownUntil = time.Time{}
 			}
@@ -348,6 +342,13 @@ func (m *Manager) carryLocalForbiddenCooldowns(persisted, local *Auth, now time.
 				continue
 			}
 		}
+		source := local.ModelStates[publishedModelStateKey(local, record.Model)]
+		model := publishedModelStateKey(persisted, record.Model)
+		// Order the independent layer, not a quota diagnostic which may mask it.
+		observation := Result{ObservedAt: record.UpdatedAt}
+		if (disableCooling && !record.ForceCooldownUntil.After(now)) || m.resultObservationStale(persisted, observation, model) {
+			continue
+		}
 		record.Model = model
 		view := sdkSchedulingAuth(persisted, now, disableCooling)
 		sdk.RestoreCredentialCooldowns(view, []sdk.CooldownStateRecord{record}, now, disableCooling)
@@ -355,6 +356,9 @@ func (m *Manager) carryLocalForbiddenCooldowns(persisted, local *Auth, now time.
 		copySDKModelAvailability(persisted, view)
 		persisted.CredentialCooldowns = sdk.CredentialCooldowns(view, now, disableCooling)
 		state := persisted.ModelStates[model]
+		if state != nil {
+			state.UpdatedAt = record.UpdatedAt
+		}
 		markModelObserved(state, observation)
 		if source != nil {
 			markModelObserved(state, Result{ObservedAt: source.LastObservedAt})

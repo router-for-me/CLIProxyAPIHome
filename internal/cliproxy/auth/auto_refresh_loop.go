@@ -461,7 +461,8 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 // nextRefreshCheckAt applies manager-level refresh policy before generic expiry scheduling.
 func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
 	policy := m.refreshPolicy()
-	if auth == nil || !policy.Background(auth.Provider) || m.shouldSkipAntigravityTOSRefresh(auth) {
+	// Lazy mode skips proactive refresh, not retries for refresh-blocked tokens.
+	if auth == nil || (!policy.Background(auth.Provider) && !RefreshBlocksDispatch(auth)) || m.shouldSkipAntigravityTOSRefresh(auth) {
 		return time.Time{}, false
 	}
 	return nextRefreshWithPolicy(now, auth, interval, policy)

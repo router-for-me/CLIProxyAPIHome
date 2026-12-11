@@ -938,6 +938,9 @@ func extractSessionIDs(headers http.Header, payload []byte, metadata map[string]
 		// without replacing an explicit parent already selected by the SDK.
 		for _, candidate := range []struct{ header, prefix string }{
 			{"Session-Id", "codex:"},
+			{"Session_id", "codex:"},
+			{"Thread-Id", "codex:"},
+			{"Thread_id", "codex:"},
 			{"X-Conversation-Id", "conv:"},
 			{"X-Thread-Id", "thread:"},
 		} {
