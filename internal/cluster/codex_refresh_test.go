@@ -52,9 +52,10 @@ func TestCodexRefreshPersistsPlanTypeAndReloadsModels(t *testing.T) {
 		Status:     coreauth.StatusActive,
 		Attributes: map[string]string{"plan_type": "free", "note": "keep"},
 		Metadata: map[string]any{
-			"id_token":      "old-id-token",
-			"access_token":  "old-access-token",
-			"refresh_token": "old-refresh-token",
+			"id_token":          "old-id-token",
+			"access_token":      "old-access-token",
+			"refresh_token":     "old-refresh-token",
+			"decisions_enabled": true,
 		},
 	}
 	record, errUpsert := repo.UpsertAuth(ctx, auth, "register")
@@ -97,6 +98,9 @@ func TestCodexRefreshPersistsPlanTypeAndReloadsModels(t *testing.T) {
 	}
 	if persisted.Metadata["id_token"] != idToken || refreshedRecord.Version <= record.Version {
 		t.Fatal("refreshed token and revision were not persisted")
+	}
+	if persisted.Metadata["decisions_enabled"] != true {
+		t.Fatal("refresh did not preserve the Decisions opt-in")
 	}
 	inMemory, ok := runtime.CoreManager().GetByID(authID)
 	if !ok || inMemory.Attributes["plan_type"] != "plus" {

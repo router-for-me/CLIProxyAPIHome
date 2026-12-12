@@ -532,6 +532,10 @@ func (r *Repository) ListAuthIndex(ctx context.Context) ([]AuthIndex, error) {
 	out := make([]AuthIndex, 0, len(records))
 	for i, record := range records {
 		auth := auths[i]
+		attrs := auth.Attributes
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+			attrs = authIndexAttributes(auth)
+		}
 		out = append(out, AuthIndex{
 			UUID:           record.UUID,
 			Version:        record.Version,
@@ -550,7 +554,7 @@ func (r *Repository) ListAuthIndex(ctx context.Context) ([]AuthIndex, error) {
 			BaseURL:        record.BaseURL,
 			ProxyURL:       strings.TrimSpace(auth.ProxyURL),
 			ModelsHash:     record.ModelsHash,
-			Attributes:     auth.Attributes,
+			Attributes:     attrs,
 			ModelMetadata:  modelMetadataFromAuth(auth),
 			DisableCooling: cloneOptionalBool(auth.DisableCoolingOverride()),
 
