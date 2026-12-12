@@ -377,6 +377,12 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 		case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 			if disableCooling {
 				state.NextRetryAfter = time.Time{}
+			} else if result.RetryAfter != nil && *result.RetryAfter > 0 {
+				delay := *result.RetryAfter
+				if delay > providerQuotaHintMaxHorizon {
+					delay = providerQuotaHintMaxHorizon
+				}
+				state.NextRetryAfter = now.Add(delay)
 			} else {
 				state.NextRetryAfter = now.Add(time.Minute)
 			}
@@ -1297,12 +1303,31 @@ func matchRequestScopedErrorActionForResult(auth *Auth, err *Error, cfg *config.
 	return "", false
 }
 
+func isTransientRetryHintStatus(statusCode int) bool {
+	switch statusCode {
+	case http.StatusRequestTimeout,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
 func parseUsageRetryHints(provider, body string, statusCode int) (*time.Duration, *time.Time) {
-	if statusCode != http.StatusTooManyRequests || !gjson.Valid(body) {
+	if !gjson.Valid(body) {
+		return nil, nil
+	}
+	if statusCode != http.StatusTooManyRequests && !isTransientRetryHintStatus(statusCode) {
 		return nil, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "antigravity":
+		if statusCode != http.StatusTooManyRequests {
+			return nil, nil
+		}
 		details := gjson.Get(body, "error.details")
 		if !details.Exists() || !details.IsArray() {
 			return nil, nil
@@ -1331,23 +1356,89 @@ func parseUsageRetryHints(provider, body string, statusCode int) (*time.Duration
 		}
 		return retryAfter, resetAt
 	case "codex":
-		if strings.TrimSpace(gjson.Get(body, "error.type").String()) != "usage_limit_reached" {
-			return nil, nil
+		if statusCode == http.StatusTooManyRequests && strings.TrimSpace(gjson.Get(body, "error.type").String()) == "usage_limit_reached" {
+			var resetAt *time.Time
+			if seconds, ok := parseUsageHintSeconds(gjson.Get(body, "error.resets_at")); ok {
+				parsedResetAt := time.Unix(seconds, 0).UTC()
+				resetAt = &parsedResetAt
+			}
+			var retryAfter *time.Duration
+			if seconds, ok := parseUsageHintSeconds(gjson.Get(body, "error.resets_in_seconds")); ok {
+				duration := time.Duration(seconds) * time.Second
+				retryAfter = &duration
+			}
+			if retryAfter != nil || resetAt != nil {
+				return retryAfter, resetAt
+			}
 		}
-		var resetAt *time.Time
-		if seconds, ok := parseUsageHintSeconds(gjson.Get(body, "error.resets_at")); ok {
-			parsedResetAt := time.Unix(seconds, 0).UTC()
-			resetAt = &parsedResetAt
+		if retryAfter := parseCodexNestedRetryAfter(body, time.Now()); retryAfter != nil {
+			return retryAfter, nil
 		}
-		var retryAfter *time.Duration
-		if seconds, ok := parseUsageHintSeconds(gjson.Get(body, "error.resets_in_seconds")); ok {
-			duration := time.Duration(seconds) * time.Second
-			retryAfter = &duration
-		}
-		return retryAfter, resetAt
+		return nil, nil
 	default:
 		return nil, nil
 	}
+}
+
+func parseCodexNestedRetryAfter(body string, now time.Time) *time.Duration {
+	if !gjson.Valid(body) {
+		return nil
+	}
+	headers := make(http.Header)
+	seen := make(map[string]struct{})
+	for _, path := range []string{"headers", "body.headers", "error.headers", "body.error.headers", "response.error.headers"} {
+		node := gjson.Get(body, path)
+		if !node.Exists() || !node.IsObject() {
+			continue
+		}
+		node.ForEach(func(key, value gjson.Result) bool {
+			name := strings.TrimSpace(key.String())
+			if name == "" {
+				return true
+			}
+			canonical := http.CanonicalHeaderKey(name)
+			if _, exists := seen[canonical]; exists {
+				return true
+			}
+			seen[canonical] = struct{}{}
+			switch value.Type {
+			case gjson.String:
+				if v := strings.TrimSpace(value.String()); v != "" {
+					headers.Set(name, v)
+				}
+			case gjson.Number:
+				if v := strings.TrimSpace(value.Raw); v != "" {
+					headers.Set(name, v)
+				}
+			}
+			return true
+		})
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	if rawMS := strings.TrimSpace(headers.Get("Retry-After-Ms")); rawMS != "" {
+		if ms, err := strconv.ParseFloat(rawMS, 64); err == nil && ms > 0 {
+			delay := time.Duration(ms * float64(time.Millisecond))
+			if delay > 0 {
+				return &delay
+			}
+		}
+	}
+	if raw := strings.TrimSpace(headers.Get("Retry-After")); raw != "" {
+		if secs, err := strconv.ParseFloat(raw, 64); err == nil && secs > 0 {
+			delay := time.Duration(secs * float64(time.Second))
+			if delay > 0 {
+				return &delay
+			}
+		}
+		if retryTime, err := http.ParseTime(raw); err == nil {
+			if delay := retryTime.Sub(now); delay > 0 {
+				return &delay
+			}
+		}
+	}
+	return nil
 }
 
 func parseUsageHintSeconds(value gjson.Result) (int64, bool) {
