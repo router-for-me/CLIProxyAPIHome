@@ -183,7 +183,7 @@ func pluginAuthRegistrationStillCurrent(current, expected *homeauth.Auth) bool {
 		maps.Equal(current.Attributes, expected.Attributes)
 }
 
-func (r *Runtime) tryRegisterPluginModelsForAuth(auth *homeauth.Auth, provider string, excluded []string, result sdkpluginhost.AuthModelResult, expectedEpoch uint64) bool {
+func (r *Runtime) tryRegisterPluginModelsForAuth(auth, discovery *homeauth.Auth, provider string, excluded []string, result sdkpluginhost.AuthModelResult, expectedEpoch uint64) bool {
 	if !result.Handled {
 		return false
 	}
@@ -197,7 +197,7 @@ func (r *Runtime) tryRegisterPluginModelsForAuth(auth *homeauth.Auth, provider s
 		update := pluginAuthToHomeAuth(result.Auth)
 		if r.coreManager != nil {
 			var committed bool
-			activeAuth, committed = r.applyPluginModelAuthUpdateFenced(auth, update, expectedEpoch)
+			activeAuth, committed = r.applyPluginModelAuthUpdateFenced(auth, discovery, update, expectedEpoch)
 			if !committed {
 				return true
 			}
@@ -269,9 +269,12 @@ func (r *Runtime) registerPluginResolvedModelsForAuthFenced(a *homeauth.Auth, pr
 	}
 }
 
-func (r *Runtime) applyPluginModelAuthUpdateFenced(auth, update *homeauth.Auth, expectedEpoch uint64) (*homeauth.Auth, bool) {
+func (r *Runtime) applyPluginModelAuthUpdateFenced(auth, discovery, update *homeauth.Auth, expectedEpoch uint64) (*homeauth.Auth, bool) {
 	if r == nil || r.coreManager == nil || auth == nil || update == nil {
 		return auth, true
+	}
+	if discovery != nil && discovery != auth {
+		return r.applyProjectedPluginAuthUpdate(context.Background(), auth, discovery, update, expectedEpoch)
 	}
 	superseded := false
 	updated, changed, errUpdate := r.coreManager.MutateByID(context.Background(), auth.ID, func(current *homeauth.Auth) (bool, error) {
@@ -279,51 +282,7 @@ func (r *Runtime) applyPluginModelAuthUpdateFenced(auth, update *homeauth.Auth, 
 			superseded = true
 			return false, nil
 		}
-		if strings.TrimSpace(update.Provider) != "" {
-			current.Provider = update.Provider
-		}
-		if strings.TrimSpace(update.FileName) != "" {
-			current.FileName = update.FileName
-		}
-		if strings.TrimSpace(update.Label) != "" {
-			current.Label = update.Label
-		}
-		if update.Prefix != "" {
-			current.Prefix = update.Prefix
-		}
-		if update.ProxyURL != "" {
-			current.ProxyURL = update.ProxyURL
-		}
-		if update.Status != "" {
-			current.Status = update.Status
-		}
-		if update.StatusMessage != "" {
-			current.StatusMessage = update.StatusMessage
-		}
-		current.Disabled = update.Disabled
-		if current.Disabled {
-			current.Status = homeauth.StatusDisabled
-		}
-		current.Unavailable = update.Unavailable
-		if !update.NextRefreshAfter.IsZero() {
-			current.NextRefreshAfter = update.NextRefreshAfter
-		}
-		if len(update.Metadata) > 0 {
-			if current.Metadata == nil {
-				current.Metadata = make(map[string]any, len(update.Metadata))
-			}
-			for key, value := range update.Metadata {
-				current.Metadata[key] = value
-			}
-		}
-		if len(update.Attributes) > 0 {
-			if current.Attributes == nil {
-				current.Attributes = make(map[string]string, len(update.Attributes))
-			}
-			for key, value := range update.Attributes {
-				current.Attributes[key] = value
-			}
-		}
+		mergePluginAuthUpdate(current, update)
 		return true, nil
 	})
 	if superseded {
@@ -340,6 +299,55 @@ func (r *Runtime) applyPluginModelAuthUpdateFenced(auth, update *homeauth.Auth, 
 		return updated, true
 	}
 	return auth, true
+}
+
+// mergePluginAuthUpdate applies the fields a plugin auth update may change.
+func mergePluginAuthUpdate(current, update *homeauth.Auth) {
+	if strings.TrimSpace(update.Provider) != "" {
+		current.Provider = update.Provider
+	}
+	if strings.TrimSpace(update.FileName) != "" {
+		current.FileName = update.FileName
+	}
+	if strings.TrimSpace(update.Label) != "" {
+		current.Label = update.Label
+	}
+	if update.Prefix != "" {
+		current.Prefix = update.Prefix
+	}
+	if update.ProxyURL != "" {
+		current.ProxyURL = update.ProxyURL
+	}
+	if update.Status != "" {
+		current.Status = update.Status
+	}
+	if update.StatusMessage != "" {
+		current.StatusMessage = update.StatusMessage
+	}
+	current.Disabled = update.Disabled
+	if current.Disabled {
+		current.Status = homeauth.StatusDisabled
+	}
+	current.Unavailable = update.Unavailable
+	if !update.NextRefreshAfter.IsZero() {
+		current.NextRefreshAfter = update.NextRefreshAfter
+	}
+	if len(update.Metadata) > 0 {
+		if current.Metadata == nil {
+			current.Metadata = make(map[string]any, len(update.Metadata))
+		}
+		for key, value := range update.Metadata {
+			current.Metadata[key] = value
+		}
+	}
+	if len(update.Attributes) > 0 {
+		if current.Attributes == nil {
+			current.Attributes = make(map[string]string, len(update.Attributes))
+		}
+		for key, value := range update.Attributes {
+			current.Attributes[key] = value
+		}
+	}
 }
 
 // PluginModelsForProvider returns static model definitions registered by Home-loaded plugins for providerKey.
