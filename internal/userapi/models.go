@@ -428,6 +428,9 @@ func userModelReasoning(model *registry.ModelInfo) gin.H {
 	if levels := copyNonEmptyStrings(model.Thinking.Levels); len(levels) > 0 {
 		payload["levels"] = levels
 	}
+	if modes := copyNonEmptyStrings(model.Thinking.Modes); len(modes) > 0 {
+		payload["modes"] = modes
+	}
 	budget := gin.H{}
 	if model.Thinking.Min > 0 {
 		budget["min"] = model.Thinking.Min

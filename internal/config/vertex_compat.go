@@ -82,10 +82,11 @@ type VertexCompatModel struct {
 	Alias string `yaml:"alias" json:"alias"`
 
 	// Settings shared with CPA V8.
-	DisplayName  string                    `yaml:"display-name,omitempty" json:"display-name,omitempty"`
-	ForceMapping bool                      `yaml:"force-mapping,omitempty" json:"force-mapping,omitempty"`
-	OpenAPI      *bool                     `yaml:"openapi,omitempty" json:"openapi,omitempty"`
-	Thinking     *registry.ThinkingSupport `yaml:"thinking,omitempty" json:"thinking,omitempty"`
+	DisplayName      string                    `yaml:"display-name,omitempty" json:"display-name,omitempty"`
+	MaxContextLength int                       `yaml:"max-context-length,omitempty" json:"max-context-length,omitempty"`
+	ForceMapping     bool                      `yaml:"force-mapping,omitempty" json:"force-mapping,omitempty"`
+	OpenAPI          *bool                     `yaml:"openapi,omitempty" json:"openapi,omitempty"`
+	Thinking         *registry.ThinkingSupport `yaml:"thinking,omitempty" json:"thinking,omitempty"`
 }
 
 // GetName returns a name.
@@ -96,6 +97,9 @@ func (m VertexCompatModel) GetAlias() string { return m.Alias }
 
 // GetDisplayName returns a display name.
 func (m VertexCompatModel) GetDisplayName() string { return m.DisplayName }
+
+// GetMaxContextLength returns the configured context window override.
+func (m VertexCompatModel) GetMaxContextLength() int { return m.MaxContextLength }
 
 // GetForceMapping returns whether response model fields should be rewritten.
 func (m VertexCompatModel) GetForceMapping() bool { return m.ForceMapping }

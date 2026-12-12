@@ -2154,15 +2154,17 @@ Example `PUT /config/api-keys/openai-compatibility` body:
 | --- | --- | --- |
 | `name`, `alias` | All families | Upstream identifier and client-facing alias. |
 | `display-name`, `force-mapping` | All families | Catalog display label; optional response model rewriting to the mapped upstream name. |
-| `thinking` | All families | Explicit thinking capability: `min`, `max`, `zero-allowed`, `dynamic-allowed`, `levels`. Config-tree JSON uses these YAML-style hyphenated names; operational model JSON uses `zero_allowed` / `dynamic_allowed`. |
-| `max-context-length` | All except Vertex | Positive configured context limit, published as model `context_length`. |
+| `thinking` | All families | Explicit thinking capability: `min`, `max`, `zero-allowed`, `dynamic-allowed`, `levels`, `modes`. Config-tree JSON uses these YAML-style hyphenated names; operational model JSON uses `zero_allowed` / `dynamic_allowed`. |
+| `max-context-length` | All families | Positive configured context limit, published as model `context_length`. |
 | `is-compat` | All except Vertex | Executor compatibility option for retaining thinking blocks with empty signatures; not a model-catalog response field. |
 | `support-configuration-update` | Codex | Enables Responses `configuration_update` for this configured model; defaults to `false`. |
 | `image` | OpenAI compatibility | Marks an image model, published with type `openai-image`. |
 | `input-modalities`, `output-modalities` | OpenAI compatibility | Explicit modality lists exposed by the model catalog. |
 | `use-max-completion-tokens` | OpenAI compatibility | Selects the `max_completion_tokens` upstream parameter. |
 
-Thinking levels are trimmed, lowercased, and deduplicated. `none` enables zero-budget support and `auto` enables dynamic-budget support. Explicit `thinking` and positive context limits survive credential persistence and appear in model/dispatch metadata. OpenAI-compatible non-image models retain the default `low`, `medium`, `high` levels when thinking is omitted; image models do not receive that default.
+`thinking.levels` and `thinking.modes` are trimmed, lowercased, and deduplicated independently. In `levels`, `none` enables zero-budget support and `auto` enables dynamic-budget support. `modes` lists client work modes such as `ultra` and `persistent`, not ranked effort levels. Home forwards the declared modes in both the model catalog and dispatch metadata; CPA handles client compatibility and request validation.
+
+Explicit `thinking` and positive context limits survive credential persistence and appear in model/dispatch metadata. OpenAI-compatible non-image models retain the default `low`, `medium`, `high` levels when thinking is omitted; image models do not receive that default.
 
 Request-scoped rules use the exact field spelling `match-regexr`:
 

@@ -146,6 +146,19 @@ func TestPublicModelCatalogReportsUnknownModalitiesAndCapabilities(t *testing.T)
 	}
 }
 
+func TestUserModelReasoningSeparatesWorkModes(t *testing.T) {
+	thinking := &registry.ThinkingSupport{Levels: []string{"high"}, Modes: []string{"ultra", "persistent"}}
+	model := &registry.ModelInfo{Thinking: thinking}
+	got := userModelReasoning(model)
+	if !reflect.DeepEqual(got["levels"], thinking.Levels) || !reflect.DeepEqual(got["modes"], thinking.Modes) {
+		t.Fatalf("reasoning = %+v", got)
+	}
+	thinking.Modes = nil
+	if _, exists := userModelReasoning(model)["modes"]; exists {
+		t.Fatal("model without modes should omit the field")
+	}
+}
+
 func TestAccessibleModelsRequireAuthentication(t *testing.T) {
 	handler, closeRepo := newUserModelTestHandler(t)
 	defer closeRepo()

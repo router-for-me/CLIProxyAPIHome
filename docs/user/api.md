@@ -752,6 +752,7 @@ Leaving a model undescribed is a normal outcome, not a gap to be filled in later
 | --- | --- | --- |
 | `reasoning.status` | string | `supported`, `unsupported`, or `unknown`. |
 | `reasoning.levels[]` | array | Optional reasoning effort levels the model accepts. |
+| `reasoning.modes[]` | array | Optional client work modes declared by the model, such as `ultra` and `persistent`. These are not `reasoning.effort` values. |
 | `reasoning.budget` | object | Optional thinking budget with `min`, `max`, `can_disable`, `dynamic`. Individual keys are omitted when the model did not state them. |
 | `tool_calling.status` | string | `supported`, `unsupported`, or `unknown`. |
 | `structured_output.status` | string | `supported`, `unsupported`, or `unknown`. Whether the model can be constrained to a caller-supplied schema. Resolved server-side from the parameter list; clients must not re-derive it. |

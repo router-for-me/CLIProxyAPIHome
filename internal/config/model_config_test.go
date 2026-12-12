@@ -14,7 +14,7 @@ import (
 func TestModelConfigMatchesSDK(t *testing.T) {
 	thinking := &registry.ThinkingSupport{
 		Min: 128, Max: 8192, ZeroAllowed: true, DynamicAllowed: true,
-		Levels: []string{"low", "high"},
+		Levels: []string{"low", "high"}, Modes: []string{"ultra", "persistent"},
 	}
 	openAPI, native := true, false
 	for _, test := range []struct {
@@ -58,7 +58,7 @@ func TestModelConfigMatchesSDK(t *testing.T) {
 		{
 			name: "vertex-openapi",
 			model: VertexCompatModel{
-				Name: "upstream", Alias: "alias", DisplayName: "Model",
+				Name: "upstream", Alias: "alias", DisplayName: "Model", MaxContextLength: 32768,
 				ForceMapping: true, OpenAPI: &openAPI, Thinking: thinking,
 			},
 			sdk: reflect.TypeOf(cpaconfig.VertexCompatModel{}),

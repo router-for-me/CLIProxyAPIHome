@@ -2,6 +2,7 @@ package get
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -11,7 +12,56 @@ import (
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/respserver/dispatch"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/respserver/pop/dynamic"
 )
+
+func TestCodexModesInCatalogAndDispatch(t *testing.T) {
+	rt, repo := newGetTestRuntime(t)
+	t.Cleanup(rt.Stop)
+	ctx := t.Context()
+	for _, plan := range []string{"free", "plus", "team", "pro"} {
+		id := "codex-" + plan
+		auth := &coreauth.Auth{
+			ID: id, Index: id, Provider: "codex", Status: coreauth.StatusActive,
+			Attributes: map[string]string{"auth_kind": "oauth", "plan_type": plan},
+		}
+		if _, errUpsert := repo.UpsertAuth(ctx, auth, "test"); errUpsert != nil {
+			t.Fatal(errUpsert)
+		}
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+	if errReload := rt.ReloadAuths(ctx); errReload != nil {
+		t.Fatal(errReload)
+	}
+	if _, errKey := repo.CreateAPIKey(ctx, cluster.APIKeyEntryUpdate{APIKey: "modes-test"}); errKey != nil {
+		t.Fatal(errKey)
+	}
+	handlers := dispatch.NewRegistry()
+	Register(handlers)
+	dynamic.Register(handlers)
+	env := dispatch.Env{Runtime: rt, ConnectionLifetime: cluster.ConnectionLifetime{Controlled: true}}
+	catalog := handlers.Execute(ctx, env, []string{"GET", `{"type":"models","headers":{"x-api-key":"modes-test"}}`})
+	for _, tc := range []struct{ tier, model, modes string }{
+		{"codex-free", "gpt-5.6-terra", ""},
+		{"codex-plus", "gpt-5.6-terra", `["ultra"]`},
+		{"codex-plus", "gpt-6.2-astra", `["ultra"]`},
+		{"codex-plus", "gpt-6.3-astra", `["ultra","persistent"]`},
+		{"codex-team", "gpt-6.3-astra", `["ultra","persistent"]`},
+		{"codex-pro", "gpt-6.3-astra", `["ultra","persistent"]`},
+	} {
+		t.Run(tc.tier+"/"+tc.model, func(t *testing.T) {
+			listed := ojson.GetBytes(catalog.BulkString, tc.tier+`.#(id=="`+tc.model+`").thinking`)
+			if !listed.Get("levels").IsArray() || listed.Get("modes").Raw != tc.modes {
+				t.Fatalf("catalog thinking = %s, want modes %q", listed.Raw, tc.modes)
+			}
+			request := fmt.Sprintf(`{"type":"auth","model":%q,"pinned_auth_id":%q,"headers":{"x-api-key":"modes-test"}}`, tc.model, tc.tier)
+			reply := handlers.Execute(ctx, env, []string{"RPOP", request})
+			if got := ojson.GetBytes(reply.BulkString, "model_info.thinking"); got.Raw != listed.Raw {
+				t.Fatalf("dispatch thinking = %s, want %s; error = %s", got.Raw, listed.Raw, ojson.GetBytes(reply.BulkString, "error").Raw)
+			}
+		})
+	}
+}
 
 func TestBuildModelsJSONReservesErrorEnvelope(t *testing.T) {
 	rt, _ := newGetTestRuntime(t)
