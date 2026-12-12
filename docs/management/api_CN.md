@@ -2145,15 +2145,17 @@ Gemini/Interactions 接受 API key 或非空分组 base URL。Vertex 将 `api-ke
 | --- | --- | --- |
 | `name`、`alias` | 所有家族 | 上游模型标识和客户端别名。 |
 | `display-name`、`force-mapping` | 所有家族 | 目录显示名；可选将响应模型字段改为映射后的上游名称。 |
-| `thinking` | 所有家族 | 显式 thinking 能力：`min`、`max`、`zero-allowed`、`dynamic-allowed`、`levels`。配置树 JSON 同样使用 YAML 风格的连字符键；业务模型 JSON 则使用 `zero_allowed` / `dynamic_allowed`。 |
-| `max-context-length` | Vertex 之外的家族 | 正数表示配置的上下文上限，对外作为模型 `context_length` 返回。 |
+| `thinking` | 所有家族 | 显式 thinking 能力：`min`、`max`、`zero-allowed`、`dynamic-allowed`、`levels`、`modes`。配置树 JSON 同样使用 YAML 风格的连字符键；业务模型 JSON 则使用 `zero_allowed` / `dynamic_allowed`。 |
+| `max-context-length` | 所有家族 | 正数表示配置的上下文上限，对外作为模型 `context_length` 返回。 |
 | `is-compat` | Vertex 之外的家族 | 执行器兼容选项，用于保留空签名 thinking 块；不属于模型目录响应字段。 |
 | `support-configuration-update` | Codex | 为该配置模型启用 Responses `configuration_update`，默认 `false`。 |
 | `image` | OpenAI compatibility | 标记图像模型，目录类型为 `openai-image`。 |
 | `input-modalities`、`output-modalities` | OpenAI compatibility | 模型目录公布的显式模态列表。 |
 | `use-max-completion-tokens` | OpenAI compatibility | 使用上游 `max_completion_tokens` 参数。 |
 
-Thinking levels 会去除首尾空白、转小写并去重。`none` 启用零预算支持，`auto` 启用动态预算支持。显式 `thinking` 和正数上下文上限在凭证持久化后保留，并进入模型/调度元数据。OpenAI 兼容非图像模型在省略 thinking 时仍默认 `low`、`medium`、`high`；图像模型不自动获得该默认值。
+`thinking.levels` 和 `thinking.modes` 分别去除首尾空白、转小写并去重。`levels` 中的 `none` 启用零预算支持，`auto` 启用动态预算支持。`modes` 声明 `ultra`、`persistent` 等客户端工作模式，不参与推理强度排序。Home 在模型列表和调度元数据中传递这些声明，由 CPA 处理客户端兼容性和请求校验。
+
+显式 `thinking` 和正数上下文上限在凭证持久化后保留，并进入模型/调度元数据。OpenAI 兼容非图像模型在省略 thinking 时仍默认 `low`、`medium`、`high`；图像模型不自动获得该默认值。
 
 请求级错误规则必须使用准确字段名 `match-regexr`：
 

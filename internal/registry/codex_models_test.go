@@ -6,6 +6,20 @@ import (
 	"testing"
 )
 
+func TestCodexModeOnlyCatalogChange(t *testing.T) {
+	model := &ModelInfo{ID: "test", Thinking: &ThinkingSupport{Levels: []string{"high"}, Modes: []string{"ultra"}}}
+	updated := cloneModelInfo(model)
+	updated.Thinking.Modes[0] = "persistent"
+	if model.Thinking.Modes[0] != "ultra" {
+		t.Fatal("cloned modes share storage with the catalog")
+	}
+	before := &staticModelsJSON{CodexPlus: []*ModelInfo{model}}
+	after := &staticModelsJSON{CodexPlus: []*ModelInfo{updated}}
+	if got := detectChangedProviders(before, after); !reflect.DeepEqual(got, []string{"codex"}) {
+		t.Fatalf("changed providers = %v, want [codex]", got)
+	}
+}
+
 func TestCodexChannelsIncludeImageBuiltins(t *testing.T) {
 	wantIDs := []string{
 		"gpt-image-1.5", "gpt-image-2", "gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst",

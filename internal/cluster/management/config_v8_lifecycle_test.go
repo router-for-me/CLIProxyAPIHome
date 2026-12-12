@@ -169,8 +169,12 @@ func TestConfigV8ExecutionLifecycleAllProviders(t *testing.T) {
 			keys = append(keys, key)
 		}
 		model := map[string]any{"name": "lifecycle-upstream-" + family, "alias": "lifecycle-" + family}
+		if family == "codex" {
+			model["thinking"] = map[string]any{"levels": []string{"high"}, "modes": []string{" Ultra ", "PERSISTENT", "ultra", ""}}
+		}
 		if family == "vertex" {
 			model["openapi"] = false
+			model["max-context-length"] = 32768
 		}
 		group := map[string]any{
 			"name": "lifecycle-" + family, "base-url": "https://example.test/v1", "models": []any{model}, "keys": keys,
@@ -228,6 +232,16 @@ func TestConfigV8ExecutionLifecycleAllProviders(t *testing.T) {
 		t.Fatalf("credentials = %d", len(initial))
 	}
 	for _, view := range initial {
+		switch view.Provider {
+		case "codex":
+			if view.ModelInfo == nil || view.ModelInfo.Thinking == nil || !slices.Equal(view.ModelInfo.Thinking.Levels, []string{"high"}) || !slices.Equal(view.ModelInfo.Thinking.Modes, []string{"ultra", "persistent"}) {
+				t.Fatalf("Codex reasoning levels or modes lost in dispatch for %s", view.ID)
+			}
+		case "vertex":
+			if view.ModelInfo == nil || view.ModelInfo.ContextLength != 32768 {
+				t.Fatalf("Vertex context override lost in dispatch for %s", view.ID)
+			}
+		}
 		pool := view.Pool
 		if pool == nil || pool.Enabled == nil || pool.IdleConnTimeout != "123s" || pool.MaxIdleConnsPerHost == nil {
 			t.Fatalf("lost inherited pool for %s", view.ID)

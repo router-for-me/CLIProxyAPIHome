@@ -2576,6 +2576,7 @@ func cloneAntigravityModelInfo(src *ModelInfo) *ModelInfo {
 	if src.Thinking != nil {
 		thinkingCopy := *src.Thinking
 		thinkingCopy.Levels = slices.Clone(src.Thinking.Levels)
+		thinkingCopy.Modes = slices.Clone(src.Thinking.Modes)
 		cp.Thinking = &thinkingCopy
 	}
 	if src.NativeCapabilities != nil {

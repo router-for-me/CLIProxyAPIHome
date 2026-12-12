@@ -752,6 +752,7 @@ v8 模型元数据也可来自上游分组/key 的模型配置：`display-name`�
 | --- | --- | --- |
 | `reasoning.status` | string | `supported`、`unsupported` 或 `unknown`。 |
 | `reasoning.levels[]` | array | 可选的推理强度级别。 |
+| `reasoning.modes[]` | array | 可选，模型声明的客户端工作模式，例如 `ultra`、`persistent`。它们不是 `reasoning.effort` 的取值。 |
 | `reasoning.budget` | object | 可选的思考预算，含 `min`、`max`、`can_disable`、`dynamic`。模型未声明的键不会出现。 |
 | `tool_calling.status` | string | `supported`、`unsupported` 或 `unknown`。 |
 | `structured_output.status` | string | `supported`、`unsupported` 或 `unknown`。表示模型能否被约束为调用方给定的 schema。该判定在服务端根据参数列表完成，客户端不得自行推导。 |
