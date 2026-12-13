@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 )
 
@@ -45,8 +46,8 @@ func TestAPIKeyCredentialSkipsBuiltInAndScheduledRefresh(t *testing.T) {
 		},
 	}
 
-	if authSupportsBuiltInRefresh(apiKeyAuth) {
-		t.Fatal("authSupportsBuiltInRefresh() = true for apikey credential, want false")
+	if reason := grants.BuiltInRefreshReason(apiKeyAuth.policyCredential()); reason != "api_key_credential" {
+		t.Fatalf("BuiltInRefreshReason(apiKeyAuth) = %q, want %q", reason, "api_key_credential")
 	}
 	if manager.shouldRefresh(apiKeyAuth, now) {
 		t.Fatal("manager.shouldRefresh() = true for apikey credential, want false")
@@ -118,8 +119,8 @@ func TestCodexUseSIWCOverridesAPIKeyClassification(t *testing.T) {
 	if got := siwcAuth.AuthKind(); got != AuthKindOAuth {
 		t.Fatalf("AuthKind() = %q, want %q", got, AuthKindOAuth)
 	}
-	if !authSupportsBuiltInRefresh(siwcAuth) {
-		t.Fatal("authSupportsBuiltInRefresh() = false for Codex SIWC credential, want true")
+	if reason := grants.BuiltInRefreshReason(siwcAuth.policyCredential()); reason != "" {
+		t.Fatalf("BuiltInRefreshReason(siwcAuth) = %q, want %q", reason, "")
 	}
 
 	nonCodexSIWC := &Auth{
@@ -140,8 +141,8 @@ func TestCodexUseSIWCOverridesAPIKeyClassification(t *testing.T) {
 	if got := nonCodexSIWC.AuthKind(); got != AuthKindAPIKey {
 		t.Fatalf("non-Codex use_siwc AuthKind() = %q, want %q", got, AuthKindAPIKey)
 	}
-	if authSupportsBuiltInRefresh(nonCodexSIWC) {
-		t.Fatal("authSupportsBuiltInRefresh(non-Codex use_siwc apikey) = true, want false")
+	if reason := grants.BuiltInRefreshReason(nonCodexSIWC.policyCredential()); reason != "api_key_credential" {
+		t.Fatalf("BuiltInRefreshReason(nonCodexSIWC) = %q, want %q", reason, "api_key_credential")
 	}
 }
 

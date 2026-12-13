@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 )
 
@@ -454,8 +455,8 @@ func TestHomeAntigravityTOSClassificationRejectsHTTP500SubstringAndAcceptsStruct
 	}
 	for _, tc := range payloadCases {
 		t.Run("direct/"+tc.name, func(t *testing.T) {
-			if got := isStructuredAntigravityTOSPayload(tc.status, tc.raw); got != tc.want {
-				t.Fatalf("isStructuredAntigravityTOSPayload(%d, %s) = %v, want %v", tc.status, tc.raw, got, tc.want)
+			if got := sdk.IsAntigravityTOSPayload(tc.status, tc.raw); got != tc.want {
+				t.Fatalf("IsAntigravityTOSPayload(%d, %s) = %v, want %v", tc.status, tc.raw, got, tc.want)
 			}
 		})
 	}

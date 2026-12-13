@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 )
 
 func TestRefreshAntigravityUsesIsolatedHTTP11NoALPNTransport(t *testing.T) {
@@ -69,11 +71,11 @@ func TestRefreshAntigravityUsesIsolatedHTTP11NoALPNTransport(t *testing.T) {
 
 	authA := &Auth{ID: "home-ag-a", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "rt-a"}}
 	authB := &Auth{ID: "home-ag-b", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "rt-b"}}
-	if _, errA := refreshAntigravity(context.Background(), nil, authA, base); errA != nil {
-		t.Fatalf("refreshAntigravity(authA) error = %v", errA)
+	if _, errA := refreshCredential(context.Background(), nil, authA, base); errA != nil {
+		t.Fatalf("refreshCredential(authA) error = %v", errA)
 	}
-	if _, errB := refreshAntigravity(context.Background(), nil, authB, base); errB != nil {
-		t.Fatalf("refreshAntigravity(authB) error = %v", errB)
+	if _, errB := refreshCredential(context.Background(), nil, authB, base); errB != nil {
+		t.Fatalf("refreshCredential(authB) error = %v", errB)
 	}
 
 	mu.Lock()
@@ -157,7 +159,7 @@ func TestRefreshAntigravityOverridesBaseTransportHTTP2Protocols(t *testing.T) {
 	}
 	defer base.CloseIdleConnections()
 
-	client, cleanup := newAntigravityOAuthRefreshHTTPClient(base)
+	client, cleanup := sdkauth.AntigravityOAuthClient(&http.Client{Transport: base})
 	defer cleanup()
 	tr, ok := client.Transport.(*http.Transport)
 	if !ok || tr == nil {
@@ -168,8 +170,8 @@ func TestRefreshAntigravityOverridesBaseTransportHTTP2Protocols(t *testing.T) {
 	}
 
 	auth := &Auth{ID: "home-ag-h2-override", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "rt-h2"}}
-	if _, errRefresh := refreshAntigravity(context.Background(), nil, auth, base); errRefresh != nil {
-		t.Fatalf("refreshAntigravity() error = %v", errRefresh)
+	if _, errRefresh := refreshCredential(context.Background(), nil, auth, base); errRefresh != nil {
+		t.Fatalf("refreshCredential() error = %v", errRefresh)
 	}
 
 	mu.Lock()

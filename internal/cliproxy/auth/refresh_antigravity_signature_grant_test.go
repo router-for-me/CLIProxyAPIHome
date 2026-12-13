@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 func testAntigravityGrantBinding(auth *Auth) string {
@@ -43,9 +45,9 @@ func TestRefreshAntigravityPreservesSignatureCacheGrantAcrossRotations(t *testin
 			Request:    req,
 		}, nil
 	})
-	refreshed1, errRefresh1 := refreshAntigravity(context.Background(), nil, initial.Clone(), rt1)
+	refreshed1, errRefresh1 := refreshCredential(context.Background(), nil, initial.Clone(), rt1)
 	if errRefresh1 != nil {
-		t.Fatalf("first refreshAntigravity() error = %v", errRefresh1)
+		t.Fatalf("first refreshCredential() error = %v", errRefresh1)
 	}
 	if got := metaStringValue(refreshed1.Metadata, "cpa_signature_cache_grant"); got != initialGrant {
 		t.Fatalf("after first refresh cpa_signature_cache_grant = %q, want %q", got, initialGrant)
@@ -63,9 +65,9 @@ func TestRefreshAntigravityPreservesSignatureCacheGrantAcrossRotations(t *testin
 			Request:    req,
 		}, nil
 	})
-	refreshed2, errRefresh2 := refreshAntigravity(context.Background(), nil, refreshed1.Clone(), rt2)
+	refreshed2, errRefresh2 := refreshCredential(context.Background(), nil, refreshed1.Clone(), rt2)
 	if errRefresh2 != nil {
-		t.Fatalf("second refreshAntigravity() error = %v", errRefresh2)
+		t.Fatalf("second refreshCredential() error = %v", errRefresh2)
 	}
 	if got := metaStringValue(refreshed2.Metadata, "cpa_signature_cache_grant"); got != initialGrant {
 		t.Fatalf("after second refresh cpa_signature_cache_grant = %q, want %q", got, initialGrant)
@@ -77,9 +79,9 @@ func TestRefreshAntigravityPreservesSignatureCacheGrantAcrossRotations(t *testin
 	// External credential replacement (changed refresh_token without matching binding) must NOT inherit stale grant.
 	replaced := refreshed2.Clone()
 	replaced.Metadata["refresh_token"] = "rt-replaced"
-	refreshedReplaced, errReplaced := refreshAntigravity(context.Background(), nil, replaced, rt2)
+	refreshedReplaced, errReplaced := refreshCredential(context.Background(), nil, replaced, rt2)
 	if errReplaced != nil {
-		t.Fatalf("replaced refreshAntigravity() error = %v", errReplaced)
+		t.Fatalf("replaced refreshCredential() error = %v", errReplaced)
 	}
 	if got := metaStringValue(refreshedReplaced.Metadata, "cpa_signature_cache_grant"); got == "" || got == initialGrant {
 		t.Fatalf("refresh after external credential replacement cpa_signature_cache_grant = %q, want new grant != %q", got, initialGrant)
@@ -111,7 +113,7 @@ func TestRefreshAntigravityAlignsSignatureGrantWithRegisteredEnumScopeResolver(t
 			"refresh_token": "rt-1",
 		},
 	}
-	wantGrant := AntigravitySignatureGrantFromEnumScope("enum:ag-home-enum-1:rt-1")
+	wantGrant := sdk.AntigravitySignatureGrantFromEnumScope("enum:ag-home-enum-1:rt-1")
 	if got := AntigravitySignatureGrantIdentity(initial); got != wantGrant {
 		t.Fatalf("initial AntigravitySignatureGrantIdentity() = %q, want %q", got, wantGrant)
 	}
@@ -124,14 +126,14 @@ func TestRefreshAntigravityAlignsSignatureGrantWithRegisteredEnumScopeResolver(t
 			Request:    req,
 		}, nil
 	})
-	refreshed, errRefresh := refreshAntigravity(context.Background(), nil, initial.Clone(), rt)
+	refreshed, errRefresh := refreshCredential(context.Background(), nil, initial.Clone(), rt)
 	if errRefresh != nil {
-		t.Fatalf("refreshAntigravity() error = %v", errRefresh)
+		t.Fatalf("refreshCredential() error = %v", errRefresh)
 	}
 	if got := metaStringValue(refreshed.Metadata, AntigravitySignatureGrantScopeMetadataKey); got != wantGrant {
 		t.Fatalf("refreshed grant = %q, want %q", got, wantGrant)
 	}
-	wantHomeBinding := AntigravitySignatureGrantHomeBinding("enum:ag-home-enum-1:rt-2")
+	wantHomeBinding := sdk.AntigravitySignatureGrantHomeBinding("enum:ag-home-enum-1:rt-2")
 	if got := metaStringValue(refreshed.Metadata, AntigravitySignatureGrantHomeBindingMetadataKey); got != wantHomeBinding {
 		t.Fatalf("refreshed home binding = %q, want %q", got, wantHomeBinding)
 	}
