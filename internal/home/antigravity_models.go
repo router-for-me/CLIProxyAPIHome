@@ -418,7 +418,7 @@ func resetAntigravityAICodeProbeCaches() {
 }
 
 func extractAntigravityRefreshToken(auth *coreauth.Auth) string {
-	if auth == nil || auth.Metadata == nil {
+	if auth == nil || auth.Metadata == nil || auth.AuthKind() == coreauth.AuthKindAPIKey {
 		return ""
 	}
 	for _, key := range []string{"refresh_token", "refreshToken"} {
@@ -1091,6 +1091,9 @@ func (r *Runtime) MintAntigravityAICodeTokenWithForceRefresh(ctx context.Context
 	cfg := r.Config()
 	if skipAntigravityAICodeProbeForTOS(auth, cfg) {
 		return AntigravityAICodeTokenResult{}, ErrAntigravityAICodePolicyDenied
+	}
+	if auth.AuthKind() == coreauth.AuthKindAPIKey {
+		return AntigravityAICodeTokenResult{}, ErrAntigravityAICodeScopeInsufficient
 	}
 	refreshToken := extractAntigravityRefreshToken(auth)
 	if refreshToken == "" || hasExplicitAntigravityAICodeScopeDenial(auth) {
@@ -1861,6 +1864,12 @@ func (r *Runtime) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		return nil, nil, "", antigravityAICodeProbeStrictDenial, antigravityAICodeLicenseNotAttempted
 	}
 	if auth == nil {
+		return nil, nil, "", antigravityAICodeProbeSkipped, antigravityAICodeLicenseNotAttempted
+	}
+	if auth.AuthKind() == coreauth.AuthKindAPIKey {
+		if mode == config.AntigravityAICodeEndpointModeV1Alpha {
+			return nil, nil, "", antigravityAICodeProbeStrictDenial, antigravityAICodeLicenseNotAttempted
+		}
 		return nil, nil, "", antigravityAICodeProbeSkipped, antigravityAICodeLicenseNotAttempted
 	}
 	refreshToken := extractAntigravityRefreshToken(auth)
@@ -2686,6 +2695,9 @@ func synthesizeAntigravityDeprecatedModelInfos(models, staticModels []*ModelInfo
 func antigravityAuthKind(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
+	}
+	if auth.AuthKind() == coreauth.AuthKindAPIKey {
+		return coreauth.AuthKindAPIKey
 	}
 	authKind := ""
 	if auth.Attributes != nil {

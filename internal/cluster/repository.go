@@ -158,6 +158,7 @@ func RecordToAuth(record *AuthRecord) (*coreauth.Auth, error) {
 	auth.Index = record.Index
 	auth.StateVersion = record.Version
 	auth.CredentialIdentityVersion = quotaCredentialIdentityVersion(*record)
+	coreauth.ReconcileLegacyFileAuthKind(auth)
 
 	return auth, nil
 }
@@ -550,7 +551,7 @@ func (r *Repository) ListAuthIndex(ctx context.Context) ([]AuthIndex, error) {
 			BaseURL:        record.BaseURL,
 			ProxyURL:       strings.TrimSpace(auth.ProxyURL),
 			ModelsHash:     record.ModelsHash,
-			Attributes:     auth.Attributes,
+			Attributes:     authIndexAttributes(auth),
 			ModelMetadata:  modelMetadataFromAuth(auth),
 			DisableCooling: cloneOptionalBool(auth.DisableCoolingOverride()),
 

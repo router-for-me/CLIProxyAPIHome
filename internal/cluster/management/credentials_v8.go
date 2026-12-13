@@ -61,7 +61,7 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 	}
 	results := make([]gin.H, 0, len(auths))
 	for _, auth := range auths {
-		if !isOAuthAuth(auth) || (req.All && auth.Disabled) {
+		if !isOAuthAuth(auth) || (req.All && (auth.Disabled || auth.AuthKind() == coreauth.AuthKindAPIKey)) {
 			continue
 		}
 		_, errRefresh := h.runtime.RefreshNow(ctx, auth.ID)

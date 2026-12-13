@@ -979,6 +979,9 @@ func quotaProviderAPIKeyAuth(auth *coreauth.Auth) bool {
 	case "oauth":
 		return false
 	}
+	if auth.AuthKind() == coreauth.AuthKindAPIKey {
+		return true
+	}
 	if auth.Attributes == nil {
 		return false
 	}
@@ -988,18 +991,8 @@ func quotaProviderAPIKeyAuth(auth *coreauth.Auth) bool {
 	return strings.TrimSpace(auth.Attributes["api_key"]) != "" && quotaMetadataString(auth.Metadata, "type") == ""
 }
 
-func quotaExplicitAuthKind(auth *coreauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	value := ""
-	if auth.Attributes != nil {
-		value = strings.TrimSpace(auth.Attributes["auth_kind"])
-	}
-	if value == "" {
-		value = quotaMetadataString(auth.Metadata, "auth_kind")
-	}
-	value = strings.ToLower(strings.TrimSpace(value))
+func normalizeQuotaAuthKind(raw string) string {
+	value := strings.ToLower(strings.TrimSpace(raw))
 	value = strings.ReplaceAll(value, "-", "_")
 	switch value {
 	case "apikey", "api_key", "provider_api_key":
@@ -1009,6 +1002,21 @@ func quotaExplicitAuthKind(auth *coreauth.Auth) string {
 	default:
 		return ""
 	}
+}
+
+func quotaExplicitAuthKind(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if coreauth.IsCodexUseSIWC(auth) {
+		return "oauth"
+	}
+	if auth.Attributes != nil {
+		if kind := normalizeQuotaAuthKind(auth.Attributes["auth_kind"]); kind != "" {
+			return kind
+		}
+	}
+	return normalizeQuotaAuthKind(quotaMetadataString(auth.Metadata, "auth_kind"))
 }
 
 func normalizedQuotaProvider(provider string) string {

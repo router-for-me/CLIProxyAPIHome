@@ -230,6 +230,9 @@ func extractAccessToken(auth *coreauth.Auth) string {
 	}
 
 	if auth.Metadata == nil {
+		if auth.AuthKind() == coreauth.AuthKindAPIKey && auth.Attributes != nil {
+			return strings.TrimSpace(auth.Attributes["api_key"])
+		}
 		return ""
 	}
 
@@ -253,6 +256,20 @@ func extractAccessToken(auth *coreauth.Auth) string {
 			}
 		case map[string]string:
 			if v, ok := tokenMap["access_token"]; ok {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	if auth.AuthKind() == coreauth.AuthKindAPIKey {
+		if auth.Attributes != nil {
+			if key := strings.TrimSpace(auth.Attributes["api_key"]); key != "" {
+				return key
+			}
+		}
+		for _, key := range []string{"api_key", "apiKey"} {
+			if v, ok := auth.Metadata[key].(string); ok {
 				if trimmed := strings.TrimSpace(v); trimmed != "" {
 					return trimmed
 				}

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 )
 
@@ -320,4 +321,40 @@ func TestCodexPlanFromAuthFallsBackToIDTokenClaims(t *testing.T) {
 
 func quotaIntPtr(value int) *int {
 	return &value
+}
+
+func TestQuotaExplicitAuthKindFallsBackFromUnrecognizedPluginAttrToMetadata(t *testing.T) {
+	pluginAPIKey := &coreauth.Auth{
+		ID:       "codex-plugin-setup-apikey",
+		Provider: "codex",
+		Attributes: map[string]string{
+			"auth_kind": "setup_token",
+		},
+		Metadata: map[string]any{
+			"type":         "codex",
+			"auth_kind":    "apikey",
+			"access_token": "sk-plugin",
+		},
+	}
+	if got := quotaExplicitAuthKind(pluginAPIKey); got != "provider_api_key" {
+		t.Fatalf("quotaExplicitAuthKind(setup_token attr + apikey meta) = %q, want provider_api_key", got)
+	}
+	if !quotaProviderAPIKeyAuth(pluginAPIKey) {
+		t.Fatal("quotaProviderAPIKeyAuth(setup_token attr + apikey meta) = false, want true")
+	}
+
+	pluginAttrAPIKey := &coreauth.Auth{
+		ID:       "codex-plugin-setup-attr-key",
+		Provider: "codex",
+		Attributes: map[string]string{
+			"auth_kind": "setup_token",
+			"api_key":   "sk-plugin-key",
+		},
+		Metadata: map[string]any{
+			"type": "codex",
+		},
+	}
+	if !quotaProviderAPIKeyAuth(pluginAttrAPIKey) {
+		t.Fatal("quotaProviderAPIKeyAuth(setup_token + Attributes[api_key] + Metadata[type]) = false, want true")
+	}
 }

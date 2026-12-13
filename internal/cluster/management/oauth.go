@@ -376,6 +376,11 @@ func (h *Handler) synthesizeOAuthPayload(raw []byte, fileUUID string, originalFi
 		IDGenerator: synthesizer.NewStableIDGenerator(),
 		ClusterMode: true,
 	}
+	if h.pluginAuthParser != nil {
+		sctx.PluginAuthParser = h.pluginAuthParser
+	} else if h.runtime != nil {
+		sctx.PluginAuthParser = h.runtime
+	}
 	sctx.UUIDForAuth = func(auth *coreauth.Auth) string {
 		_ = auth
 		return fileUUID
@@ -426,10 +431,7 @@ func isOAuthPayloadAuth(auth *coreauth.Auth, fileUUID string) bool {
 	if auth == nil || fileUUID == "" {
 		return false
 	}
-	if strings.TrimSpace(auth.ID) == fileUUID {
-		return true
-	}
-	return false
+	return strings.TrimSpace(auth.ID) == fileUUID
 }
 
 // findOAuthAuth handles a find o auth auth.
@@ -714,6 +716,16 @@ func applyOAuthFieldPatch(auth *coreauth.Auth, fields map[string]json.RawMessage
 				}
 			}
 		}
+		if rootOAuthField(metadataPath) == "auth_kind" {
+			if metadataPath != "auth_kind" {
+				return false, fmt.Errorf("invalid field %s", fieldPath)
+			}
+			if value != nil {
+				if _, okString := value.(string); !okString {
+					return false, fmt.Errorf("invalid field %s", fieldPath)
+				}
+			}
+		}
 		if rootOAuthField(metadataPath) == "excluded_models" {
 			if metadataPath != "excluded_models" {
 				return false, fmt.Errorf("invalid field %s", fieldPath)
@@ -738,6 +750,7 @@ func applyOAuthFieldPatch(auth *coreauth.Auth, fields map[string]json.RawMessage
 	if auth.Attributes == nil {
 		auth.Attributes = make(map[string]string)
 	}
+	wasSIWC := coreauth.IsCodexUseSIWC(auth)
 	changed := false
 	touchedRoots := make(map[string]struct{}, len(normalizedFields))
 	for _, metadataPath := range orderedPaths {
@@ -776,7 +789,7 @@ func applyOAuthFieldPatch(auth *coreauth.Auth, fields map[string]json.RawMessage
 		changed = true
 	}
 	if changed {
-		if errSync := syncOAuthMetadataFields(auth, touchedRoots); errSync != nil {
+		if errSync := syncOAuthMetadataFieldsWithPrevSIWC(auth, touchedRoots, wasSIWC); errSync != nil {
 			return false, errSync
 		}
 	}
@@ -977,6 +990,10 @@ func oauthHeadersStringMap(value any) (map[string]string, bool) {
 }
 
 func syncOAuthMetadataFields(auth *coreauth.Auth, touchedRoots map[string]struct{}) error {
+	return syncOAuthMetadataFieldsWithPrevSIWC(auth, touchedRoots, !coreauth.IsCodexUseSIWC(auth))
+}
+
+func syncOAuthMetadataFieldsWithPrevSIWC(auth *coreauth.Auth, touchedRoots map[string]struct{}, wasSIWC bool) error {
 	if auth == nil || len(touchedRoots) == 0 {
 		return nil
 	}
@@ -1004,6 +1021,14 @@ func syncOAuthMetadataFields(auth *coreauth.Auth, touchedRoots map[string]struct
 	if _, ok := touchedRoots["using_api"]; ok {
 		syncOAuthUsingAPIAttribute(auth)
 	}
+	_, authKindTouched := touchedRoots["auth_kind"]
+	_, useSIWCTouched := touchedRoots["use_siwc"]
+	if useSIWCTouched && auth.Attributes != nil {
+		delete(auth.Attributes, "use_siwc")
+	}
+	if authKindTouched || (useSIWCTouched && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex")) {
+		syncOAuthAuthKindAttributeWithState(auth, authKindTouched, wasSIWC)
+	}
 	if _, ok := touchedRoots["disabled"]; ok {
 		syncOAuthDisabledState(auth)
 	}
@@ -1013,6 +1038,107 @@ func syncOAuthMetadataFields(auth *coreauth.Auth, touchedRoots map[string]struct
 		}
 	}
 	return nil
+}
+
+func syncOAuthAuthKindAttribute(auth *coreauth.Auth) {
+	syncOAuthAuthKindAttributeWithTouched(auth, true)
+}
+
+const siwcPrevAuthKindAttribute = "siwc_prev_auth_kind"
+
+func syncOAuthAuthKindAttributeWithTouched(auth *coreauth.Auth, authKindTouched bool) {
+	syncOAuthAuthKindAttributeWithState(auth, authKindTouched, !coreauth.IsCodexUseSIWC(auth))
+}
+
+func syncOAuthAuthKindAttributeWithState(auth *coreauth.Auth, authKindTouched bool, wasSIWC bool) {
+	if auth == nil {
+		return
+	}
+	if auth.Attributes == nil {
+		auth.Attributes = make(map[string]string)
+	}
+	nowSIWC := coreauth.IsCodexUseSIWC(auth)
+	if authKindTouched {
+		delete(auth.Attributes, siwcPrevAuthKindAttribute)
+	} else if wasSIWC == nowSIWC {
+		return
+	}
+	if nowSIWC {
+		if !authKindTouched {
+			if prevAttr := strings.TrimSpace(auth.Attributes["auth_kind"]); prevAttr != "" {
+				auth.Attributes[siwcPrevAuthKindAttribute] = prevAttr
+				if !strings.EqualFold(prevAttr, coreauth.AuthKindOAuth) {
+					if auth.Metadata == nil {
+						auth.Metadata = make(map[string]any, 1)
+					}
+					if existingMeta, _ := auth.Metadata["auth_kind"].(string); strings.TrimSpace(existingMeta) == "" {
+						auth.Metadata["auth_kind"] = prevAttr
+					}
+				}
+			}
+		}
+		auth.Attributes["auth_kind"] = coreauth.AuthKindOAuth
+		return
+	}
+	if !authKindTouched {
+		if prev := strings.TrimSpace(auth.Attributes[siwcPrevAuthKindAttribute]); prev != "" {
+			delete(auth.Attributes, siwcPrevAuthKindAttribute)
+			auth.Attributes["auth_kind"] = prev
+			if strings.EqualFold(prev, coreauth.AuthKindAPIKey) {
+				coreauth.ClearAPIKeyRefreshBlock(auth, time.Now().UTC())
+			}
+			return
+		}
+	}
+	if auth.Metadata != nil {
+		if raw, ok := auth.Metadata["auth_kind"].(string); ok {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				switch strings.ToLower(trimmed) {
+				case coreauth.AuthKindAPIKey, "api_key", "api-key":
+					auth.Attributes["auth_kind"] = coreauth.AuthKindAPIKey
+					coreauth.ClearAPIKeyRefreshBlock(auth, time.Now().UTC())
+				case coreauth.AuthKindOAuth, "oauth2":
+					auth.Attributes["auth_kind"] = coreauth.AuthKindOAuth
+				default:
+					auth.Attributes["auth_kind"] = trimmed
+				}
+				return
+			}
+		}
+	}
+	if !authKindTouched {
+		if prevAttr := strings.TrimSpace(auth.Attributes["auth_kind"]); prevAttr != "" && !strings.EqualFold(prevAttr, coreauth.AuthKindOAuth) {
+			return
+		}
+	}
+	delete(auth.Attributes, "auth_kind")
+	if isMetaDCACredential(auth) {
+		auth.Attributes["auth_kind"] = coreauth.AuthKindOAuth
+		return
+	}
+	if kind := auth.AuthKind(); kind != "" {
+		auth.Attributes["auth_kind"] = kind
+		if kind == coreauth.AuthKindAPIKey {
+			coreauth.ClearAPIKeyRefreshBlock(auth, time.Now().UTC())
+		}
+		return
+	}
+	auth.Attributes["auth_kind"] = coreauth.AuthKindOAuth
+}
+
+func isMetaDCACredential(auth *coreauth.Auth) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "meta") {
+		return false
+	}
+	if auth.Attributes != nil && strings.TrimSpace(auth.Attributes["dca_token"]) != "" {
+		return true
+	}
+	if auth.Metadata != nil {
+		if raw, ok := auth.Metadata["dca_token"].(string); ok && strings.TrimSpace(raw) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func syncOAuthHeaderAttributes(auth *coreauth.Auth) {
@@ -1163,6 +1289,9 @@ func syncOAuthDisabledState(auth *coreauth.Auth) {
 	}
 	auth.Status = coreauth.StatusActive
 	auth.StatusMessage = ""
+	if auth.AuthKind() == coreauth.AuthKindAPIKey {
+		coreauth.ClearAPIKeyRefreshBlock(auth, time.Now().UTC())
+	}
 }
 
 // multipartHeaders handles a multipart headers.

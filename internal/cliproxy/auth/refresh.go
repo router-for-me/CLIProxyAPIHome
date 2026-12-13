@@ -36,6 +36,9 @@ func refreshCredential(ctx context.Context, cfg *config.Config, auth *Auth, rt h
 	if auth == nil {
 		return nil, nil
 	}
+	if auth.AuthKind() == AuthKindAPIKey {
+		return auth, nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

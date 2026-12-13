@@ -217,10 +217,15 @@ func isOpenAICompatConfigAuth(auth *coreauth.Auth) bool {
 		return false
 	}
 	attrs := auth.Attributes
+	source := strings.TrimSpace(attrs["source"])
+	if strings.EqualFold(strings.TrimSpace(attrs[coreauth.AttributePluginAuth]), "true") ||
+		(strings.TrimSpace(attrs["path"]) != "" && !strings.HasPrefix(source, "config:")) {
+		return false
+	}
 	if strings.TrimSpace(attrs["compat_name"]) != "" {
 		return true
 	}
-	return strings.HasPrefix(strings.TrimSpace(attrs["source"]), "config:") && strings.TrimSpace(attrs["provider_key"]) != ""
+	return strings.HasPrefix(source, "config:") && strings.TrimSpace(attrs["provider_key"]) != ""
 }
 
 // credentialGeminiKey builds a Gemini key config from an auth record.

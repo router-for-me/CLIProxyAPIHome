@@ -2491,6 +2491,7 @@ Selector 字段：
 | `disabled` | boolean or string bool | 更新 auth disabled state 和 status。 |
 | `disable-cooling` | boolean 或 `null` | 凭证级 cooling 覆盖。`true` 禁用冷却，`false` 启用冷却，`null` 清除覆盖并继承全局设置。该 hyphenated response 字段可直接用于此 PATCH 接口。 |
 | `request-retry` | integer 或 `null` | 凭证级额外重试轮次覆盖。`0` 禁用额外轮次；`null` 或负值继承全局设置。接受 `request-retry` 和 `request_retry`；两者同时提供时以 `request_retry` 优先。 |
+| `auth_kind` | string 或 `null` | 文件凭证显式认证类型（`apikey` / `api_key` / `api-key`、`oauth` / `oauth2`，或 `null` 清空）。更新或删除 `auth_kind` 时会同步更新运行时 `auth_kind` 属性；对 Codex 凭证而言，`use_siwc: true` 始终优先识别为 `oauth`。 |
 | `excluded_models`, `excluded-models` | string array 或 `null` | 凭证级模型排除规则。非空时对该凭证优先于全局 OAuth 排除规则（覆盖而非合并）。`[]` 或 `null` 清除凭证级规则，使该凭证继承当前的全局 OAuth 排除规则。两种名称同时提供时以 `excluded_models` 优先。非法类型、包含非字符串元素的数组及该字段下的 nested path 返回 `400`，不会应用任何修改。 |
 | 其他任意 nested path | any valid JSON | 可以设置任意 metadata path，例如 `token.access_token`。 |
 
@@ -2510,7 +2511,7 @@ Selector 字段：
 | `auth_index` | string | 可替代 name 的凭证标识。 |
 | `all` | boolean | 刷新全部已启用的 OAuth/文件凭证；查询参数形式为 `all=true`。 |
 
-通过查询参数提供选择器时可以省略 JSON 请求体。请求体中的 `name` 和 `auth_index` 优先于查询参数；任一位置的 `all=true` 都表示全部。未指定 all 时必须提供 name 或 auth index。本操作不刷新 API Key 凭证。
+通过查询参数提供选择器时可以省略 JSON 请求体。请求体中的 `name` 和 `auth_index` 优先于查询参数；任一位置的 `all=true` 都表示全部。未指定 all 时必须提供 name 或 auth index。显式分类为 `apikey`（含 `api_key` / `api-key` 别名，启用 `use_siwc: true` 的 Codex 凭证除外）的文件凭证在 `all=true` 批量刷新时会被跳过，在单凭证刷新时会直接拒绝且不触发上游 OAuth 换票；Copilot 仅官方支持标准 OAuth 设备流换票。
 
 单凭证成功返回 `{"ok":true,"auth":{...}}`，`auth` 使用 `/credentials` 的条目结构。批量成功返回：
 

@@ -33,6 +33,16 @@ func mergeRecentRequestBuckets(dst, src []coreauth.RecentRequestBucket) []coreau
 	return dst
 }
 
+func isFileBackedUsageAuth(auth *coreauth.Auth) bool {
+	if auth == nil || auth.Attributes == nil {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(auth.Attributes["source"]), "config:") {
+		return false
+	}
+	return strings.TrimSpace(auth.Attributes["path"]) != ""
+}
+
 func apiKeyUsageProviderKey(auth *coreauth.Auth) string {
 	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
 	if auth.Attributes != nil {
@@ -56,7 +66,7 @@ func (h *Handler) GetAPIKeyUsage(c *gin.Context) {
 	now := time.Now()
 	out := make(map[string]map[string]apiKeyUsageEntry)
 	for _, auth := range h.runtime.CoreManager().List() {
-		if auth == nil {
+		if auth == nil || isFileBackedUsageAuth(auth) {
 			continue
 		}
 		kind, apiKey := auth.AccountInfo()

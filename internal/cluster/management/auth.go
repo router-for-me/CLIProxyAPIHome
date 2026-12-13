@@ -591,6 +591,10 @@ func isAPIKeyAuthForKey(auth *coreauth.Auth, key string) bool {
 	case "vertex-api-key":
 		return auth.Provider == "vertex" && strings.HasPrefix(source, "config:vertex-apikey[")
 	case "openai-compatibility":
+		if strings.EqualFold(strings.TrimSpace(auth.Attributes[coreauth.AttributePluginAuth]), "true") ||
+			(strings.TrimSpace(auth.Attributes["path"]) != "" && !strings.HasPrefix(source, "config:")) {
+			return false
+		}
 		return strings.TrimSpace(auth.Attributes["compat_name"]) != "" || (strings.HasPrefix(source, "config:") && strings.TrimSpace(auth.Attributes["provider_key"]) != "" && auth.Provider != "vertex")
 	default:
 		return false

@@ -13,6 +13,7 @@ import (
 	homeauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/watcher/synthesizer"
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 )
@@ -687,4 +688,50 @@ func (r *Runtime) PluginHost() *sdkpluginhost.Host {
 		return nil
 	}
 	return r.pluginHost
+}
+
+type hostPluginAuthParser struct {
+	host *sdkpluginhost.Host
+}
+
+func (p hostPluginAuthParser) ParseAuth(ctx context.Context, req pluginapi.AuthParseRequest) (*homeauth.Auth, bool, error) {
+	if p.host == nil {
+		return nil, false, nil
+	}
+	auth, handled, errParse := p.host.ParseAuth(ctx, req)
+	if auth == nil {
+		return nil, handled, errParse
+	}
+	return pluginAuthToHomeAuth(auth), handled, errParse
+}
+
+func (p hostPluginAuthParser) ParseAuths(ctx context.Context, req pluginapi.AuthParseRequest) ([]*homeauth.Auth, bool, error) {
+	if p.host == nil {
+		return nil, false, nil
+	}
+	auths, handled, errParse := p.host.ParseAuths(ctx, req)
+	if errParse != nil || !handled {
+		return nil, handled, errParse
+	}
+	return pluginAuthsToHomeAuths(auths), handled, nil
+}
+
+// NewImportPluginAuthParser initializes a short-lived plugin host for offline
+// CLI local-state imports so plugin-owned auth files are parsed identically to runtime.
+func NewImportPluginAuthParser(ctx context.Context, cfg *config.Config, authDir string) (synthesizer.PluginAuthParser, func()) {
+	if cfg == nil || !cfg.Plugins.Enabled {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rtCfg := pluginRuntimeConfig(cfg)
+	if trimmedAuthDir := strings.TrimSpace(authDir); trimmedAuthDir != "" {
+		rtCfg.AuthDir = trimmedAuthDir
+	}
+	host := sdkpluginhost.New()
+	host.ApplyConfig(ctx, rtCfg)
+	return hostPluginAuthParser{host: host}, func() {
+		host.ShutdownAll()
+	}
 }

@@ -462,57 +462,59 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 				isCompatAuth = true
 			}
 
-			for i := range cfg.OpenAICompatibility {
-				compat := &cfg.OpenAICompatibility[i]
-				if compat.Disabled {
-					continue
-				}
-				if strings.EqualFold(compat.Name, compatName) {
-					isCompatAuth = true
-					ms := make([]*ModelInfo, 0, len(compat.Models))
-					for j := range compat.Models {
-						m := compat.Models[j]
-						modelID := m.Alias
-						if modelID == "" {
-							modelID = m.Name
-						}
-						thinking := modelconfig.NormalizeThinkingSupport(m.Thinking)
-						if thinking == nil && !m.Image {
-							thinking = &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}}
-						}
-						info := &ModelInfo{
-							ID:          modelID,
-							Object:      "model",
-							Created:     time.Now().Unix(),
-							OwnedBy:     compat.Name,
-							Type:        "openai-compatibility",
-							DisplayName: modelID,
-							UserDefined: false,
-							Thinking:    thinking,
-						}
-						modelconfig.ApplyConfiguredCapabilities(info, m)
-						info.ConfigDisplayName = strings.TrimSpace(m.DisplayName)
-						if info.ConfigDisplayName != "" {
-							info.DisplayName = info.ConfigDisplayName
-						}
-						info.ForceMapping = m.ForceMapping
-						info.Name = strings.TrimSpace(m.Name)
-						info.SupportedInputModalities = append([]string(nil), m.InputModalities...)
-						info.SupportedOutputModalities = append([]string(nil), m.OutputModalities...)
-						if m.Image {
-							info.Type = "openai-image"
-						}
-						ms = append(ms, info)
+			if !(a.AuthKind() == coreauth.AuthKindAPIKey && isFileBackedModelAuth(a)) {
+				for i := range cfg.OpenAICompatibility {
+					compat := &cfg.OpenAICompatibility[i]
+					if compat.Disabled {
+						continue
 					}
-					if len(ms) > 0 {
-						if providerKey == "" {
-							providerKey = "openai-compatibility"
+					if strings.EqualFold(compat.Name, compatName) {
+						isCompatAuth = true
+						ms := make([]*ModelInfo, 0, len(compat.Models))
+						for j := range compat.Models {
+							m := compat.Models[j]
+							modelID := m.Alias
+							if modelID == "" {
+								modelID = m.Name
+							}
+							thinking := modelconfig.NormalizeThinkingSupport(m.Thinking)
+							if thinking == nil && !m.Image {
+								thinking = &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}}
+							}
+							info := &ModelInfo{
+								ID:          modelID,
+								Object:      "model",
+								Created:     time.Now().Unix(),
+								OwnedBy:     compat.Name,
+								Type:        "openai-compatibility",
+								DisplayName: modelID,
+								UserDefined: false,
+								Thinking:    thinking,
+							}
+							modelconfig.ApplyConfiguredCapabilities(info, m)
+							info.ConfigDisplayName = strings.TrimSpace(m.DisplayName)
+							if info.ConfigDisplayName != "" {
+								info.DisplayName = info.ConfigDisplayName
+							}
+							info.ForceMapping = m.ForceMapping
+							info.Name = strings.TrimSpace(m.Name)
+							info.SupportedInputModalities = append([]string(nil), m.InputModalities...)
+							info.SupportedOutputModalities = append([]string(nil), m.OutputModalities...)
+							if m.Image {
+								info.Type = "openai-image"
+							}
+							ms = append(ms, info)
 						}
-						r.registerResolvedModelsForAuth(a, providerKey, applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix), nil)
-					} else {
-						registry.GetGlobalRegistry().UnregisterClient(a.ID)
+						if len(ms) > 0 {
+							if providerKey == "" {
+								providerKey = "openai-compatibility"
+							}
+							r.registerResolvedModelsForAuth(a, providerKey, applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix), nil)
+						} else {
+							registry.GetGlobalRegistry().UnregisterClient(a.ID)
+						}
+						return
 					}
-					return
 				}
 			}
 
@@ -578,7 +580,7 @@ func (r *Runtime) oauthExcludedModels(cfg *config.Config, provider, authKind str
 // resolveConfigClaudeKey resolves a config claude key.
 func (r *Runtime) resolveConfigClaudeKey(cfg *config.Config, auth *coreauth.Auth) *config.ClaudeKey {
 	// Normalize source data before building the derived payload.
-	if auth == nil || cfg == nil {
+	if auth == nil || cfg == nil || isFileBackedModelAuth(auth) {
 		return nil
 	}
 	var attrKey, attrBase string
@@ -634,7 +636,7 @@ func (r *Runtime) resolveConfigInteractionsKey(cfg *config.Config, auth *coreaut
 }
 
 func resolveConfigGeminiKeyEntry(auth *coreauth.Auth, entries []config.GeminiKey) *config.GeminiKey {
-	if auth == nil {
+	if auth == nil || isFileBackedModelAuth(auth) {
 		return nil
 	}
 	var attrKey, attrBase string
@@ -676,7 +678,7 @@ func resolveConfigGeminiKeyEntry(auth *coreauth.Auth, entries []config.GeminiKey
 // resolveConfigVertexCompatKey resolves a config vertex compat key.
 func (r *Runtime) resolveConfigVertexCompatKey(cfg *config.Config, auth *coreauth.Auth) *config.VertexCompatKey {
 	// Normalize source data before building the derived payload.
-	if auth == nil || cfg == nil {
+	if auth == nil || cfg == nil || isFileBackedModelAuth(auth) {
 		return nil
 	}
 	var attrKey, attrBase string
@@ -733,8 +735,26 @@ func (r *Runtime) resolveConfigMetaKey(cfg *config.Config, auth *coreauth.Auth) 
 	return resolveConfigCodexStyleKey(auth, cfg.MetaKey)
 }
 
-func resolveConfigCodexStyleKey(auth *coreauth.Auth, entries []config.CodexKey) *config.CodexKey {
+func isFileBackedModelAuth(auth *coreauth.Auth) bool {
 	if auth == nil {
+		return false
+	}
+	if auth.Attributes != nil {
+		source := strings.TrimSpace(auth.Attributes["source"])
+		if strings.HasPrefix(source, "config:") {
+			return false
+		}
+		if strings.TrimSpace(auth.Attributes["path"]) != "" || source != "" ||
+			strings.EqualFold(strings.TrimSpace(auth.Attributes[coreauth.AttributePluginAuth]), "true") ||
+			strings.TrimSpace(auth.Attributes["plugin_id"]) != "" {
+			return true
+		}
+	}
+	return strings.TrimSpace(auth.FileName) != ""
+}
+
+func resolveConfigCodexStyleKey(auth *coreauth.Auth, entries []config.CodexKey) *config.CodexKey {
+	if auth == nil || isFileBackedModelAuth(auth) {
 		return nil
 	}
 	var attrKey, attrBase string

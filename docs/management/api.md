@@ -2501,6 +2501,7 @@ Editable fields:
 | `disabled` | boolean or string bool | Updates auth disabled state and status. |
 | `disable-cooling` | boolean or `null` | Credential cooling override. `true` disables cooling, `false` enables it, and `null` clears the override so the credential inherits the global setting. The hyphenated response field is accepted directly by this PATCH route. |
 | `request-retry` | integer or `null` | Additional credential retry-round override. `0` disables additional rounds; `null` or a negative value inherits the global setting. Both `request-retry` and `request_retry` are accepted; when both appear together, `request_retry` takes precedence. |
+| `auth_kind` | string or `null` | Explicit credential kind for file-backed credentials (`apikey` / `api_key` / `api-key`, `oauth` / `oauth2`, or `null` to clear). Updating or clearing `auth_kind` synchronizes the runtime `auth_kind` attribute. For Codex credentials, `use_siwc: true` always takes precedence as `oauth`. |
 | `excluded_models`, `excluded-models` | string array or `null` | Per-credential model exclusion patterns. A non-empty list takes priority over the global OAuth exclusions for this credential (it is not merged with them). `[]` or `null` clears the per-credential list so the credential inherits the current global OAuth exclusions. When both names are provided, `excluded_models` takes precedence. Invalid types, non-string array elements, and nested paths under this field return `400` without applying any changes. |
 | any other nested path | any valid JSON | Sets arbitrary metadata paths such as `token.access_token`. |
 
@@ -2520,7 +2521,7 @@ Manually refreshes OAuth/file-backed credentials through Home's refresh coordina
 | `auth_index` | string | Alternative credential identifier. |
 | `all` | boolean | Refresh all enabled OAuth/file credentials; query form is `all=true`. |
 
-A JSON body is optional when selectors are supplied in the query. Body `name` and `auth_index` take precedence over query values; `all=true` in either place selects all. Without `all`, a name or auth index is required. API-key credentials are not included in this refresh operation.
+A JSON body is optional when selectors are supplied in the query. Body `name` and `auth_index` take precedence over query values; `all=true` in either place selects all. Without `all`, a name or auth index is required. File-backed credentials classified as `apikey` (including `api_key` / `api-key` aliases, except Codex credentials with `use_siwc: true`) are skipped during `all=true` bulk refresh and rejected without performing an upstream OAuth token exchange on single-credential refresh. Copilot officially supports only standard OAuth device-flow token exchange.
 
 Single-credential success returns `{"ok":true,"auth":{...}}`, where `auth` has the `/credentials` entry shape. Batch success returns:
 

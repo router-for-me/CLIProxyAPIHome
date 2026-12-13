@@ -1063,6 +1063,7 @@ func quotaAuthFromRecord(record *AuthRecord) (*coreauth.Auth, error) {
 	auth.ID = strings.TrimSpace(record.UUID)
 	auth.Index = firstNonEmptyQuotaString(record.Index, record.UUID)
 	auth.Provider = strings.TrimSpace(record.Provider)
+	coreauth.ReconcileLegacyFileAuthKind(auth)
 	return auth, nil
 }
 
@@ -1874,6 +1875,9 @@ func quotaCredentialType(auth *coreauth.Auth) string {
 	if strings.Contains(strings.ToLower(auth.Provider), "vertex") {
 		return "vertex"
 	}
+	if coreauth.IsCodexUseSIWC(auth) {
+		return "oauth"
+	}
 	if auth.Attributes != nil {
 		if credentialType := normalizeQuotaCredentialType(auth.Attributes["auth_kind"]); credentialType != "" {
 			return credentialType
@@ -1883,6 +1887,9 @@ func quotaCredentialType(auth *coreauth.Auth) string {
 		return credentialType
 	}
 	if auth.Attributes != nil && strings.HasPrefix(strings.TrimSpace(auth.Attributes["source"]), "config:") {
+		return "provider_api_key"
+	}
+	if auth.AuthKind() == coreauth.AuthKindAPIKey {
 		return "provider_api_key"
 	}
 	if auth.Metadata != nil && strings.TrimSpace(firstQuotaMetadataString(auth.Metadata, "type")) != "" {

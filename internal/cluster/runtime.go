@@ -778,15 +778,7 @@ func authIndexFromRecord(record *AuthRecord, auth *coreauth.Auth) AuthIndex {
 		item.NextRetryAfter = auth.NextRetryAfter
 		item.Quota = auth.Quota
 		item.ModelStates = auth.ModelStates
-		item.Attributes = cloneStringMap(auth.Attributes)
-		if kind := auth.AuthKind(); kind != "" {
-			if item.Attributes == nil {
-				item.Attributes = make(map[string]string, 1)
-			}
-			if strings.TrimSpace(item.Attributes["auth_kind"]) == "" {
-				item.Attributes["auth_kind"] = kind
-			}
-		}
+		item.Attributes = authIndexAttributes(auth)
 		item.ModelMetadata = modelMetadataFromAuth(auth)
 		item.DisableCooling = disableCooling
 		if item.Version == 0 {
@@ -794,6 +786,24 @@ func authIndexFromRecord(record *AuthRecord, auth *coreauth.Auth) AuthIndex {
 		}
 	}
 	return item
+}
+
+// authIndexAttributes returns cloned index attributes with effective auth_kind
+// projected for minimal runtime consumers (including Codex SIWC OAuth precedence).
+func authIndexAttributes(auth *coreauth.Auth) map[string]string {
+	if auth == nil {
+		return nil
+	}
+	attrs := cloneStringMap(auth.Attributes)
+	if kind := auth.AuthKind(); kind != "" {
+		if attrs == nil {
+			attrs = make(map[string]string, 1)
+		}
+		if strings.TrimSpace(attrs["auth_kind"]) == "" || coreauth.IsCodexUseSIWC(auth) {
+			attrs["auth_kind"] = kind
+		}
+	}
+	return attrs
 }
 
 // authFromIndex derives auth from index.
@@ -886,6 +896,9 @@ func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 		metadata["request_scoped_errors"] = cloneMetadataValue(rules)
 	} else if rules, exists := auth.Metadata["request-scoped-errors"]; exists && rules != nil {
 		metadata["request_scoped_errors"] = cloneMetadataValue(rules)
+	}
+	if rawKind, ok := auth.Metadata["auth_kind"].(string); ok && strings.TrimSpace(rawKind) != "" {
+		metadata["auth_kind"] = strings.TrimSpace(rawKind)
 	}
 	if weight, exists := auth.Metadata["weight"]; exists {
 		metadata["weight"] = weight

@@ -208,7 +208,7 @@ func (c *RefreshController) applyForwardedRefreshFailureInMemory(ctx context.Con
 	if !ok || auth == nil {
 		auth, ok = core.GetByID(authUUID)
 	}
-	if !ok || auth == nil {
+	if !ok || auth == nil || auth.AuthKind() == coreauth.AuthKindAPIKey {
 		return nil
 	}
 	now := time.Now().UTC()
@@ -320,6 +320,11 @@ func (c *RefreshController) refreshLocal(ctx context.Context, authIndex, observe
 	var beforeClaim *coreauth.Auth
 	skipRefresh := false
 	leased, _, leaseClaimed, errClaim := c.repo.MutateAuth(refreshCtx, targetUUID, "refresh-claim", func(auth *coreauth.Auth) bool {
+		if auth.AuthKind() == coreauth.AuthKindAPIKey {
+			refreshErr = coreauth.ErrRefreshUnsupported
+			skipRefresh = true
+			return false
+		}
 		if auth.Disabled || auth.Status == coreauth.StatusDisabled {
 			refreshErr = newClusterUnauthorizedRefreshError()
 			if snapshot := auth.Clone(); snapshot.LastError != nil && strings.EqualFold(strings.TrimSpace(snapshot.LastError.Code), "authentication_error") {
@@ -476,9 +481,15 @@ func (c *RefreshController) finalizeRefreshLease(ctx context.Context, targetUUID
 			disabledTarget = true
 			return true
 		}
-		if coreauth.AuthIsNewerThanObserved(current, coreauth.AccessTokenSHA256(leased)) || codexRefreshGrantReplaced(current, leased) {
+		if coreauth.AuthIsNewerThanObserved(current, coreauth.AccessTokenSHA256(leased)) ||
+			codexRefreshGrantReplaced(current, leased) ||
+			authKindRefreshSuperseded(current, leased) {
 			clearRefreshLease(current)
-			if beforeClaim != nil && current.NextRefreshAfter.Equal(leased.NextRefreshAfter) {
+			if current.AuthKind() == coreauth.AuthKindAPIKey {
+				if current.NextRefreshAfter.Equal(leased.NextRefreshAfter) {
+					current.NextRefreshAfter = time.Time{}
+				}
+			} else if beforeClaim != nil && current.NextRefreshAfter.Equal(leased.NextRefreshAfter) {
 				current.NextRefreshAfter = beforeClaim.NextRefreshAfter
 			}
 			refreshSuperseded = true
@@ -561,6 +572,19 @@ func codexRefreshGrantReplaced(current, before *coreauth.Auth) bool {
 	return strings.TrimSpace(currentToken) != strings.TrimSpace(beforeToken)
 }
 
+func authKindRefreshSuperseded(current, before *coreauth.Auth) bool {
+	if current == nil {
+		return false
+	}
+	if current.AuthKind() == coreauth.AuthKindAPIKey {
+		return true
+	}
+	if before != nil && current.AuthKind() != before.AuthKind() {
+		return true
+	}
+	return false
+}
+
 func mergeClusterRefreshOutcome(current, base, refreshed *coreauth.Auth, errRefresh error, now time.Time) *coreauth.Auth {
 	if current == nil {
 		return refreshed
@@ -570,7 +594,7 @@ func mergeClusterRefreshOutcome(current, base, refreshed *coreauth.Auth, errRefr
 		return merged
 	}
 	refreshed = refreshed.Clone()
-	if codexRefreshGrantReplaced(current, base) {
+	if codexRefreshGrantReplaced(current, base) || authKindRefreshSuperseded(current, base) {
 		return merged
 	}
 	if errRefresh == nil {

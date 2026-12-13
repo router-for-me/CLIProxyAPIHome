@@ -21,11 +21,13 @@ import (
 )
 
 type ImportOptions struct {
-	ConfigPath           string
-	AuthDir              string
-	Repository           *Repository
-	NodeHeartbeatTimeout time.Duration
-	Now                  time.Time
+	ConfigPath              string
+	AuthDir                 string
+	Repository              *Repository
+	NodeHeartbeatTimeout    time.Duration
+	Now                     time.Time
+	PluginAuthParser        synthesizer.PluginAuthParser
+	PluginAuthParserFactory func(ctx context.Context, cfg *appconfig.Config, authDir string) (synthesizer.PluginAuthParser, func())
 }
 
 type ImportStats struct {
@@ -134,7 +136,15 @@ func ImportLocalState(ctx context.Context, opts ImportOptions) (ImportStats, err
 	if errConfigAuths := collectImportConfigAuths(ctx, opts.Repository, cfg, authDir, now, pendingAuths, &authOrder, &stats); errConfigAuths != nil {
 		return stats, errConfigAuths
 	}
-	if errFileAuths := collectImportAuthFiles(cfg, authDir, now, pendingAuths, &authOrder, &stats); errFileAuths != nil {
+	pluginParser := opts.PluginAuthParser
+	if pluginParser == nil && opts.PluginAuthParserFactory != nil && cfg != nil && cfg.Plugins.Enabled {
+		var cleanupPluginParser func()
+		pluginParser, cleanupPluginParser = opts.PluginAuthParserFactory(ctx, cfg, authDir)
+		if cleanupPluginParser != nil {
+			defer cleanupPluginParser()
+		}
+	}
+	if errFileAuths := collectImportAuthFiles(cfg, authDir, now, pluginParser, pendingAuths, &authOrder, &stats); errFileAuths != nil {
 		return stats, errFileAuths
 	}
 	if errValidate := validateImportCredentialCollisions(ctx, opts.Repository, pendingAuths, authOrder); errValidate != nil {
@@ -588,7 +598,7 @@ func collectImportConfigAuths(ctx context.Context, repo *Repository, cfg *appcon
 	return nil
 }
 
-func collectImportAuthFiles(cfg *appconfig.Config, authDir string, now time.Time, pending map[string]*coreauth.Auth, order *[]string, stats *ImportStats) error {
+func collectImportAuthFiles(cfg *appconfig.Config, authDir string, now time.Time, pluginParser synthesizer.PluginAuthParser, pending map[string]*coreauth.Auth, order *[]string, stats *ImportStats) error {
 	if strings.TrimSpace(authDir) == "" {
 		return nil
 	}
@@ -621,11 +631,12 @@ func collectImportAuthFiles(cfg *appconfig.Config, authDir string, now time.Time
 
 		currentFileUUID := fileUUID
 		sctx := &synthesizer.SynthesisContext{
-			Config:      cfg,
-			AuthDir:     authDir,
-			Now:         now,
-			IDGenerator: synthesizer.NewStableIDGenerator(),
-			ClusterMode: true,
+			Config:           cfg,
+			AuthDir:          authDir,
+			Now:              now,
+			IDGenerator:      synthesizer.NewStableIDGenerator(),
+			ClusterMode:      true,
+			PluginAuthParser: pluginParser,
 		}
 		sctx.UUIDForAuth = func(auth *coreauth.Auth) string {
 			_ = auth
@@ -634,6 +645,9 @@ func collectImportAuthFiles(cfg *appconfig.Config, authDir string, now time.Time
 
 		auths, errSynthesize := synthesizer.SynthesizeAuthFile(sctx, fullPath, updatedPayload)
 		if errSynthesize != nil {
+			if len(auths) == 0 {
+				return fmt.Errorf("import auth file %s: %w", entry.Name(), errSynthesize)
+			}
 			// Imported files are existing credentials: keep them with only their valid exclusion rules.
 			log.WithError(errSynthesize).Warnf("ignoring invalid excluded models in auth file %s", entry.Name())
 		}

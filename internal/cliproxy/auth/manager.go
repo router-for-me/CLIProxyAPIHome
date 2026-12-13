@@ -727,6 +727,38 @@ func (m *Manager) updateWithAcceptance(ctx context.Context, auth *Auth) (*Auth, 
 	return m.applyUpdateLocked(ctx, auth)
 }
 
+// updateRefreshResult atomically verifies under the per-auth update lock that
+// the credential has not been switched to API-key auth or another auth_kind
+// before committing an in-flight OAuth refresh outcome.
+func (m *Manager) updateRefreshResult(ctx context.Context, base, auth *Auth) (*Auth, bool, error) {
+	if m == nil {
+		return nil, false, fmt.Errorf("auth manager: nil manager")
+	}
+	if auth == nil || strings.TrimSpace(auth.ID) == "" {
+		return nil, false, fmt.Errorf("auth manager: missing auth id")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unlockUpdate := m.updateLocks.lock(auth.ID)
+	defer unlockUpdate()
+
+	m.mu.RLock()
+	current, ok := m.auths[auth.ID]
+	var currentClone *Auth
+	if ok && current != nil {
+		currentClone = current.Clone()
+	}
+	m.mu.RUnlock()
+	if !ok || currentClone == nil {
+		return nil, false, fmt.Errorf("auth manager: auth not found")
+	}
+	if currentClone.AuthKind() == AuthKindAPIKey || (base != nil && currentClone.AuthKind() != base.AuthKind()) {
+		return currentClone, false, nil
+	}
+	return m.applyUpdateLocked(ctx, auth)
+}
+
 func (m *Manager) applyUpdateLocked(ctx context.Context, auth *Auth) (*Auth, bool, error) {
 	now := time.Now().UTC()
 
@@ -2255,7 +2287,7 @@ func (m *Manager) executionModelCandidates(auth *Auth, routeModel string) []stri
 // shouldRefresh reports whether should refresh.
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	// Resolve credential context before calling upstream OAuth services.
-	if authRefreshDisabled(a) || m.shouldSkipAntigravityTOSRefresh(a) {
+	if authRefreshDisabled(a) || a.AuthKind() == AuthKindAPIKey || m.shouldSkipAntigravityTOSRefresh(a) {
 		return false
 	}
 	if !a.NextRefreshAfter.IsZero() && now.Before(a.NextRefreshAfter) {
@@ -2580,6 +2612,39 @@ func hasHigherPriorityExecutionError(auth *Auth, now time.Time) bool {
 		return true
 	}
 	return auth.LastError != nil && !isRefreshAcquisitionState(auth)
+}
+
+// ClearAPIKeyRefreshBlock clears OAuth refresh-acquisition dispatch blocks on an
+// API-key credential while preserving manual disable state, active quota cooldowns,
+// and non-refresh execution errors.
+func ClearAPIKeyRefreshBlock(auth *Auth, now time.Time) {
+	if auth == nil || auth.AuthKind() != AuthKindAPIKey {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	matchingRefreshLastErr := auth.LastRefreshError != nil && auth.LastError != nil &&
+		auth.LastError.Code == auth.LastRefreshError.Code &&
+		auth.LastError.Message == auth.LastRefreshError.Message
+	auth.NextRefreshAfter = time.Time{}
+	auth.LastRefreshError = nil
+	if isRefreshAcquisitionState(auth) || matchingRefreshLastErr {
+		wasDisabled := auth.Disabled
+		prevStatus := auth.Status
+		if matchingRefreshLastErr {
+			auth.LastError = nil
+		}
+		if wasDisabled || prevStatus == StatusDisabled {
+			auth.Disabled = false
+			auth.Status = StatusActive
+		}
+		clearRefreshDispatchBlock(auth, now)
+		if wasDisabled || prevStatus == StatusDisabled {
+			auth.Disabled = wasDisabled
+			auth.Status = StatusDisabled
+		}
+	}
 }
 
 func clearRefreshDispatchBlock(auth *Auth, now time.Time) {
@@ -2936,7 +3001,7 @@ func isTerminalRefreshAuthError(errRefresh error) bool {
 }
 
 func authSupportsBuiltInRefresh(auth *Auth) bool {
-	if auth == nil {
+	if auth == nil || auth.AuthKind() == AuthKindAPIKey {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
@@ -3397,11 +3462,23 @@ func (m *Manager) RefreshNowObserved(ctx context.Context, authIndex, observedAcc
 	}
 
 	refreshCtx, cancelRefresh := withRefreshProviderTimeout(ctx)
-	updated, handledPluginRefresh, errRefresh := m.refreshViaPlugin(refreshCtx, target)
-	refreshAttempted := handledPluginRefresh
+	var (
+		updated              *Auth
+		handledPluginRefresh bool
+		errRefresh           error
+	)
+	if target.AuthKind() == AuthKindAPIKey {
+		cancelRefresh()
+		return nil, cloneError(ErrRefreshUnsupported)
+	}
+	refreshAttempted := false
+	updated, handledPluginRefresh, errRefresh = m.refreshViaPlugin(refreshCtx, target)
+	refreshAttempted = handledPluginRefresh
 	if !handledPluginRefresh {
 		refreshAttempted = authSupportsBuiltInRefresh(target)
-		updated, errRefresh = refreshCredential(refreshCtx, cfg, target.Clone(), m.AuthRoundTripper(target))
+		if refreshAttempted {
+			updated, errRefresh = refreshCredential(refreshCtx, cfg, target.Clone(), m.AuthRoundTripper(target))
+		}
 	}
 	cancelRefresh()
 	now = time.Now().UTC()
@@ -3412,9 +3489,12 @@ func (m *Manager) RefreshNowObserved(ctx context.Context, authIndex, observedAcc
 		snapshot := target.Clone()
 		refreshFailure := ApplyRefreshFailureState(snapshot, errRefresh, now)
 		logCredentialRefreshFailure(ctx, snapshot, refreshFailure)
-		updatedPersisted, errUpdate := m.Update(ctx, snapshot)
+		updatedPersisted, accepted, errUpdate := m.updateRefreshResult(ctx, target, snapshot)
 		if errUpdate != nil {
 			return nil, errUpdate
+		}
+		if !accepted && updatedPersisted != nil && (updatedPersisted.AuthKind() == AuthKindAPIKey || updatedPersisted.AuthKind() != target.AuthKind()) {
+			return updatedPersisted, nil
 		}
 		if authRefreshDisabled(updatedPersisted) {
 			if updatedPersisted.LastError != nil && strings.EqualFold(strings.TrimSpace(updatedPersisted.LastError.Code), refreshAuthErrorCode) {
@@ -3437,9 +3517,12 @@ func (m *Manager) RefreshNowObserved(ctx context.Context, authIndex, observedAcc
 	if !refreshAttempted {
 		snapshot := target.Clone()
 		ApplyUnsupportedRefreshBackoff(snapshot, now)
-		updatedPersisted, errUpdate := m.Update(ctx, snapshot)
+		updatedPersisted, accepted, errUpdate := m.updateRefreshResult(ctx, target, snapshot)
 		if errUpdate != nil {
 			return nil, errUpdate
+		}
+		if !accepted && updatedPersisted != nil && (updatedPersisted.AuthKind() == AuthKindAPIKey || updatedPersisted.AuthKind() != target.AuthKind()) {
+			return updatedPersisted, nil
 		}
 		if authRefreshDisabled(updatedPersisted) {
 			if updatedPersisted.LastError != nil && strings.EqualFold(strings.TrimSpace(updatedPersisted.LastError.Code), refreshAuthErrorCode) {
@@ -3469,9 +3552,12 @@ func (m *Manager) RefreshNowObserved(ctx context.Context, authIndex, observedAcc
 	if m.shouldRefresh(updated, now) {
 		updated.NextRefreshAfter = now.Add(refreshIneffectiveBackoff)
 	}
-	updatedPersisted, refreshAccepted, errUpdate := m.updateWithAcceptance(ctx, updated)
+	updatedPersisted, refreshAccepted, errUpdate := m.updateRefreshResult(ctx, target, updated)
 	if errUpdate != nil {
 		return nil, errUpdate
+	}
+	if !refreshAccepted && updatedPersisted != nil && (updatedPersisted.AuthKind() == AuthKindAPIKey || updatedPersisted.AuthKind() != target.AuthKind()) {
+		return updatedPersisted, nil
 	}
 	if authRefreshDisabled(updatedPersisted) {
 		if updatedPersisted.LastError != nil && strings.EqualFold(strings.TrimSpace(updatedPersisted.LastError.Code), refreshAuthErrorCode) {
@@ -3514,11 +3600,23 @@ func (m *Manager) RefreshAuthCredential(ctx context.Context, target *Auth) (*Aut
 	}
 
 	refreshCtx, cancelRefresh := withRefreshProviderTimeout(ctx)
-	updated, handledPluginRefresh, errRefresh := m.refreshViaPlugin(refreshCtx, target)
-	refreshAttempted := handledPluginRefresh
+	var (
+		updated              *Auth
+		handledPluginRefresh bool
+		errRefresh           error
+	)
+	if target.AuthKind() == AuthKindAPIKey {
+		cancelRefresh()
+		return target.Clone(), cloneError(ErrRefreshUnsupported)
+	}
+	refreshAttempted := false
+	updated, handledPluginRefresh, errRefresh = m.refreshViaPlugin(refreshCtx, target)
+	refreshAttempted = handledPluginRefresh
 	if !handledPluginRefresh {
 		refreshAttempted = authSupportsBuiltInRefresh(target)
-		updated, errRefresh = refreshCredential(refreshCtx, cfg, target.Clone(), m.AuthRoundTripper(target))
+		if refreshAttempted {
+			updated, errRefresh = refreshCredential(refreshCtx, cfg, target.Clone(), m.AuthRoundTripper(target))
+		}
 	}
 	cancelRefresh()
 	now := time.Now().UTC()
@@ -3606,15 +3704,18 @@ func (m *Manager) refreshAuth(ctx context.Context, authID string) *Auth {
 	updated, errRefresh := m.RefreshAuthCredential(ctx, current)
 	if errRefresh != nil {
 		if updated != nil {
-			if _, errUpdate := m.Update(ctx, updated); errUpdate != nil {
+			if _, _, errUpdate := m.updateRefreshResult(ctx, beforeRefresh, updated); errUpdate != nil {
 				logEntryWithRequestID(ctx).Warnf("auth refresh failure state update failed | auth=%s provider=%s err=%v", authID, current.Provider, errUpdate)
 			}
 		}
 		return nil
 	}
-	updatedPersisted, errUpdate := m.Update(ctx, updated)
+	updatedPersisted, accepted, errUpdate := m.updateRefreshResult(ctx, beforeRefresh, updated)
 	if errUpdate != nil {
 		logEntryWithRequestID(ctx).Warnf("auth refresh state update failed | auth=%s provider=%s err=%v", authID, current.Provider, errUpdate)
+		return nil
+	}
+	if !accepted {
 		return nil
 	}
 	resumeRefreshedModels(updatedPersisted.ID, refreshedUnauthorizedModels(beforeRefresh, updatedPersisted))

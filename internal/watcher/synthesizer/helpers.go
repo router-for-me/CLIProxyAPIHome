@@ -99,7 +99,8 @@ func SyncOAuthExcludedModelsAttributes(auth *coreauth.Auth) error {
 		delete(auth.Attributes, "excluded_models")
 		delete(auth.Attributes, "excluded_models_hash")
 	}
-	ApplyAuthExcludedModelsMeta(auth, excluded, "oauth")
+	coreauth.ReconcileLegacyFileAuthKind(auth)
+	ApplyAuthExcludedModelsMeta(auth, excluded, resolveSynthesizedFileAuthKind(auth))
 	return errExcluded
 }
 

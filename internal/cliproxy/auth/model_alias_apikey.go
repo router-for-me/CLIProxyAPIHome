@@ -425,7 +425,7 @@ type apiKeyConfigEntry interface {
 // resolveAPIKeyConfig resolves an api key config.
 func resolveAPIKeyConfig[T apiKeyConfigEntry](entries []T, auth *Auth) *T {
 	// Normalize source data before building the derived payload.
-	if auth == nil || len(entries) == 0 {
+	if auth == nil || len(entries) == 0 || isFileBackedAPIKeyAuth(auth) {
 		return nil
 	}
 	attrKey, attrBase := "", ""
@@ -495,9 +495,28 @@ func resolveClaudeAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internal
 	return resolveAPIKeyConfig(cfg.ClaudeKey, auth)
 }
 
+func isFileBackedAPIKeyAuth(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	if auth.Attributes != nil {
+		source := strings.TrimSpace(auth.Attributes["source"])
+		if strings.HasPrefix(source, "config:") {
+			return false
+		}
+		if strings.TrimSpace(auth.Attributes["path"]) != "" || source != "" {
+			return true
+		}
+	}
+	if hasPluginAuthProvenance(auth) {
+		return true
+	}
+	return strings.TrimSpace(auth.FileName) != ""
+}
+
 // resolveCodexAPIKeyConfig resolves a codex api key config.
 func resolveCodexAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.CodexKey {
-	if cfg == nil {
+	if cfg == nil || auth == nil || isFileBackedAPIKeyAuth(auth) {
 		return nil
 	}
 	return resolveAPIKeyConfig(cfg.CodexKey, auth)
@@ -592,6 +611,9 @@ func resolveUpstreamModelForVertexAPIKey(cfg *internalconfig.Config, auth *Auth,
 
 // resolveUpstreamModelForOpenAICompatAPIKey resolves an upstream model for open ai compat api key.
 func resolveUpstreamModelForOpenAICompatAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
+	if auth == nil || (auth.AuthKind() == AuthKindAPIKey && isFileBackedAPIKeyAuth(auth)) {
+		return ""
+	}
 	providerKey := ""
 	compatName := ""
 	if auth != nil && len(auth.Attributes) > 0 {
