@@ -68,6 +68,54 @@ func (r *pluginUsageIngestionRuntime) RecordUsagePayload(ctx context.Context, pa
 	return r.Runtime.RecordUsagePayload(ctx, payload)
 }
 
+func TestUsageIngestionStateOnlyUpdatesCredentialWithoutRecordingUsage(t *testing.T) {
+	db, rt := newUsageIngestionTestRuntime(t, true)
+	sink := &capturingUsageSink{}
+	runtime := &pluginUsageIngestionRuntime{Runtime: rt, sink: sink}
+	env := dispatch.Env{Runtime: rt, NodeID: "state-only-cpa"}
+	now := time.Now().UTC()
+	at := now.Add(-time.Minute)
+	ctx := t.Context()
+	success := fmt.Sprintf(`{"timestamp":%q,"auth_index":"usage-ingestion-auth","provider":"codex","model":"gpt-5","execution_id":"completed","failed":false}`, at.Format(time.RFC3339Nano))
+	if reply := ingestUsagePayload(ctx, env, runtime, success, now); reply.Kind != dispatch.ReplyKindInteger {
+		t.Fatalf("success reply = %+v", reply)
+	}
+	late := fmt.Sprintf(`{"timestamp":%q,"auth_index":"usage-ingestion-auth","provider":"codex","model":"gpt-5","execution_id":"late-state","executor_type":"home-result","failed":true,"fail":{"status_code":429,"retry_after_ns":3600000000000,"credential_scope":true,"state_only":true}}`, at.Add(time.Second).Format(time.RFC3339Nano))
+	runtime.feedbackErr = errors.New("scheduler feedback unavailable")
+	if reply := ingestUsagePayload(ctx, env, runtime, late, now); reply.Kind != dispatch.ReplyKindRedisError {
+		t.Fatalf("feedback error reply = %+v", reply)
+	}
+	runtime.feedbackErr = nil
+	for i := 0; i < 2; i++ {
+		if reply := ingestUsagePayload(ctx, env, runtime, late, now); reply.Kind != dispatch.ReplyKindInteger {
+			t.Fatalf("state-only delivery %d reply = %+v", i, reply)
+		}
+	}
+
+	repo := cluster.NewRepository(db)
+	auth, _, errGet := repo.GetAuth(ctx, "usage-ingestion-auth")
+	if errGet != nil {
+		t.Fatal(errGet)
+	}
+	if !auth.Quota.Exceeded || auth.Quota.Reason != "credential_quota" {
+		t.Fatalf("state-only feedback did not persist the credential cooldown: %+v", auth.Quota)
+	}
+	local, ok := rt.CoreManager().GetByID(auth.ID)
+	if !ok || local.Success != 1 || local.Failed != 0 {
+		t.Fatalf("state-only feedback changed local request counts: %+v", local)
+	}
+	overview, errOverview := repo.UsageObservabilityOverview(ctx, cluster.UsageObservabilityOverviewQuery{Interval: "hour"})
+	if errOverview != nil {
+		t.Fatal(errOverview)
+	}
+	if totals := overview.Totals; totals.RequestCount != 1 || totals.FailedCount != 0 {
+		t.Fatalf("usage counted state-only feedback: requests=%d failed=%d", totals.RequestCount, totals.FailedCount)
+	}
+	if count := len(sink.records); count != 1 || runtime.persistCalls.Load() != 1 {
+		t.Fatalf("usage pipeline received state-only feedback: plugin records=%d persistence calls=%d", count, runtime.persistCalls.Load())
+	}
+}
+
 func TestUsageIngestionPreservesPluginHeadersWithoutPersistingSecrets(t *testing.T) {
 	db, rt := newUsageIngestionTestRuntime(t, true)
 	sink := &capturingUsageSink{}
