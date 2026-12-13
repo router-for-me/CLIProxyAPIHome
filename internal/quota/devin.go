@@ -14,14 +14,7 @@ import (
 )
 
 func (c *Collector) probeDevin(ctx context.Context, auth *coreauth.Auth) (probeResult, *probeError) {
-	token := quotaMetadataString(auth.Metadata, "api_key", "session_token", "access_token", "accessToken")
-	if token == "" {
-		for _, key := range []string{"api_key", "session_token", "token"} {
-			if token = strings.TrimSpace(auth.Attributes[key]); token != "" {
-				break
-			}
-		}
-	}
+	token := coreauth.DevinSessionToken(auth)
 	if token == "" {
 		return probeResult{}, &probeError{code: "AUTH_TOKEN_UNAVAILABLE", message: "Credential session token is unavailable.", retryable: true}
 	}

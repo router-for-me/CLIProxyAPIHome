@@ -155,7 +155,7 @@ func upsertQuotaFromUsageRecord(ctx context.Context, db *gorm.DB, usage *UsageRe
 		if errAuth != nil {
 			return errAuth
 		}
-		credentialType := quotaCredentialType(auth)
+		credentialType := QuotaCredentialType(auth)
 		if usage.QuotaIdentityKey != quotaUsageIdentityKey(credentialProvider, credentialType) {
 			return nil
 		}
@@ -185,7 +185,7 @@ func resolveQuotaUsageCredential(ctx context.Context, tx *gorm.DB, authIndex str
 	if errAuth != nil {
 		return AuthRecord{}, "", false, errAuth
 	}
-	credentialType := quotaCredentialType(auth)
+	credentialType := QuotaCredentialType(auth)
 	if !quotaCredentialCollectorPlanned(provider, credentialType) {
 		return AuthRecord{}, "", false, nil
 	}

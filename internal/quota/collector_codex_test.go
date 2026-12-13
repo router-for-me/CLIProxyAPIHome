@@ -323,38 +323,23 @@ func quotaIntPtr(value int) *int {
 	return &value
 }
 
-func TestQuotaExplicitAuthKindFallsBackFromUnrecognizedPluginAttrToMetadata(t *testing.T) {
-	pluginAPIKey := &coreauth.Auth{
-		ID:       "codex-plugin-setup-apikey",
-		Provider: "codex",
-		Attributes: map[string]string{
-			"auth_kind": "setup_token",
-		},
-		Metadata: map[string]any{
-			"type":         "codex",
-			"auth_kind":    "apikey",
-			"access_token": "sk-plugin",
-		},
-	}
-	if got := quotaExplicitAuthKind(pluginAPIKey); got != "provider_api_key" {
-		t.Fatalf("quotaExplicitAuthKind(setup_token attr + apikey meta) = %q, want provider_api_key", got)
-	}
-	if !quotaProviderAPIKeyAuth(pluginAPIKey) {
-		t.Fatal("quotaProviderAPIKeyAuth(setup_token attr + apikey meta) = false, want true")
-	}
-
-	pluginAttrAPIKey := &coreauth.Auth{
-		ID:       "codex-plugin-setup-attr-key",
-		Provider: "codex",
-		Attributes: map[string]string{
-			"auth_kind": "setup_token",
-			"api_key":   "sk-plugin-key",
-		},
-		Metadata: map[string]any{
-			"type": "codex",
-		},
-	}
-	if !quotaProviderAPIKeyAuth(pluginAttrAPIKey) {
-		t.Fatal("quotaProviderAPIKeyAuth(setup_token + Attributes[api_key] + Metadata[type]) = false, want true")
+func TestQuotaProbeSkipsPluginAPIKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		attrKey, metaKind string
+	}{
+		{name: "metadata identifies API key", metaKind: "api-key"},
+		{name: "attribute contains API key", attrKey: "sk-plugin-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &coreauth.Auth{
+				ID: t.Name(), Provider: "codex", Status: coreauth.StatusActive,
+				Attributes: map[string]string{"auth_kind": "setup_token", "api_key": tc.attrKey},
+				Metadata:   map[string]any{"type": "codex", "auth_kind": tc.metaKind, "access_token": "sk-plugin"},
+			}
+			if quotaProbeEligible(a) {
+				t.Fatal("plugin API key was eligible for an OAuth quota probe")
+			}
+		})
 	}
 }

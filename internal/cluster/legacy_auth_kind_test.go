@@ -220,7 +220,7 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 		if errQuota != nil {
 			t.Fatalf("quotaAuthFromRecord() error = %v", errQuota)
 		}
-		if got := quotaCredentialType(qLoaded); got != "oauth" {
+		if got := QuotaCredentialType(qLoaded); got != "oauth" {
 			t.Fatalf("plugin built-in provider quotaCredentialType = %q, want oauth", got)
 		}
 	})
@@ -270,8 +270,8 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 		if errQuota != nil {
 			t.Fatalf("quotaAuthFromRecord(legacy) error = %v", errQuota)
 		}
-		if got := quotaCredentialType(qAuth); got != "provider_api_key" {
-			t.Fatalf("quotaCredentialType(legacy kimi apikey) = %q, want provider_api_key", got)
+		if got := QuotaCredentialType(qAuth); got != "provider_api_key" {
+			t.Fatalf("QuotaCredentialType(legacy kimi apikey) = %q, want provider_api_key", got)
 		}
 
 		codexSIWCRec := makeRecord(&coreauth.Auth{
@@ -289,8 +289,8 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 		if errCodex != nil {
 			t.Fatalf("quotaAuthFromRecord(codex SIWC) error = %v", errCodex)
 		}
-		if got := quotaCredentialType(codexQuotaAuth); got != "oauth" {
-			t.Fatalf("quotaCredentialType(codex SIWC) = %q, want oauth", got)
+		if got := QuotaCredentialType(codexQuotaAuth); got != "oauth" {
+			t.Fatalf("QuotaCredentialType(codex SIWC) = %q, want oauth", got)
 		}
 
 		nonCodexSIWCRec := makeRecord(&coreauth.Auth{
@@ -308,8 +308,8 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 		if errNonCodex != nil {
 			t.Fatalf("quotaAuthFromRecord(non-codex SIWC) error = %v", errNonCodex)
 		}
-		if got := quotaCredentialType(nonCodexQuotaAuth); got != "provider_api_key" {
-			t.Fatalf("quotaCredentialType(non-codex use_siwc apikey) = %q, want provider_api_key", got)
+		if got := QuotaCredentialType(nonCodexQuotaAuth); got != "provider_api_key" {
+			t.Fatalf("QuotaCredentialType(non-codex use_siwc apikey) = %q, want provider_api_key", got)
 		}
 	})
 
@@ -711,7 +711,7 @@ func TestPluginAuthWithCompatNameIsNotOpenAICompatConfigAuth(t *testing.T) {
 		},
 		Metadata: map[string]any{"type": "codex"},
 	}
-	if got := quotaCredentialType(pluginSetupAttrKey); got != "provider_api_key" {
-		t.Fatalf("quotaCredentialType(setup_token + Attributes[api_key] + Metadata[type]) = %q, want provider_api_key", got)
+	if got := QuotaCredentialType(pluginSetupAttrKey); got != "provider_api_key" {
+		t.Fatalf("QuotaCredentialType(setup_token + Attributes[api_key] + Metadata[type]) = %q, want provider_api_key", got)
 	}
 }

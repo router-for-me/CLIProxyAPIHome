@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -651,27 +650,25 @@ func TestCollectorEnforcesSQLiteSingleWriter(t *testing.T) {
 		seedCollectorAuth(t, repo, fmt.Sprintf("codex-concurrency-%d", index), map[string]any{"type": "codex", "access_token": "probe-secret"})
 	}
 
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseProbes := func() { releaseOnce.Do(func() { close(release) }) }
-	defer releaseProbes()
-	// Codex performs an independent reset-credit detail request after usage, so
-	// leave enough signal capacity for both requests per credential. Concurrency
-	// is still measured by current/maximum below.
-	started := make(chan struct{}, 16)
+	client := &http.Client{}
+	collector := NewCollector(repo, Options{
+		Owner: "home-a", ProviderConcurrency: 2, Now: func() time.Time { return now },
+		HTTPClient: func(*coreauth.Auth, time.Duration) (*http.Client, error) { return client, nil },
+	})
+	t.Cleanup(collector.Stop)
+	slots := collector.quotaSemaphore("codex")
+	if cap(slots) != 1 || slots != collector.quotaSemaphore("claude") {
+		t.Fatal("SQLite providers must share one probe slot")
+	}
+	// Check the slot while the request is in flight. Database write latency
+	// must not determine whether the concurrency assertion passes.
 	var current atomic.Int32
-	var maximum atomic.Int32
-	client := &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+	client.Transport = roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 		active := current.Add(1)
-		for {
-			observed := maximum.Load()
-			if active <= observed || maximum.CompareAndSwap(observed, active) {
-				break
-			}
+		defer current.Add(-1)
+		if active != 1 || len(slots) != 1 {
+			t.Errorf("active probes = %d, occupied slots = %d, want one of each", active, len(slots))
 		}
-		started <- struct{}{}
-		<-release
-		current.Add(-1)
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     make(http.Header),
@@ -679,35 +676,14 @@ func TestCollectorEnforcesSQLiteSingleWriter(t *testing.T) {
 				`{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_after_seconds":600}}}`,
 			)),
 		}, nil
-	})}
-	collector := NewCollector(repo, Options{
-		Owner: "home-a", ProviderConcurrency: 2, Now: func() time.Time { return now },
-		HTTPClient: func(*coreauth.Auth, time.Duration) (*http.Client, error) { return client, nil },
 	})
-	done := make(chan struct{})
-	go func() {
-		collector.collect(context.Background())
-		close(done)
-	}()
-
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("collector did not start a probe")
-	}
-	select {
-	case <-started:
-		t.Fatal("collector exceeded the configured concurrency limit before a slot was released")
-	case <-time.After(50 * time.Millisecond):
-	}
-	releaseProbes()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("collector did not complete after releasing probe slots")
-	}
-	if maximum.Load() != 1 {
-		t.Fatalf("maximum concurrent probes = %d, want 1", maximum.Load())
+	collector.collect(t.Context())
+	for index := 0; index < 4; index++ {
+		id := fmt.Sprintf("codex-concurrency-%d", index)
+		item, err := repo.GetQuotaCredential(t.Context(), id, now)
+		if err != nil || item == nil || item.CollectionStatus != "success" {
+			t.Errorf("expected a successful probe for %s, err = %v", id, err)
+		}
 	}
 }
 
