@@ -166,6 +166,9 @@ func TestConfigV8ExecutionLifecycleAllProviders(t *testing.T) {
 			if family == "claude" {
 				key["cloak"] = map[string]any{"mode": "never", "cache-user-id": false, "sensitive-patterns-replace": []any{map[string]any{"pattern": "^private", "replacement": ""}}}
 			}
+			if family == "vertex" {
+				key["interactions"] = true
+			}
 			keys = append(keys, key)
 		}
 		model := map[string]any{"name": "lifecycle-upstream-" + family, "alias": "lifecycle-" + family}
@@ -181,7 +184,7 @@ func TestConfigV8ExecutionLifecycleAllProviders(t *testing.T) {
 			"connection-pool": map[string]any{"enabled": true, "idle-conn-timeout": "123s", "max-idle-conns-per-host": 7},
 		}
 		if family == "vertex" {
-			group["interactions"] = true
+			group["stream-function-call-arguments"] = true
 		}
 		groups[family] = []any{group}
 	}

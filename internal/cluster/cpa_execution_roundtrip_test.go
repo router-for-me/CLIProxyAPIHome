@@ -199,9 +199,9 @@ api-keys:
     - models: [{name: gemini-model, alias: gemini-alias, is-compat: true}]
       keys: [{api-key: gemini-key}]
   vertex:
-    - interactions: true
+    - stream-function-call-arguments: true
       models: [{name: gemini-2.5-flash, alias: vertex-model, openapi: false}]
-      keys: [{api-key: vertex-key}]
+      keys: [{api-key: vertex-key, interactions: true}]
   claude:
     - models: [{name: claude-model, alias: claude-alias, is-compat: true}]
       keys:
@@ -277,8 +277,8 @@ api-keys:
 			if model["openapi"] != false {
 				t.Fatal("nested model option was lost")
 			}
-			if downstream.Attributes["interactions"] != "true" {
-				t.Fatal("Vertex dispatch lost Interactions capability")
+			if downstream.Attributes["interactions"] != "true" || downstream.Attributes["stream_function_call_arguments"] != "true" {
+				t.Fatal("Vertex dispatch lost key or group execution options")
 			}
 		case "claude":
 			if downstream.Metadata["cloak_sensitive_patterns_replace"] == nil {

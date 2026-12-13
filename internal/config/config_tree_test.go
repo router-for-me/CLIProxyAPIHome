@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
 	cpaconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"gopkg.in/yaml.v3"
 )
@@ -136,7 +137,7 @@ func TestClaudeCloakPatternsTypedSDKProjection(t *testing.T) {
 			},
 		},
 	}}}
-	options, errProject := CredentialExecutionOptions(entry)
+	options, errProject := credentials.ExecutionOptionsFromConfig("claude", entry.RawConfig, nil)
 	if errProject != nil {
 		t.Fatal(errProject)
 	}
@@ -187,8 +188,8 @@ func TestSDKCredentialOptionsRespectGroupAndKeyOwnership(t *testing.T) {
 		t.Fatal("group models leaked into its key entry")
 	}
 	key["refresh_token"] = "must-not-be-forwarded"
-	entry := OpenAICompatibilityAPIKey{CredentialConfig: CredentialConfig{RawConfig: key}}
-	projected, errProject := CredentialExecutionOptions(entry)
+	group["api-key-entries"] = []any{key}
+	projected, errProject := credentials.ExecutionOptionsFromConfig("openai-compatibility", group, nil)
 	if errProject != nil {
 		t.Fatal(errProject)
 	}
