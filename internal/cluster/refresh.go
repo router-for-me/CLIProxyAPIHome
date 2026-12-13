@@ -166,8 +166,6 @@ func (c *RefreshController) RefreshNowObserved(ctx context.Context, authIndex, o
 			}
 			return nil, fmt.Errorf("cluster refresh forward to master: %w", errForward)
 		}
-	} else {
-		return nil, fmt.Errorf("cluster refresh master is unavailable")
 	}
 	return nil, fmt.Errorf("cluster refresh master is unavailable")
 }
