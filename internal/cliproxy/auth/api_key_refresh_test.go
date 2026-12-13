@@ -145,31 +145,50 @@ func TestCodexUseSIWCOverridesAPIKeyClassification(t *testing.T) {
 	}
 }
 
-func TestHomeResolveCodexAPIKeyConfigIgnoresFileBackedAuthWithSharedBaseURL(t *testing.T) {
-	cfg := &internalconfig.Config{
-		CodexKey: []internalconfig.CodexKey{{
-			APIKey:  "sk-config-codex",
-			BaseURL: "https://codex.shared.example/v1",
-			Models:  []internalconfig.CodexModel{{Name: "upstream-config-model", Alias: "alias-model"}},
+func TestFileCredentialsDoNotInheritConfiguredAliases(t *testing.T) {
+	const endpoint = "https://shared.example/v1"
+	manager := NewManager(nil, nil, nil)
+	manager.SetConfig(&internalconfig.Config{
+		CodexKey:  []internalconfig.CodexKey{{APIKey: "configured", BaseURL: endpoint, Models: []internalconfig.CodexModel{{Name: "upstream", Alias: "public"}}}},
+		ClaudeKey: []internalconfig.ClaudeKey{{APIKey: "configured", BaseURL: endpoint, Models: []internalconfig.ClaudeModel{{Name: "upstream", Alias: "public"}}}},
+		XAIKey:    []internalconfig.XAIKey{{APIKey: "configured", BaseURL: endpoint, Models: []internalconfig.XAIModel{{Name: "upstream", Alias: "public"}}}},
+		OpenAICompatibility: []internalconfig.OpenAICompatibility{{
+			Name: "shared-compat", BaseURL: endpoint,
+			Models: []internalconfig.OpenAICompatibilityModel{{Name: "upstream", Alias: "public"}},
 		}},
-	}
-	fileAuth := &Auth{
-		ID:       "codex-file-uuid",
-		Provider: "codex",
-		Attributes: map[string]string{
-			"auth_kind": AuthKindAPIKey,
-			"path":      "/auths/codex-file.json",
-			"source":    "/auths/codex-file.json",
-			"base_url":  "https://codex.shared.example/v1",
-		},
-		Metadata: map[string]any{
-			"type":         "codex",
-			"auth_kind":    "apikey",
-			"access_token": "file-token",
-		},
-	}
-	if entry := resolveCodexAPIKeyConfig(cfg, fileAuth); entry != nil {
-		t.Fatalf("resolveCodexAPIKeyConfig(file auth with shared base_url) = %+v, want nil", entry)
+	})
+	for _, tc := range []struct {
+		provider string
+		fileName string
+		path     string
+		plugin   bool
+	}{
+		{provider: "codex", path: "/auths/codex.json"},
+		{provider: "claude", fileName: "claude.json"},
+		{provider: "xai", path: "/auths/xai.json"},
+		{provider: "shared-compat", fileName: "compat.json"},
+		{provider: "shared-compat", plugin: true},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			a := &Auth{
+				ID: t.Name(), Provider: tc.provider, FileName: tc.fileName,
+				Attributes: map[string]string{"auth_kind": AuthKindAPIKey, "base_url": endpoint, "path": tc.path},
+			}
+			if tc.provider == "shared-compat" {
+				a.Attributes["compat_name"] = tc.provider
+				a.Attributes["provider_key"] = tc.provider
+			}
+			if tc.plugin {
+				a.Attributes[AttributePluginAuth] = "true"
+			}
+			if got := manager.ResolveExecutionModel(a, "public"); got != "public" {
+				t.Fatalf("file credential resolved configured alias to %q", got)
+			}
+			a.Attributes["source"] = "config:" + tc.provider + "[0]"
+			if got := manager.ResolveExecutionModel(a, "public"); got != "upstream" {
+				t.Fatalf("configured credential resolved alias to %q, want upstream", got)
+			}
+		})
 	}
 }
 
@@ -295,45 +314,6 @@ func TestDisabledOAuthRefreshFailureSwitchedToAPIKeyAndReenabledCanDispatch(t *t
 	}
 }
 
-func TestResolveAPIKeyConfigIsolatesNonCodexFileBackedAuth(t *testing.T) {
-	cfg := &internalconfig.Config{
-		XAIKey: []internalconfig.XAIKey{
-			{APIKey: "sk-config-xai", BaseURL: "https://shared.xai.example/v1"},
-		},
-		ClaudeKey: []internalconfig.ClaudeKey{
-			{APIKey: "sk-config-claude", BaseURL: "https://shared.claude.example/v1"},
-		},
-	}
-	xaiFile := &Auth{
-		ID:       "xai-file.json",
-		FileName: "xai-file.json",
-		Provider: "xai",
-		Attributes: map[string]string{
-			"auth_kind": AuthKindAPIKey,
-			"path":      "/auths/xai-file.json",
-			"source":    "/auths/xai-file.json",
-			"base_url":  "https://shared.xai.example/v1",
-		},
-	}
-	if entry := resolveXAIAPIKeyConfig(cfg, xaiFile); entry != nil {
-		t.Fatalf("resolveXAIAPIKeyConfig(file auth) = %+v, want nil", entry)
-	}
-	claudeFile := &Auth{
-		ID:       "claude-file.json",
-		FileName: "claude-file.json",
-		Provider: "claude",
-		Attributes: map[string]string{
-			"auth_kind": AuthKindAPIKey,
-			"path":      "/auths/claude-file.json",
-			"source":    "/auths/claude-file.json",
-			"base_url":  "https://shared.claude.example/v1",
-		},
-	}
-	if entry := resolveClaudeAPIKeyConfig(cfg, claudeFile); entry != nil {
-		t.Fatalf("resolveClaudeAPIKeyConfig(file auth) = %+v, want nil", entry)
-	}
-}
-
 func TestModelAliasChannelUsesEffectiveAuthKindForPluginSetupTokenAPIKey(t *testing.T) {
 	pluginAPIKey := &Auth{
 		ID:       "codex-plugin-setup-apikey",
@@ -347,34 +327,16 @@ func TestModelAliasChannelUsesEffectiveAuthKindForPluginSetupTokenAPIKey(t *test
 			"access_token": "sk-plugin",
 		},
 	}
-	if ch := modelAliasChannel(pluginAPIKey); ch != "" {
-		t.Fatalf("modelAliasChannel(setup_token attr + apikey meta) = %q, want empty (no OAuth alias channel)", ch)
+	manager := NewManager(nil, nil, nil)
+	manager.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{
+		"codex": {{Name: "upstream-oauth", Alias: "public"}},
+	})
+	if got := manager.ResolveExecutionModel(pluginAPIKey, "public"); got != "public" {
+		t.Fatalf("plugin API key inherited OAuth alias %q", got)
 	}
-}
-
-func TestHomeFileBackedPluginAuthIsolatedFromOpenAICompatConfig(t *testing.T) {
-	cfg := &internalconfig.Config{
-		OpenAICompatibility: []internalconfig.OpenAICompatibility{
-			{
-				Name:    "shared-compat",
-				BaseURL: "https://config.example/v1",
-				Models:  []internalconfig.OpenAICompatibilityModel{{Name: "upstream-model", Alias: "alias-model"}},
-			},
-		},
-	}
-	filePluginAuth := &Auth{
-		ID:       "plugin-compat.json",
-		FileName: "plugin-compat.json",
-		Provider: "shared-compat",
-		Attributes: map[string]string{
-			"auth_kind":    AuthKindAPIKey,
-			"path":         "/auths/plugin-compat.json",
-			"compat_name":  "shared-compat",
-			"provider_key": "shared-compat",
-		},
-	}
-	if got := resolveUpstreamModelForOpenAICompatAPIKey(cfg, filePluginAuth, "alias-model"); got != "" {
-		t.Fatalf("resolveUpstreamModelForOpenAICompatAPIKey(file-backed plugin auth) = %q, want empty", got)
+	pluginAPIKey.Metadata["auth_kind"] = AuthKindOAuth
+	if got := manager.ResolveExecutionModel(pluginAPIKey, "public"); got != "upstream-oauth" {
+		t.Fatalf("plugin OAuth credential resolved alias to %q, want upstream-oauth", got)
 	}
 }
 

@@ -1,71 +1,48 @@
 package auth
 
-import "strings"
+import (
+	"maps"
+	"strings"
 
-// ExtractCustomHeadersFromMetadata extracts a custom headers from metadata.
-func ExtractCustomHeadersFromMetadata(metadata map[string]any) map[string]string {
-	// Keep validation before state changes so failures leave existing data intact.
-	if len(metadata) == 0 {
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
+
+// ApplyOAuthFileMetadata projects the SDK file fields without replacing
+// Home identity, plugin storage, runtime state or database versions.
+func (a *Auth) ApplyOAuthFileMetadata(metadata map[string]any, plugin bool) error {
+	if a == nil {
 		return nil
 	}
-	raw, ok := metadata["headers"]
-	if !ok || raw == nil {
-		return nil
-	}
-
-	out := make(map[string]string)
-	switch headers := raw.(type) {
-	case map[string]string:
-		for key, value := range headers {
-			name := strings.TrimSpace(key)
-			if name == "" {
-				continue
+	view := a.policyCredential()
+	if plugin {
+		sdk.InheritFileAuthKind(view, metadata)
+		// Plugin routing overrides are authoritative for each parsed account.
+		metadata = maps.Clone(metadata)
+		for _, key := range []string{"priority", "using_api"} {
+			if strings.TrimSpace(view.Attributes[key]) != "" {
+				delete(metadata, key)
 			}
-			val := strings.TrimSpace(value)
-			if val == "" {
-				continue
-			}
-			out[name] = val
 		}
-	case map[string]any:
-		for key, value := range headers {
-			name := strings.TrimSpace(key)
-			if name == "" {
-				continue
-			}
-			rawVal, ok := value.(string)
-			if !ok {
-				continue
-			}
-			val := strings.TrimSpace(rawVal)
-			if val == "" {
-				continue
-			}
-			out[name] = val
+		if note, _ := metadata["note"].(string); strings.TrimSpace(view.Attributes["note"]) == "" && strings.TrimSpace(note) != "" {
+			view.Attributes["note"] = strings.TrimSpace(note)
 		}
-	default:
-		return nil
 	}
-
-	if len(out) == 0 {
-		return nil
+	if err := grants.ApplyOAuthFileMetadata(view, metadata, plugin); err != nil {
+		return err
 	}
-	return out
+	a.Attributes, a.Metadata = view.Attributes, view.Metadata
+	a.Prefix, a.ProxyURL = view.Prefix, view.ProxyURL
+	a.Disabled, a.Status = view.Disabled, Status(view.Status)
+	return nil
 }
 
-// ApplyCustomHeadersFromMetadata updates apply custom headers from metadata.
+// ApplyCustomHeadersFromMetadata keeps legacy storage loads on the SDK header policy.
 func ApplyCustomHeadersFromMetadata(auth *Auth) {
-	if auth == nil || len(auth.Metadata) == 0 {
+	if auth == nil {
 		return
 	}
-	headers := ExtractCustomHeadersFromMetadata(auth.Metadata)
-	if len(headers) == 0 {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	for name, value := range headers {
-		auth.Attributes["header:"+name] = value
-	}
+	view := auth.policyCredential()
+	sdk.ApplyCustomHeadersFromMetadata(view)
+	auth.Attributes = view.Attributes
 }

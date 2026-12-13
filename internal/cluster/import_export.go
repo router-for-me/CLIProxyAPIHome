@@ -193,7 +193,7 @@ func ImportLocalState(ctx context.Context, opts ImportOptions) (ImportStats, err
 		}
 		for _, credentialID := range authOrder {
 			auth := pendingAuths[credentialID]
-			if auth == nil || isAnyProviderConfigAuth(auth) {
+			if auth == nil || CredentialConfigKey(auth) != "" {
 				continue
 			}
 			delete(auth.Attributes, "provider_credential_id_generated")
@@ -434,7 +434,7 @@ func serializedCredentialIDs(auths []*coreauth.Auth) map[string]struct{} {
 		if auth == nil || strings.TrimSpace(auth.ID) == "" {
 			continue
 		}
-		if credentialConfigAuthKind(auth) != "" {
+		if CredentialConfigKey(auth) != "" {
 			ids[auth.ID] = struct{}{}
 		}
 		if !isExportOAuthAuth(auth) {
@@ -727,8 +727,8 @@ func validateImportCredentialCollisions(ctx context.Context, repo *Repository, p
 }
 
 func sameImportedCredentialLineage(previous *coreauth.Auth, incoming *coreauth.Auth) bool {
-	previousKey := providerConfigKeyForAuth(previous)
-	incomingKey := providerConfigKeyForAuth(incoming)
+	previousKey := CredentialConfigKey(previous)
+	incomingKey := CredentialConfigKey(incoming)
 	if previousKey != "" || incomingKey != "" {
 		return previousKey != "" && previousKey == incomingKey && previous.Provider == incoming.Provider
 	}
@@ -736,19 +736,6 @@ func sameImportedCredentialLineage(previous *coreauth.Auth, incoming *coreauth.A
 		return false
 	}
 	return strings.TrimSpace(previous.Attributes["source"]) == strings.TrimSpace(incoming.Attributes["source"])
-}
-
-func isAnyProviderConfigAuth(auth *coreauth.Auth) bool {
-	return providerConfigKeyForAuth(auth) != ""
-}
-
-func providerConfigKeyForAuth(auth *coreauth.Auth) string {
-	for _, key := range providerCredentialConfigKeys {
-		if isProviderAuthForConfigKey(auth, key) {
-			return key
-		}
-	}
-	return ""
 }
 
 func providerAuthImportResults(ctx context.Context, repo *Repository, next []*coreauth.Auth) ([]UpsertResult, error) {

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -34,7 +35,7 @@ func (m *Manager) CodexContinuityCandidates(ctx context.Context, model string, o
 	if errContext := ctx.Err(); errContext != nil {
 		return nil, errContext
 	}
-	policy, validPolicy := NormalizeCredentialPolicy(credentialPolicyFromOptions(opts))
+	policy, validPolicy := sdk.NormalizeCredentialPolicy(credentialPolicyFromOptions(opts))
 	if !validPolicy {
 		return nil, &Error{Code: "unsupported_credential_policy", Message: "unsupported credential policy"}
 	}

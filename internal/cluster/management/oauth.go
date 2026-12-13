@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/watcher/synthesizer"
@@ -942,7 +943,7 @@ func applyOAuthHeadersPatch(auth *coreauth.Auth, value any) {
 		auth.Metadata["headers"] = value
 		return
 	}
-	currentHeaders := coreauth.ExtractCustomHeadersFromMetadata(auth.Metadata)
+	currentHeaders := sdkauth.ExtractCustomHeadersFromMetadata(auth.Metadata)
 	nextHeaders := make(map[string]string, len(currentHeaders))
 	for name, value := range currentHeaders {
 		nextHeaders[name] = value
@@ -1153,7 +1154,7 @@ func syncOAuthHeaderAttributes(auth *coreauth.Auth) {
 			delete(auth.Attributes, key)
 		}
 	}
-	for name, value := range coreauth.ExtractCustomHeadersFromMetadata(auth.Metadata) {
+	for name, value := range sdkauth.ExtractCustomHeadersFromMetadata(auth.Metadata) {
 		auth.Attributes["header:"+name] = value
 	}
 }

@@ -218,19 +218,27 @@ func TestGetAPIKeyUsageExcludesFileBackedPluginAPIKeys(t *testing.T) {
 		t.Fatalf("home.NewRuntime() error = %v", errRuntime)
 	}
 	manager := rt.CoreManager()
-	if _, errReg := manager.Register(coreauth.WithSkipPersist(context.Background()), &coreauth.Auth{
-		ID:       "plugin-file-auth",
-		Index:    "plugin-file-auth",
-		Provider: "acme",
-		Attributes: map[string]string{
-			"auth_kind": coreauth.AuthKindAPIKey,
-			"api_key":   pluginSecret,
-			"path":      "/auths/acme-plugin.json",
-			"source":    "/auths/acme-plugin.json",
-		},
-		Metadata: map[string]any{"type": "acme"},
-	}); errReg != nil {
-		t.Fatalf("Register(plugin) error = %v", errReg)
+	for _, tc := range []struct {
+		id, fileName string
+		attrs        map[string]string
+	}{
+		{"plugin-file", "", map[string]string{"path": "/auths/acme.json", "source": "/auths/acme.json"}},
+		{"source-only", "", map[string]string{"source": "/auths/acme.json"}},
+		{"file-only", "acme.json", map[string]string{}},
+		{"plugin-only", "", map[string]string{coreauth.AttributePluginAuth: "true"}},
+		{"plugin-owned", "", map[string]string{"plugin_owned": "true"}},
+	} {
+		tc.attrs["auth_kind"], tc.attrs["api_key"], tc.attrs["compat_name"] = coreauth.AuthKindAPIKey, pluginSecret, "acme"
+		a := &coreauth.Auth{
+			ID: tc.id, Index: tc.id, FileName: tc.fileName, Provider: "acme",
+			Attributes: tc.attrs, Metadata: map[string]any{"type": "acme"},
+		}
+		if key := cluster.CredentialConfigKey(a); key != "" {
+			t.Fatalf("%s matched config key %q", tc.id, key)
+		}
+		if _, errReg := manager.Register(coreauth.WithSkipPersist(t.Context()), a); errReg != nil {
+			t.Fatalf("Register(%s) error = %v", tc.id, errReg)
+		}
 	}
 	if _, errReg := manager.Register(coreauth.WithSkipPersist(context.Background()), &coreauth.Auth{
 		ID:       "config-xai-auth",

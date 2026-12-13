@@ -164,7 +164,7 @@ func explicitProviderCredentialConfigKeys(values map[string]any) map[string]stru
 func providerAuthsForConfigKey(auths []*coreauth.Auth, key string) []*coreauth.Auth {
 	next := make([]*coreauth.Auth, 0, len(auths))
 	for _, auth := range auths {
-		if isProviderAuthForConfigKey(auth, key) {
+		if CredentialConfigKey(auth) == key {
 			next = append(next, auth)
 		}
 	}

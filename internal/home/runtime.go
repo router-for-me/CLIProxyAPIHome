@@ -1415,9 +1415,8 @@ func (r *Runtime) supportsRequestedModel(model string) bool {
 	if modelKey == trimmedModel {
 		return false
 	}
-	// Fusion can publish a literal suffixed alias without its base name.
-	route := registry.GetGlobalRegistry().GetModelInfo(trimmedModel, copilotauth.Provider)
-	return route != nil && copilotauth.ModelTier(route.SourceModelID) != ""
+	// A catalog may publish a literal suffixed alias without its base name.
+	return registry.GetGlobalRegistry().GetModelInfo(trimmedModel, "") != nil
 }
 
 // AddToken stores a credential JSON blob into the auth directory and schedules it for use.

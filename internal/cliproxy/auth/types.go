@@ -71,7 +71,8 @@ type Auth struct {
 	Metadata map[string]any `json:"metadata,omitempty"`
 	// RuntimeProjection marks an incomplete scheduling view that must never be
 	// saved as a complete credential. Full database snapshots leave this false.
-	RuntimeProjection bool `json:"-"`
+	RuntimeProjection    bool                       `json:"-"`
+	RuntimeSessionExpiry cpaauth.SessionTokenExpiry `json:"-"`
 	// RuntimeDisableCooling carries the auth-scoped cooling override in minimal
 	// projections without serializing provider metadata or secrets.
 	RuntimeDisableCooling *bool `json:"-"`
@@ -85,6 +86,10 @@ type Auth struct {
 	// LastRefreshError preserves refresh acquisition diagnostics independently
 	// from ordinary execution results while refresh backoff remains active.
 	LastRefreshError *Error `json:"last_refresh_error,omitempty"`
+	// Renewal persists only grant fingerprints and retry counters. Pending
+	// rotation patches belong to the current transaction, never the wire.
+	Renewal           cpaauth.RenewalSnapshot    `json:"renewal,omitzero"`
+	CodexRefreshPatch *cpaauth.CodexRefreshPatch `json:"-"`
 	// CreatedAt is the creation timestamp in UTC.
 	CreatedAt time.Time `json:"created_at"`
 	// UpdatedAt is the last modification timestamp in UTC.
@@ -95,6 +100,13 @@ type Auth struct {
 	NextRefreshAfter time.Time `json:"next_refresh_after"`
 	// NextRetryAfter is the earliest time a retry should retrigger.
 	NextRetryAfter time.Time `json:"next_retry_after"`
+	// CredentialCooldowns preserves SDK cooldown layers across transactions and restarts.
+	CredentialCooldowns  []cpaauth.CooldownStateRecord `json:"credential_cooldowns,omitempty"`
+	CredentialObservedAt time.Time                     `json:"credential_observed_at,omitzero"`
+	// DevinQuotaObservedAt fences exhausted reports predating a confirmed quota recovery; it is not an OAuth refresh.
+	DevinQuotaObservedAt time.Time `json:"devin_quota_observed_at,omitzero"`
+	// QuotaResetAt fences quota feedback for all models after an operator clears the credential.
+	QuotaResetAt time.Time `json:"quota_reset_at,omitzero"`
 	// ModelStates tracks per-model runtime availability data.
 	ModelStates map[string]*ModelState `json:"model_states,omitempty"`
 
@@ -132,6 +144,8 @@ type RecentRequestBucket struct {
 	Success int64  `json:"success"`
 	Failed  int64  `json:"failed"`
 }
+
+type CredentialCooldownRecord = cpaauth.CooldownStateRecord
 
 // QuotaState contains limiter tracking data for a credential.
 type QuotaState struct {
@@ -248,6 +262,7 @@ func (a *Auth) Clone() *Auth {
 		return nil
 	}
 	copyAuth := *a
+	copyAuth.CredentialCooldowns = cpaauth.CloneCredentialCooldowns(a.CredentialCooldowns)
 	copyAuth.ProxyConnectionPool = a.ProxyConnectionPool.Clone()
 	copyAuth.LastError = cloneError(a.LastError)
 	copyAuth.LastRefreshError = cloneError(a.LastRefreshError)
@@ -420,24 +435,11 @@ func (a *Auth) ProxyInfo() string {
 // Metadata is read from "disable_cooling" (or legacy "disable-cooling").
 // Callers must treat the returned pointer as read-only.
 func (a *Auth) DisableCoolingOverride() *bool {
-	if a == nil {
-		return nil
-	}
-	if a.RuntimeDisableCooling != nil {
+	if a != nil && a.RuntimeDisableCooling != nil {
 		return a.RuntimeDisableCooling
 	}
-	if a.Metadata == nil {
-		return nil
-	}
-	if val, ok := a.Metadata["disable_cooling"]; ok {
-		if parsed, okParse := parseBoolAny(val); okParse {
-			return &parsed
-		}
-	}
-	if val, ok := a.Metadata["disable-cooling"]; ok {
-		if parsed, okParse := parseBoolAny(val); okParse {
-			return &parsed
-		}
+	if disabled, ok := a.policyCredential().DisableCoolingOverride(); ok {
+		return &disabled
 	}
 	return nil
 }
@@ -446,17 +448,7 @@ func (a *Auth) DisableCoolingOverride() *bool {
 // skipped for this auth. When true, tool names are sent to Anthropic unchanged.
 // The value is read from metadata key "tool_prefix_disabled" (or "tool-prefix-disabled").
 func (a *Auth) ToolPrefixDisabled() bool {
-	if a == nil || a.Metadata == nil {
-		return false
-	}
-	for _, key := range []string{"tool_prefix_disabled", "tool-prefix-disabled"} {
-		if val, ok := a.Metadata[key]; ok {
-			if parsed, okParse := parseBoolAny(val); okParse {
-				return parsed
-			}
-		}
-	}
-	return false
+	return a.policyCredential().ToolPrefixDisabled()
 }
 
 // RequestRetryOverride returns the auth-scoped request_retry override when present.
@@ -581,7 +573,7 @@ func (a *Auth) AccountInfo() (string, string) {
 		}
 		return "oauth", ""
 	case AuthKindAPIKey:
-		return "api_key", authAttributeValue(a, "api_key")
+		return "api_key", strings.TrimSpace(a.Attributes["api_key"])
 	default:
 		return "", ""
 	}

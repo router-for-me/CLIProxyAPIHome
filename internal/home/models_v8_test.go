@@ -382,7 +382,7 @@ func TestV8OAuthModelAliasDisplayName(t *testing.T) {
 				"codex": {{Name: "gpt-5", Alias: "g5", Fork: test.fork, DisplayName: test.displayName}},
 			}}
 			original := &ModelInfo{ID: "gpt-5", Name: "models/gpt-5", DisplayName: "Upstream GPT Five"}
-			models := applyOAuthModelAlias(cfg, "codex", "oauth", []*ModelInfo{original})
+			models := applyOAuthModelAlias(cfg, "codex", "oauth", []*ModelInfo{original}, nil)
 			wantCount := 1
 			if test.fork {
 				wantCount++

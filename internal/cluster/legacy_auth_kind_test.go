@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -74,11 +75,15 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 				"type":         "kimi",
 				"auth_kind":    "apikey",
 				"access_token": "static-token",
+				"proxy-url":    "http://legacy-oauth.invalid",
 			},
 		})
 		auth, errRec := RecordToAuth(rec)
 		if errRec != nil {
 			t.Fatalf("RecordToAuth() error = %v", errRec)
+		}
+		if auth.ProxyURL != "" {
+			t.Fatal("restored OAuth routing metadata on a legacy API key")
 		}
 		if got := auth.Attributes["auth_kind"]; got != coreauth.AuthKindAPIKey {
 			t.Fatalf("Attributes[auth_kind] = %q, want %q", got, coreauth.AuthKindAPIKey)
@@ -347,7 +352,7 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 	t.Run("ImportLocalState invokes PluginAuthParserFactory when plugins are enabled and cleans up", func(t *testing.T) {
 		dir := t.TempDir()
 		cfgPath := dir + "/config.yaml"
-		authDir := dir + "/auths"
+		authDir := filepath.Join(dir, "auths")
 		if errMk := os.MkdirAll(authDir, 0o700); errMk != nil {
 			t.Fatalf("MkdirAll() error = %v", errMk)
 		}
@@ -363,7 +368,7 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 			PluginAuthParserFactory: func(_ context.Context, cfg *config.Config, gotAuthDir string) (synthesizer.PluginAuthParser, func()) {
 				factoryCalled = true
 				if cfg == nil || !cfg.Plugins.Enabled || gotAuthDir != authDir {
-					t.Errorf("unexpected factory args: cfg=%+v authDir=%q", cfg, gotAuthDir)
+					t.Errorf("plugin parser factory enabled=%t authDir=%q, want true and %q", cfg != nil && cfg.Plugins.Enabled, gotAuthDir, authDir)
 				}
 				return pluginAPIKeyImportParser{}, func() {
 					cleanupCalled = true
@@ -688,11 +693,13 @@ func TestPluginAuthWithCompatNameIsNotOpenAICompatConfigAuth(t *testing.T) {
 		},
 		Metadata: map[string]any{"type": "acme", "auth_kind": "apikey"},
 	}
-	if isOpenAICompatConfigAuth(pluginCompat) {
-		t.Fatal("isOpenAICompatConfigAuth(plugin file auth with compat_name) = true, want false")
+	if got := CredentialConfigKey(pluginCompat); got != "" {
+		t.Fatalf("plugin file matched config key %q", got)
 	}
-	if isProviderAuthForConfigKey(pluginCompat, "openai-compatibility") {
-		t.Fatal("isProviderAuthForConfigKey(plugin file auth, openai-compatibility) = true, want false")
+
+	pluginCompat.Attributes["source"] = "config:legacy"
+	if got := CredentialConfigKey(pluginCompat); got != "" {
+		t.Fatalf("exported a plugin-owned credential under config key %q", got)
 	}
 
 	pluginSetupAttrKey := &coreauth.Auth{

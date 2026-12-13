@@ -2832,7 +2832,7 @@ Token 替换更严格：只要任意 header 或请求体包含 `$TOKEN$`，`auth
 
 ### GET `/observability/usage/api-keys`
 
-返回内存中的 API-key usage，按 provider 和 `<base_url>|<api_key>` 分组。
+返回内存中的 API-key usage，按 provider 和 `<base_url>|<api_key>` 分组。即使文件凭证和插件凭证声明了 API Key，也不会在这里返回。
 
 输入：无。
 

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -171,7 +172,7 @@ func NewManager(store Store, selector Selector, _ any) *Manager {
 	mgr.resultPersistCond = sync.NewCond(&mgr.resultPersistMu)
 	mgr.runtimeConfig.Store(&internalconfig.Config{})
 	// atomic.Value requires non-nil initial value.
-	mgr.oauthModelAlias.Store(&oauthModelAliasTable{})
+	mgr.oauthModelAlias.Store(&sdk.OAuthModelAliasTable{})
 	mgr.scheduler = newAuthScheduler(
 		selector,
 		func(auth *Auth, routeModel string) string {
@@ -1613,13 +1614,11 @@ func classifyDispatchAvailability(auth *Auth, blockedModel string, blocked bool,
 // unqualified source key) so rebinding an alias never inherits another source's cooldown.
 // Returning the checked model lets diagnostics identify the state that blocks dispatch.
 func dispatchModelBlockStatus(auth *Auth, resolvedModel, routeModel string, now time.Time) (string, bool, blockReason, time.Time) {
-	blockedModel := publishedModelStateKey(auth, resolvedModel)
+	keys := credentialModelKeys(auth, resolvedModel, routeModel)
+	blockedModel := keys.Current
 	blocked, reason, next := isAuthBlockedForModel(auth, blockedModel, now)
-	if blocked || isPublishedSourceModelKey(auth, resolvedModel) {
-		return blockedModel, blocked, reason, next
-	}
-	if resolvedModel != canonicalModelKey(routeModel) {
-		blockedModel = routeModel
+	if !blocked && keys.RouteFallback != "" {
+		blockedModel = keys.RouteFallback
 		blocked, reason, next = isAuthBlockedForModel(auth, blockedModel, now)
 	}
 	return blockedModel, blocked, reason, next
@@ -1755,7 +1754,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 	opts = withRequestRetryDispatchMetadata(opts, requestRetryRoundFromOptions(opts), defaultRequestRetry)
 	retryRound := requestRetryRoundFromOptions(opts)
 	credentialPolicy := credentialPolicyFromOptions(opts)
-	if normalizedPolicy, okPolicy := NormalizeCredentialPolicy(credentialPolicy); !okPolicy {
+	if normalizedPolicy, okPolicy := sdk.NormalizeCredentialPolicy(credentialPolicy); !okPolicy {
 		return nil, &Error{Code: "unsupported_credential_policy", Message: "unsupported credential policy " + strconv.Quote(credentialPolicy)}
 	} else {
 		credentialPolicy = normalizedPolicy

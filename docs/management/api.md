@@ -2842,7 +2842,7 @@ Example response:
 
 ### GET `/observability/usage/api-keys`
 
-Returns in-memory API-key usage grouped by provider and by `<base_url>|<api_key>`.
+Returns in-memory API-key usage grouped by provider and by `<base_url>|<api_key>`. File and plugin credentials are excluded, even when they declare an API key.
 
 Input: none.
 

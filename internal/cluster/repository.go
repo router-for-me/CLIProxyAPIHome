@@ -14,6 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/node"
@@ -155,10 +158,30 @@ func RecordToAuth(record *AuthRecord) (*coreauth.Auth, error) {
 	if auth.ID != record.UUID {
 		return nil, fmt.Errorf("auth json id %q must match uuid %q", auth.ID, record.UUID)
 	}
+	coreauth.ReconcileLegacyFileAuthKind(auth)
+	if auth.Metadata[appconfig.HomeCredentialConfigMetadataKey] != nil || strings.HasPrefix(auth.Attributes["source"], "config:") {
+		// Admission runs before dispatch, so it must see the same SDK options
+		// even when the row was synthesized by an older Home.
+		provider, options, errOptions := appconfig.CredentialExecutionOptions(auth.Provider, auth.Attributes, auth.Metadata)
+		if errOptions != nil {
+			return nil, errOptions
+		}
+		if len(options) > 0 {
+			if auth.Attributes == nil {
+				auth.Attributes = make(map[string]string)
+			}
+			if errApply := credentials.ApplyStoredOptions(provider, options, auth.Attributes, auth.Metadata); errApply != nil {
+				return nil, fmt.Errorf("restore credential options: %w", errApply)
+			}
+		}
+	} else {
+		view := sdk.Auth{Provider: auth.Provider, ProxyURL: auth.ProxyURL, Attributes: auth.Attributes, Metadata: auth.Metadata}
+		grants.RestoreOAuthRoutingMetadata(&view)
+		auth.Attributes, auth.ProxyURL = view.Attributes, view.ProxyURL
+	}
 	auth.Index = record.Index
 	auth.StateVersion = record.Version
 	auth.CredentialIdentityVersion = quotaCredentialIdentityVersion(*record)
-	coreauth.ReconcileLegacyFileAuthKind(auth)
 
 	return auth, nil
 }

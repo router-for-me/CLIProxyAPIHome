@@ -103,6 +103,7 @@ func TestCopilotPublishedAliasDispatch(t *testing.T) {
 			{Name: "copilot/" + copilotTestY, Alias: "copilot/" + copilotTestX + "(high)", Fork: true, ForceMapping: true},
 			{Name: "copilot/" + copilotTestY, Alias: "friendly", Fork: true, ForceMapping: true},
 			{Name: "copilot/" + copilotTestY, Alias: "copilot/legacy-friendly", Fork: true, ForceMapping: true},
+			{Name: "copilot/" + copilotTestY, Alias: "literal(high)", Fork: true, ForceMapping: true},
 		},
 	}}
 	m := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
@@ -118,7 +119,9 @@ func TestCopilotPublishedAliasDispatch(t *testing.T) {
 	}))
 	rt.discoverCopilotModels(t.Context(), a.ID)
 	for _, tc := range []struct{ request, model, responseAlias string }{
-		{"copilot/" + copilotTestX + "(high)", "copilot/" + copilotTestX + "(high)", ""},
+		{"copilot/" + copilotTestX + "(high)", "copilot/" + copilotTestY + "(high)", "copilot/" + copilotTestX + "(high)"},
+		{"literal(high)", "copilot/" + copilotTestY + "(high)", "literal(high)"},
+		{"team/literal(high)", "copilot/" + copilotTestY + "(high)", "literal(high)"},
 		{"copilot/" + copilotTestX + "(low)", "copilot/" + copilotTestX + "(low)", ""},
 		{"friendly", "copilot/" + copilotTestY, "friendly"},
 		{"team/friendly", "copilot/" + copilotTestY, "friendly"},
@@ -131,14 +134,19 @@ func TestCopilotPublishedAliasDispatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if billing, published := m.ResolveBillingModel(a, tc.request); !published || billing != coreauth.CanonicalModelID(tc.model) {
+				t.Fatalf("billing model = %q, published = %t, want %q", billing, published, coreauth.CanonicalModelID(tc.model))
+			}
 			if got.Model != tc.model || got.ModelInfo == nil || got.ModelInfo.ID != coreauth.CanonicalModelID(tc.model) ||
 				got.ForceMapping != (tc.responseAlias != "") || got.OriginalAlias != tc.responseAlias {
 				t.Fatalf("dispatch model=%q, force=%t, alias=%q, info=%+v", got.Model, got.ForceMapping, got.OriginalAlias, got.ModelInfo)
 			}
 		})
 	}
-	if _, err := rt.dispatchWithOptions(t.Context(), "copilot/friendly", coreauth.Options{}, DispatchConcurrencyContext{}); err == nil {
-		t.Fatal("bare alias unexpectedly generated a copilot/-prefixed public route")
+	for _, route := range []string{"copilot/friendly", "literal", "literal(low)", "friendly(unknown)"} {
+		if _, err := rt.dispatchWithOptions(t.Context(), route, coreauth.Options{}, DispatchConcurrencyContext{}); err == nil {
+			t.Errorf("unpublished route %q unexpectedly dispatched", route)
+		}
 	}
 }
 

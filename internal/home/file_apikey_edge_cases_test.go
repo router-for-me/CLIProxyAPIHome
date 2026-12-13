@@ -3,11 +3,11 @@ package home
 import (
 	"context"
 	"errors"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	"testing"
 
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
 
 func TestHomeAntigravityAICodeSkipsAPIKeyCredential(t *testing.T) {
@@ -15,6 +15,7 @@ func TestHomeAntigravityAICodeSkipsAPIKeyCredential(t *testing.T) {
 	if errRuntime != nil {
 		t.Fatalf("NewRuntime() error = %v", errRuntime)
 	}
+	t.Cleanup(rt.Stop)
 	apiKeyAuth := &coreauth.Auth{
 		ID:       "ag-static-apikey",
 		Index:    "ag-static-apikey",
@@ -48,54 +49,40 @@ func TestHomeAntigravityAICodeSkipsAPIKeyCredential(t *testing.T) {
 	}
 }
 
-func TestHomeResolveConfigCodexKeyIgnoresFileBackedAuthWithSharedBaseURL(t *testing.T) {
+func TestFileAPIKeyCatalogIgnoresConfiguredKeysWithSharedBaseURL(t *testing.T) {
+	const endpoint = "https://shared.example/v1"
 	cfg := &config.Config{
-		CodexKey: []config.CodexKey{{
-			APIKey:         "sk-config-codex",
-			BaseURL:        "https://codex.shared.example/v1",
-			Models:         []config.CodexModel{{Name: "config-only-model", Alias: "config-alias"}},
-			ExcludedModels: []string{"excluded-by-config"},
-		}},
+		CodexKey:  []config.CodexKey{{APIKey: "configured", BaseURL: endpoint, Models: []config.CodexModel{{Name: "config-only-model"}}}},
+		ClaudeKey: []config.ClaudeKey{{APIKey: "configured", BaseURL: endpoint, Models: []config.ClaudeModel{{Name: "config-only-model"}}}},
 	}
-	rt, errRuntime := NewRuntime(cfg)
-	if errRuntime != nil {
-		t.Fatalf("NewRuntime() error = %v", errRuntime)
-	}
-	fileAuth := &coreauth.Auth{
-		ID:       "codex-file-apikey",
-		Provider: "codex",
-		Attributes: map[string]string{
-			"auth_kind": coreauth.AuthKindAPIKey,
-			"path":      "/auths/codex-file.json",
-			"source":    "/auths/codex-file.json",
-			"base_url":  "https://codex.shared.example/v1",
-		},
-		Metadata: map[string]any{
-			"type":         "codex",
-			"auth_kind":    "apikey",
-			"access_token": "file-token",
-		},
-	}
-	if entry := rt.resolveConfigCodexKey(cfg, fileAuth); entry != nil {
-		t.Fatalf("resolveConfigCodexKey(file auth with shared base_url) = %+v, want nil", entry)
-	}
-
-	cfg.ClaudeKey = []config.ClaudeKey{{
-		APIKey:  "sk-config-claude",
-		BaseURL: "https://claude.shared.example/v1",
-	}}
-	claudeFileAuth := &coreauth.Auth{
-		ID:       "claude-file-apikey",
-		Provider: "claude",
-		Attributes: map[string]string{
-			"auth_kind": coreauth.AuthKindAPIKey,
-			"path":      "/auths/claude-file.json",
-			"source":    "/auths/claude-file.json",
-			"base_url":  "https://claude.shared.example/v1",
-		},
-	}
-	if entry := rt.resolveConfigClaudeKey(cfg, claudeFileAuth); entry != nil {
-		t.Fatalf("resolveConfigClaudeKey(file auth with shared base_url) = %+v, want nil", entry)
+	rt := &Runtime{cfg: cfg}
+	reg := registry.GetGlobalRegistry()
+	for _, provider := range []string{"codex", "claude"} {
+		t.Run(provider, func(t *testing.T) {
+			fileAuth := &coreauth.Auth{
+				ID: t.Name(), Provider: provider, Status: coreauth.StatusActive,
+				Attributes: map[string]string{"auth_kind": coreauth.AuthKindAPIKey, "path": "/auths/key.json", "base_url": endpoint},
+				Metadata:   map[string]any{"type": provider, "auth_kind": "apikey", "access_token": "file-token"},
+			}
+			t.Cleanup(func() { reg.UnregisterClient(fileAuth.ID) })
+			rt.publishModelsForAuth(fileAuth, nil)
+			models := reg.GetModelsForClient(fileAuth.ID)
+			if len(models) == 0 || reg.ClientSupportsModel(fileAuth.ID, "config-only-model") {
+				t.Fatal("file API key must publish its default catalog without configured models")
+			}
+			if provider == "codex" {
+				for _, model := range models {
+					if model.SupportConfigurationUpdate {
+						t.Fatalf("Codex API-key catalog inherited OAuth capabilities for %q", model.ID)
+					}
+				}
+			}
+			fileAuth.Attributes["source"] = "config:" + provider + "[0]"
+			rt.publishModelsForAuth(fileAuth, nil)
+			if !reg.ClientSupportsModel(fileAuth.ID, "config-only-model") {
+				t.Fatal("configured credential lost its configured models")
+			}
+		})
 	}
 }
 
@@ -111,8 +98,8 @@ func TestHomeAntigravityAuthKindAndRefreshTokenRespectEffectiveAPIKey(t *testing
 			"refresh_token": "rt-legacy-ignored",
 		},
 	}
-	if got := antigravityAuthKind(pluginSetupAPIKey); got != coreauth.AuthKindAPIKey {
-		t.Fatalf("antigravityAuthKind(setup_token attr + apikey meta) = %q, want %q", got, coreauth.AuthKindAPIKey)
+	if got := pluginSetupAPIKey.AuthKind(); got != coreauth.AuthKindAPIKey {
+		t.Fatalf("AuthKind(setup_token attr + apikey meta) = %q, want %q", got, coreauth.AuthKindAPIKey)
 	}
 	if got := extractAntigravityRefreshToken(pluginSetupAPIKey); got != "" {
 		t.Fatalf("extractAntigravityRefreshToken(apikey auth) = %q, want empty", got)
@@ -146,6 +133,7 @@ func TestHomeFileBackedPluginAuthDoesNotRegisterConfigOpenAICompatModels(t *test
 	if errRt != nil {
 		t.Fatalf("NewRuntime(): %v", errRt)
 	}
+	t.Cleanup(rt.Stop)
 	fileAuth := &coreauth.Auth{
 		ID:       "home-file-compat-9043.json",
 		FileName: "home-file-compat-9043.json",

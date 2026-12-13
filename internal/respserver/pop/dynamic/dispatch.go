@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/access"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -425,7 +426,7 @@ func dispatchPinnedAuthID(jsonArg string) (string, bool) {
 
 func dispatchCredentialPolicy(jsonArg string) (string, error) {
 	policy := strings.TrimSpace(gjson.Get(jsonArg, "credential_policy").String())
-	normalized, okPolicy := coreauth.NormalizeCredentialPolicy(policy)
+	normalized, okPolicy := sdk.NormalizeCredentialPolicy(policy)
 	if !okPolicy {
 		return "", fmt.Errorf("unsupported_credential_policy: unsupported credential policy %q", policy)
 	}

@@ -574,31 +574,7 @@ func isAPIKeyAuthForKey(auth *coreauth.Auth, key string) bool {
 			return false
 		}
 	}
-	source := strings.TrimSpace(auth.Attributes["source"])
-	switch key {
-	case "gemini-api-key":
-		return auth.Provider == "gemini" && strings.HasPrefix(source, "config:gemini[")
-	case "interactions-api-key":
-		return auth.Provider == "gemini-interactions" && strings.HasPrefix(source, "config:interactions[")
-	case "claude-api-key":
-		return auth.Provider == "claude" && strings.HasPrefix(source, "config:claude[")
-	case "codex-api-key":
-		return auth.Provider == "codex" && strings.HasPrefix(source, "config:codex[")
-	case "xai-api-key":
-		return auth.Provider == "xai" && strings.HasPrefix(source, "config:xai[")
-	case "meta-api-key":
-		return auth.Provider == "meta" && strings.HasPrefix(source, "config:meta[")
-	case "vertex-api-key":
-		return auth.Provider == "vertex" && strings.HasPrefix(source, "config:vertex-apikey[")
-	case "openai-compatibility":
-		if strings.EqualFold(strings.TrimSpace(auth.Attributes[coreauth.AttributePluginAuth]), "true") ||
-			(strings.TrimSpace(auth.Attributes["path"]) != "" && !strings.HasPrefix(source, "config:")) {
-			return false
-		}
-		return strings.TrimSpace(auth.Attributes["compat_name"]) != "" || (strings.HasPrefix(source, "config:") && strings.TrimSpace(auth.Attributes["provider_key"]) != "" && auth.Provider != "vertex")
-	default:
-		return false
-	}
+	return key != "" && cluster.CredentialConfigKey(auth) == key
 }
 
 // apiKeyAuthToMap converts api key auth to map.

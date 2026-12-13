@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 )
 
@@ -53,7 +54,7 @@ func TestSanitizeAuthForDownstreamProjectsStableAntigravitySignatureGrant(t *tes
 		t.Fatalf("dispatch1 missing projected signature grant metadata: grant=%q binding=%q", grant1, binding1)
 	}
 	enumScope1 := dispatch1.Attributes[antigravityModelEnumScopeAttribute]
-	wantGrant1 := coreauth.AntigravitySignatureGrantFromEnumScope(enumScope1)
+	wantGrant1 := sdk.AntigravitySignatureGrantFromEnumScope(enumScope1)
 	if grant1 != wantGrant1 {
 		t.Fatalf("dispatch1 grant = %q, want enum-aligned %q (rolling upgrade parity with old Home)", grant1, wantGrant1)
 	}
@@ -92,7 +93,7 @@ func TestSanitizeAuthForDownstreamProjectsStableAntigravitySignatureGrant(t *tes
 	if enumScopeAfterRT == enumScope1 {
 		t.Fatal("expected refresh_token rotation to change antigravity_model_enum_scope")
 	}
-	refreshed.Metadata["cpa_signature_cache_grant_home_binding"] = coreauth.AntigravitySignatureGrantHomeBinding(enumScopeAfterRT)
+	refreshed.Metadata["cpa_signature_cache_grant_home_binding"] = sdk.AntigravitySignatureGrantHomeBinding(enumScopeAfterRT)
 
 	dispatch2, errSanitize2 := SanitizeAuthForDownstream(refreshed, nil)
 	if errSanitize2 != nil {
