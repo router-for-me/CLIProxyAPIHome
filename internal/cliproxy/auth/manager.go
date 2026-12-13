@@ -1821,7 +1821,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 				fullProviderKey = providerKey
 			}
 			fullCandidate, okCandidate, _, _ := m.buildDispatchCandidate(fullAuth, fullProviderKey, routeModel, credentialPolicy, time.Now())
-			if !okCandidate || !requestRetryRoundAllowed(fullAuth, retryRound, defaultRequestRetry) || concurrencyCandidateExcluded(opts, fullAuth.ID, fullCandidate.upstreamKey) {
+			if !okCandidate || !sdk.RequestRetryRoundAllowed(fullAuth, retryRound, defaultRequestRetry) || concurrencyCandidateExcluded(opts, fullAuth.ID, fullCandidate.upstreamKey) {
 				continue
 			}
 			upstream := strings.TrimSpace(fullCandidate.upstreamModel)
@@ -1860,7 +1860,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		dispatchCandidates := make([]dispatchCandidate, 0, len(m.auths))
 		availableAuths := make([]*Auth, 0, len(m.auths))
 		var transientAuthIDs map[string]struct{}
-		if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity.rebindOn == "quota" {
+		if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity.rebindMode(routeModel) == "quota" {
 			transientAuthIDs = make(map[string]struct{})
 		}
 		var accountingAuths []*Auth
@@ -1890,7 +1890,8 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 			if !containsProvider(requestedProviders, providerKey) {
 				continue
 			}
-			if routeKey != "" && (registryRef == nil || !registryRef.ClientSupportsModel(candidate.ID, routeKey)) {
+			// Published credentials resolve the exact route against their own catalog below.
+			if routeKey != "" && !sdk.UsesPublishedCredentialModels(providerKey) && (registryRef == nil || !registryRef.ClientSupportsModel(candidate.ID, routeKey)) {
 				continue
 			}
 			pinnedAllowed := authAllowedByID(candidate.ID, allowedAuthIDs)
@@ -1899,7 +1900,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 				if resolved.Model != "" {
 					availabilityAuth := m.effectiveAvailabilityAuth(candidate, now)
 					blockedModel, _, _, _ := dispatchModelBlockStatus(availabilityAuth, resolved.Key, routeModel, now)
-					if !sessionAffinityQuotaBlocked(availabilityAuth, blockedModel, now) {
+					if !sessionAffinityQuotaBlocked(ctx, availabilityAuth, blockedModel, now, opts.Headers) {
 						transientAuthIDs[candidate.ID] = struct{}{}
 					}
 				}
@@ -1909,7 +1910,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 				continue
 			}
 			// Retry limits constrain this attempt, not the session binding lifetime.
-			if !requestRetryRoundAllowed(candidate, retryRound, defaultRequestRetry) {
+			if !sdk.RequestRetryRoundAllowed(candidate, retryRound, defaultRequestRetry) {
 				continue
 			}
 			if _, excluded := tried[strings.TrimSpace(candidate.ID)]; excluded {
@@ -1944,7 +1945,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		m.mu.RUnlock()
 
 		if len(availableAuths) == 0 {
-			if affinity != nil && affinity.rebindOn == "never" {
+			if affinity != nil && affinity.rebindMode(routeModel) == "never" {
 				bound, errBinding := affinity.activeNeverBinding(ctx, opts, selectionArgForSelector(selector, routeModel), requestedProviders...)
 				if errBinding != nil {
 					return nil, errBinding
@@ -1957,6 +1958,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 			return nil, m.finalizeDispatchUnavailableError(errUnavailable, normalizedProviders, routeModel, opts, excludedAuthIDs, tried, nil, defaultRequestRetry)
 		}
 
+		opts.candidatesPrevalidated = true
 		selectorBaseCtx := context.WithValue(ctx, sessionAffinityRequestedProvidersKey{}, requestedProviders)
 		var auth *Auth
 		var pluginExcluded map[string]struct{}
@@ -2043,7 +2045,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		if errFull != nil {
 			return nil, errFull
 		}
-		if !okFull || !requestRetryRoundAllowed(fullAuth, retryRound, defaultRequestRetry) {
+		if !okFull || !sdk.RequestRetryRoundAllowed(fullAuth, retryRound, defaultRequestRetry) {
 			continue
 		}
 
@@ -2113,7 +2115,7 @@ func (m *Manager) scanDispatchAvailability(providers []string, routeModel string
 		if (opts.positiveWeightOnly || weighted) && authWeight(candidate) <= 0 {
 			continue
 		}
-		if !requestRetryRoundAllowed(candidate, retryRound, defaultRequestRetry) {
+		if !sdk.RequestRetryRoundAllowed(candidate, retryRound, defaultRequestRetry) {
 			continue
 		}
 		if _, excluded := excludedAuthIDs[strings.TrimSpace(candidate.ID)]; excluded {
@@ -2126,7 +2128,7 @@ func (m *Manager) scanDispatchAvailability(providers []string, routeModel string
 		if providerKey == "" || !containsProvider(normalizedProviders, providerKey) {
 			continue
 		}
-		if routeKey != "" && (registryRef == nil || !registryRef.ClientSupportsModel(candidate.ID, routeKey)) {
+		if routeKey != "" && !sdk.UsesPublishedCredentialModels(providerKey) && (registryRef == nil || !registryRef.ClientSupportsModel(candidate.ID, routeKey)) {
 			continue
 		}
 		if !credentialPolicyAllows(credentialPolicy, candidate) {
@@ -2142,7 +2144,7 @@ func (m *Manager) scanDispatchAvailability(providers []string, routeModel string
 			continue
 		}
 		summary.total++
-		retryLimit := effectiveRequestRetry(candidate, defaultRequestRetry)
+		retryLimit := sdk.EffectiveRequestRetryLimit(candidate, defaultRequestRetry)
 		if !summary.hasRequestRetry || retryLimit > summary.requestRetry {
 			summary.requestRetry = retryLimit
 		}

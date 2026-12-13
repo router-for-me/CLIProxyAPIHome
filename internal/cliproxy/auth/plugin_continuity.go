@@ -71,7 +71,7 @@ func (m *Manager) CodexContinuityCandidates(ctx context.Context, model string, o
 		if weighted && authWeight(auth) <= 0 || isUnauthorizedAuthState(auth) || RefreshBlocksDispatch(auth) {
 			continue
 		}
-		if applyRetryRound && !requestRetryRoundAllowed(auth, requestRetryRoundFromOptions(opts), defaultRetry) {
+		if applyRetryRound && !sdk.RequestRetryRoundAllowed(auth, requestRetryRoundFromOptions(opts), defaultRetry) {
 			continue
 		}
 		if !registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, modelKey) {
@@ -99,7 +99,7 @@ func (m *Manager) CodexContinuityCandidates(ctx context.Context, model string, o
 		}
 		item := pluginapi.SchedulerContinuityCandidate{
 			ID: auth.ID, Provider: "codex", Priority: authPriority(auth), Status: string(auth.Status),
-			InCooldown: blocked, Attributes: schedulerSafeAttributes(auth.Attributes),
+			InCooldown: blocked, Attributes: sdk.SchedulerSafeAttributes(auth.Attributes),
 		}
 		if blocked {
 			item.CooldownReason = "quota"
