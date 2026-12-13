@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	agauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
@@ -53,8 +54,8 @@ const (
 	antigravityAICodeScopeCooldown                       = agauth.AICodeScopeCooldown
 	antigravityAICodeTokenRefreshBuffer                  = 5 * time.Minute
 	antigravityAICodeTokenRequestTimeout                 = 30 * time.Second
-	antigravityAICodeTokenMaxResponseBytes               = 1 << 20
-	antigravityAICodeMaxTokenExpiresInSeconds            = 24 * 60 * 60
+	antigravityAICodeTokenMaxResponseBytes               = sdkgrant.AntigravityAICodeGrantMaxBytes
+	antigravityAICodeMaxTokenExpiresInSeconds            = sdkgrant.AntigravityAICodeGrantMaxSeconds
 	antigravityAICodeProbeCacheCapacity                  = 4096
 	maxAntigravityRPCErrorMessageSnippetByte             = 256
 	maxAntigravityRPCErrorStatusSnippetByte              = 64

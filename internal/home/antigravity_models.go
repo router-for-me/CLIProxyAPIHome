@@ -11,7 +11,6 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -21,7 +20,7 @@ import (
 	"time"
 
 	moegojson "github.com/MoeForge/moego/json"
-	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	agauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -756,14 +755,6 @@ func evictAntigravityAICodeTokenIfMatches(credKey, rejectedSHA256 string, now ti
 	return entry.accessToken, entry.expiresAt, true
 }
 
-func isStrictAntigravityAICodeSingleScope(scopeNode ojson.Result) bool {
-	if !scopeNode.Exists() || scopeNode.Type != ojson.String {
-		return false
-	}
-	scopes := strings.Fields(scopeNode.Str)
-	return len(scopes) == 1 && scopes[0] == agauth.AICodeScope
-}
-
 func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshToken, proxyURL string) (string, antigravityAICodeHTTPStatus, error) {
 	token, _, status, errAcquire := ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx, credKey, refreshToken, proxyURL, false, "")
 	return token, status, errAcquire
@@ -829,12 +820,7 @@ func ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx context.Context, cre
 			}
 			defer cleanup()
 
-			form := url.Values{}
-			form.Set("grant_type", "refresh_token")
-			form.Set("refresh_token", refreshToken)
-			form.Set("client_id", agauth.ClientID)
-			form.Set("client_secret", agauth.ClientSecret)
-			form.Set("scope", agauth.AICodeScope)
+			form := sdkgrant.AntigravityAICodeGrantForm(refreshToken)
 
 			tokenCtx, cancelToken := context.WithTimeout(ctx, antigravityAICodeTokenRequestTimeout)
 			defer cancelToken()
@@ -886,51 +872,14 @@ func ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx context.Context, cre
 				}
 				return aicodeTokenFlightResult{status: status}, fmt.Errorf("aicode token exchange in-band error: %s", rpcErr.summary())
 			}
-			if !ojson.ValidBytes(bodyBytes) {
-				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, fmt.Errorf("aicode token exchange returned invalid JSON")
-			}
-			parsed := ojson.ParseBytes(bodyBytes)
-			if !parsed.IsObject() {
-				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, fmt.Errorf("aicode token exchange returned non-object JSON")
-			}
-			// Read grant fields once so a second spelling of a JSON name cannot
-			// alter the token, scope, expiry, or error interpretation.
-			fields := make(map[string]ojson.Result, 4)
-			duplicate := false
-			parsed.ForEach(func(key, value ojson.Result) bool {
-				switch key.Str {
-				case "access_token", "expires_in", "scope", "error":
-					if _, duplicate = fields[key.Str]; duplicate {
-						return false
-					}
-					fields[key.Str] = value
-				}
-				return true
-			})
-			if duplicate {
-				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, ErrInvalidAntigravityAICodeToken
-			}
-			accessTokenNode := fields["access_token"]
-			accessToken := ""
-			if accessTokenNode.Exists() && accessTokenNode.Type == ojson.String {
-				accessToken = strings.TrimSpace(accessTokenNode.Str)
-			}
-			if errNode := fields["error"]; errNode.Exists() && errNode.Type != ojson.Null {
-				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, fmt.Errorf("aicode token exchange returned an in-band error payload")
-			}
-			lifetime := fields["expires_in"]
-			expiresIn, errParse := strconv.ParseInt(lifetime.Raw, 10, 64)
-			if accessToken == "" || lifetime.Type != ojson.Number || errParse != nil || expiresIn <= 0 {
-				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, ErrInvalidAntigravityAICodeToken
-			}
-			if !isStrictAntigravityAICodeSingleScope(fields["scope"]) {
+			accessToken, expiresAt, errGrant := sdkgrant.ParseAntigravityAICodeGrant(bodyBytes, requestedAt)
+			if errors.Is(errGrant, sdkgrant.ErrAntigravityAICodeScope) {
 				markAntigravityAICodeScopeInsufficient(credKey, antigravityNowFunc())
-				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusScopeInsufficient}, fmt.Errorf("aicode token exchange failed strict single-scope gate")
+				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusScopeInsufficient}, errGrant
 			}
-			if expiresIn > antigravityAICodeMaxTokenExpiresInSeconds {
-				expiresIn = antigravityAICodeMaxTokenExpiresInSeconds
+			if errGrant != nil {
+				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, ErrInvalidAntigravityAICodeToken
 			}
-			expiresAt := requestedAt.Add(time.Duration(expiresIn) * time.Second)
 			commitNow := antigravityNowFunc().Round(0)
 			if !expiresAt.After(commitNow) {
 				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, ErrInvalidAntigravityAICodeToken
