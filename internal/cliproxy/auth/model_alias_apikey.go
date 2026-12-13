@@ -248,24 +248,3 @@ func metadataBool(value any) bool {
 		return false
 	}
 }
-
-func isPublishedSourceModelKey(auth *Auth, resolvedModel string) bool {
-	if auth == nil || !sdk.UsesPublishedCredentialModels(auth.Provider) {
-		return false
-	}
-	prefix := strings.ToLower(strings.TrimSpace(auth.Provider)) + "/"
-	return strings.HasPrefix(canonicalModelKey(resolvedModel), prefix)
-}
-
-func publishedNativeSourceModelKey(auth *Auth, model string) (string, bool) {
-	if !isPublishedSourceModelKey(auth, model) {
-		return "", false
-	}
-	canonical := canonicalModelKey(model)
-	prefix := strings.ToLower(strings.TrimSpace(auth.Provider)) + "/"
-	native, qualified := strings.CutPrefix(canonical, prefix)
-	if !qualified || native == "" {
-		return "", false
-	}
-	return native, true
-}

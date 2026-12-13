@@ -921,6 +921,7 @@ func TestManagerLocalMutationsWaitForUpdatePublication(t *testing.T) {
 		{
 			name: "cooldown clear",
 			prepare: func(auth *Auth) {
+				auth.Metadata["disable_cooling"] = true
 				retryAt := now.Add(time.Minute)
 				auth.Status = StatusError
 				auth.Unavailable = true

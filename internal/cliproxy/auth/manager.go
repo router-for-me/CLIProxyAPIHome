@@ -1015,8 +1015,9 @@ func (m *Manager) adoptAuthoritativeAuthLocked(ctx context.Context, authID strin
 	previousIndex := ""
 	if current != nil {
 		previousIndex = strings.TrimSpace(current.Index)
+		MergePersistedCredentialFeedback(authoritative, current, time.Now())
 		m.adoptPersistedCredentialLocked(current, authoritative)
-		current.ModelStates = mergePersistedCooldownModelStates(authoritative.ModelStates, current.ModelStates)
+		current.ModelStates = authoritative.ModelStates
 		authoritative = current
 	}
 	newIndex := strings.TrimSpace(authoritative.Index)
@@ -1598,6 +1599,16 @@ func classifyDispatchAvailability(auth *Auth, blockedModel string, blocked bool,
 		return true, blockReasonNone, time.Time{}
 	}
 
+	// Account quotas and retry windows also block models that have no failure
+	// state of their own. Preserve their deadline so CPA can wait and retry.
+	if reason == blockReasonCooldown && auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+		return false, reason, next
+	}
+	if (reason == blockReasonCooldown || reason == blockReasonOther) && !RefreshBlocksDispatch(auth) &&
+		hasActiveCredentialRetry(auth.CredentialCooldowns, now) {
+		return false, blockReasonCooldown, next
+	}
+
 	// Dispatch retry rounds may wait for transient upstream failures without
 	// exposing those failures as quota state to the model registry.
 	retryRoundCooldown := isDispatchRetryRoundCooldown(auth, blockedModel, now)
@@ -1666,11 +1677,18 @@ func (m *Manager) buildDispatchCandidate(auth *Auth, providerKey, routeModel, cr
 // view without mutating the full credential returned to the executor. This
 // keeps disable-cooling effective even while persisted cleanup is retrying.
 func (m *Manager) effectiveAvailabilityAuth(auth *Auth, now time.Time) *Auth {
-	if auth == nil || !m.quotaCooldownDisabledForAuth(auth) || !hasDisabledCooldownState(auth) {
+	if auth == nil {
+		return nil
+	}
+	if m.quotaCooldownDisabledForAuth(auth) {
+		if !hasDisabledCooldownState(auth, now) {
+			return auth
+		}
+	} else if !m.needsDevinQuotaRescope(auth, now) {
 		return auth
 	}
 	effective := auth.Clone()
-	clearDisabledCooldownState(effective, now)
+	m.applyCoolingPolicy(effective, now)
 	return effective
 }
 

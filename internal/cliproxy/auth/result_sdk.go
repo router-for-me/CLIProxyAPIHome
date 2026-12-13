@@ -1,9 +1,11 @@
 package auth
 
 import (
+	"maps"
 	"time"
 
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 )
 
 func sdkError(e *Error) *sdk.Error {
@@ -95,5 +97,93 @@ func sdkModelState(state *ModelState) *sdk.ModelState {
 		UpdatedAt:      state.UpdatedAt,
 		LastObservedAt: state.LastObservedAt,
 		QuotaResetAt:   state.QuotaResetAt,
+	}
+}
+
+func sdkPublicAuth(a *Auth) *sdk.Auth {
+	out := sdkSchedulingBase(a)
+	if len(a.ModelStates) > 0 {
+		out.ModelStates = make(map[string]*sdk.ModelState, len(a.ModelStates))
+		for model, state := range a.ModelStates {
+			if state != nil {
+				out.ModelStates[model] = sdkModelState(state)
+			}
+		}
+	}
+	return &out
+}
+
+func sdkSchedulingAuth(a *Auth, now time.Time, disableCooling bool) *sdk.Auth {
+	if a == nil {
+		return nil
+	}
+	out := sdkPublicAuth(a)
+	sdk.RestoreProjectedCredentialCooldowns(out, a.CredentialCooldowns, now, disableCooling)
+	return out
+}
+
+func (m *Manager) credentialResultPolicy(disableCooling bool) sdk.CredentialResultPolicy {
+	var policy sdk.CredentialResultPolicy
+	if cfg, _ := m.runtimeConfig.Load().(*config.Config); cfg != nil {
+		policy = cfg.CredentialRules
+	}
+	policy.DisableCooling = disableCooling
+	return policy
+}
+
+func (r Result) sdkResult(id, model string, at time.Time) sdk.Result {
+	return sdk.Result{AuthID: id, Model: model, Provider: r.Provider, Success: r.Success,
+		Error: sdkError(r.Error), CredentialScope: r.CredentialScope, RetryAfter: r.retryHint(at),
+		StartedAt: r.StartedAt.UTC(), ObservedAt: r.ObservedAt.UTC(), SkipQuotaObservation: true}
+}
+
+func (m *Manager) applySDKResult(a *Auth, r Result, model string, now time.Time, disableCooling bool) sdk.CredentialFeedback {
+	at := r.eventTime(now)
+	rescoped := !disableCooling && m.needsDevinQuotaRescope(a, at) && rescopeDevinQuota(a, at)
+	s := sdkSchedulingAuth(a, at, disableCooling)
+	s.Metadata = maps.Clone(a.Metadata)
+	effect := sdk.ApplyCredentialFeedback(s, r.sdkResult(a.ID, model, at), at, m.credentialResultPolicy(disableCooling))
+	if rescoped {
+		effect.SchedulingChanged, effect.RequiresAuthority = true, true
+	}
+	if !a.RuntimeProjection {
+		a.Metadata = s.Metadata
+	}
+	a.CredentialObservedAt = s.CredentialObservedAt
+	if effect.RecheckRefresh {
+		a.NextRefreshAfter = s.NextRefreshAfter
+	}
+	copySDKAvailability(a, s, now, disableCooling)
+	a.UpdatedAt = now
+	return effect
+}
+
+func copySDKAvailability(a *Auth, s *sdk.Auth, now time.Time, disableCooling bool) {
+	a.Disabled = s.Disabled
+	a.Status = Status(s.Status)
+	a.StatusMessage = s.StatusMessage
+	a.LastError = homeError(s.LastError, a.LastError)
+	a.Unavailable = s.Unavailable
+	a.NextRetryAfter = s.NextRetryAfter
+	a.Quota = homeQuota(s.Quota)
+	copySDKModelAvailability(a, s)
+	a.CredentialCooldowns = sdk.CredentialCooldowns(s, now, disableCooling)
+}
+
+// copySDKModelAvailability transfers model layers without replacing credential
+// headers. Execution, observation and reset timestamps come from the SDK.
+func copySDKModelAvailability(a *Auth, s *sdk.Auth) {
+	for id, x := range s.ModelStates {
+		if x == nil {
+			continue
+		}
+		y := ensureModelState(a, id)
+		y.UpdatedAt, y.LastObservedAt, y.QuotaResetAt = x.UpdatedAt, x.LastObservedAt, x.QuotaResetAt
+		y.Status = Status(x.Status)
+		y.StatusMessage = x.StatusMessage
+		y.Unavailable = x.Unavailable
+		y.NextRetryAfter = x.NextRetryAfter
+		y.LastError = homeError(x.LastError, y.LastError)
+		y.Quota = homeQuota(x.Quota)
 	}
 }

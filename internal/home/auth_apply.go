@@ -3,6 +3,7 @@ package home
 import (
 	"context"
 	"strings"
+	"time"
 
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -28,9 +29,13 @@ func (r *Runtime) applyCoreAuthAddOrUpdate(ctx context.Context, auth *coreauth.A
 	if existing != nil {
 		auth.CreatedAt = existing.CreatedAt
 		if !existing.Disabled && existing.Status != coreauth.StatusDisabled && !auth.Disabled && auth.Status != coreauth.StatusDisabled {
-			auth.LastRefreshedAt = existing.LastRefreshedAt
-			auth.NextRefreshAfter = existing.NextRefreshAfter
-			auth.ModelStates = mergeModelStates(auth.ModelStates, existing.ModelStates)
+			// A newer database revision owns the refresh schedule, including
+			// a cleared backoff. Keep a local pending worker on same-revision reloads.
+			if auth.StateVersion <= existing.StateVersion {
+				auth.LastRefreshedAt = existing.LastRefreshedAt
+				auth.NextRefreshAfter = existing.NextRefreshAfter
+			}
+			coreauth.MergePersistedCredentialFeedback(auth, existing, time.Now())
 		}
 		op = "update"
 		applied, err = r.coreManager.Update(ctx, auth)
@@ -61,24 +66,6 @@ func (r *Runtime) applyCoreAuthAddOrUpdate(ctx context.Context, auth *coreauth.A
 	r.registerModelsForAuth(auth)
 	r.coreManager.ReconcileRegistryModelStates(ctx, auth.ID)
 	r.coreManager.RefreshSchedulerEntry(auth.ID)
-}
-
-// mergeModelStates merges locally accumulated execution state into the
-// incoming cluster view while keeping persisted quota state authoritative.
-func mergeModelStates(incoming, local map[string]*coreauth.ModelState) map[string]*coreauth.ModelState {
-	if len(local) == 0 {
-		return incoming
-	}
-	if len(incoming) == 0 {
-		return local
-	}
-	for model, state := range local {
-		if state == nil {
-			continue
-		}
-		incoming[model] = coreauth.MergePersistedModelState(incoming[model], state)
-	}
-	return incoming
 }
 
 // loadClusterAuths loads a cluster auths.

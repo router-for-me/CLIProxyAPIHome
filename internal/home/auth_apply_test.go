@@ -8,6 +8,34 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 )
 
+func TestApplyCoreAuthUsesAuthoritativeRefreshSchedule(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		version int64
+		next    time.Time
+		want    time.Time
+	}{
+		{"peer failure imposes backoff", 2, now.Add(time.Hour), now.Add(time.Hour)},
+		{"peer rotation clears backoff", 2, time.Time{}, time.Time{}},
+		{"same revision keeps pending worker", 1, time.Time{}, now.Add(time.Minute)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := &coreauth.Auth{ID: t.Name(), Index: t.Name(), Provider: "fixture", Status: coreauth.StatusActive,
+				StateVersion: 1, NextRefreshAfter: now.Add(time.Minute), RuntimeProjection: true}
+			rt := newUsageResultTestRuntime(t, current)
+			incoming := current.Clone()
+			incoming.StateVersion = tc.version
+			incoming.NextRefreshAfter = tc.next
+			rt.applyCoreAuthAddOrUpdate(coreauth.WithSkipPersist(t.Context()), incoming)
+			got, ok := rt.CoreManager().GetByID(current.ID)
+			if !ok || got.StateVersion != tc.version || !got.NextRefreshAfter.Equal(tc.want) {
+				t.Fatalf("expected revision %d to schedule refresh at %v", tc.version, tc.want)
+			}
+		})
+	}
+}
+
 func TestMergeModelStatesQuotaResetPreservesLocalNonQuotaError(t *testing.T) {
 	now := time.Now().UTC()
 	resetAt := now.Add(time.Minute)
@@ -31,7 +59,9 @@ func TestMergeModelStatesQuotaResetPreservesLocalNonQuotaError(t *testing.T) {
 		},
 	}
 
-	merged := mergeModelStates(incoming, local)
+	shared := &coreauth.Auth{ModelStates: incoming}
+	coreauth.MergePersistedCredentialFeedback(shared, &coreauth.Auth{ModelStates: local}, now)
+	merged := shared.ModelStates
 	state := merged["gpt-a"]
 	if state == nil || state.LastError == nil || state.LastError.HTTPStatus != http.StatusServiceUnavailable || !state.NextRetryAfter.Equal(localRetry) {
 		t.Fatalf("merged state = %#v, want local 5xx preserved", state)
@@ -63,7 +93,9 @@ func TestMergeModelStatesQuotaResetOverridesNewerLocalQuota(t *testing.T) {
 		},
 	}
 
-	merged := mergeModelStates(incoming, local)
+	shared := &coreauth.Auth{ModelStates: incoming}
+	coreauth.MergePersistedCredentialFeedback(shared, &coreauth.Auth{ModelStates: local}, now)
+	merged := shared.ModelStates
 	state := merged["gpt-a"]
 	if state == nil || state.Status != coreauth.StatusActive || state.Unavailable || state.LastError != nil || state.Quota.Exceeded {
 		t.Fatalf("merged state = %#v, want persisted quota reset", state)
@@ -99,7 +131,9 @@ func TestMergeModelStatesPreservesSharedQuotaWithNewerLocalError(t *testing.T) {
 		},
 	}
 
-	merged := mergeModelStates(incoming, local)
+	shared := &coreauth.Auth{ModelStates: incoming}
+	coreauth.MergePersistedCredentialFeedback(shared, &coreauth.Auth{ModelStates: local}, now)
+	merged := shared.ModelStates
 	state := merged["gpt-a"]
 	if state == nil || state.LastError == nil || state.LastError.HTTPStatus != http.StatusServiceUnavailable {
 		t.Fatalf("merged state = %#v, want newer local 5xx", state)
@@ -126,7 +160,9 @@ func TestMergeModelStatesNewerSuccessSupersedesLocalErrorWithoutResetMarker(t *t
 		},
 	}
 
-	merged := mergeModelStates(incoming, local)
+	shared := &coreauth.Auth{ModelStates: incoming}
+	coreauth.MergePersistedCredentialFeedback(shared, &coreauth.Auth{ModelStates: local}, now)
+	merged := shared.ModelStates
 	state := merged["gpt-a"]
 	if state == nil || state.Status != coreauth.StatusActive || state.Unavailable || state.LastError != nil {
 		t.Fatalf("merged state = %#v, want newer successful state", state)

@@ -542,44 +542,14 @@ func (r *Repository) ListAuthIndex(ctx context.Context) ([]AuthIndex, error) {
 		return nil, errFind
 	}
 
-	auths := make([]*coreauth.Auth, 0, len(records))
-	for _, record := range records {
-		auth, errAuth := RecordToAuth(&record)
+	out := make([]AuthIndex, 0, len(records))
+	for i := range records {
+		record := &records[i]
+		auth, errAuth := RecordToAuth(record)
 		if errAuth != nil {
 			return nil, errAuth
 		}
-		auth.ID = record.UUID
-		auth.Index = record.UUID
-		auths = append(auths, auth)
-	}
-
-	out := make([]AuthIndex, 0, len(records))
-	for i, record := range records {
-		auth := auths[i]
-		out = append(out, AuthIndex{
-			UUID:           record.UUID,
-			Version:        record.Version,
-			ID:             record.ID,
-			Index:          record.Index,
-			Provider:       record.Provider,
-			Label:          record.Label,
-			Prefix:         record.Prefix,
-			Status:         auth.Status,
-			Disabled:       auth.Disabled,
-			Unavailable:    auth.Unavailable,
-			RefreshBlocked: coreauth.RefreshBlocksDispatch(auth),
-			NextRetryAfter: auth.NextRetryAfter,
-			Quota:          auth.Quota,
-			ModelStates:    auth.ModelStates,
-			BaseURL:        record.BaseURL,
-			ProxyURL:       strings.TrimSpace(auth.ProxyURL),
-			ModelsHash:     record.ModelsHash,
-			Attributes:     authIndexAttributes(auth),
-			ModelMetadata:  modelMetadataFromAuth(auth),
-			DisableCooling: cloneOptionalBool(auth.DisableCoolingOverride()),
-
-			CredentialIdentityVersion: auth.CredentialIdentityVersion,
-		})
+		out = append(out, authIndexFromRecord(record, auth))
 	}
 	return out, nil
 }

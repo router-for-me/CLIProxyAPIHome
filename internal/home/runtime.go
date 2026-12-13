@@ -593,7 +593,7 @@ func (r *Runtime) UpdateAuthInMemory(ctx context.Context, auth *coreauth.Auth) (
 			!current.Disabled && current.Status != coreauth.StatusDisabled &&
 			!update.Disabled && update.Status != coreauth.StatusDisabled {
 			update = update.Clone()
-			update.ModelStates = mergeModelStates(update.ModelStates, current.ModelStates)
+			coreauth.MergePersistedCredentialFeedback(update, current, time.Now())
 		}
 	}
 	applied, errUpdate := r.coreManager.Update(coreauth.WithSkipPersist(ctx), update)

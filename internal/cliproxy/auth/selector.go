@@ -20,6 +20,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
 )
 
@@ -342,53 +343,23 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 
 // isAuthBlockedForModel reports whether auth blocked for model.
 func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, blockReason, time.Time) {
-	// Normalize source data before building the derived payload.
 	if auth == nil {
 		return true, blockReasonOther, time.Time{}
-	}
-	if auth.Disabled || auth.Status == StatusDisabled {
-		return true, blockReasonDisabled, time.Time{}
 	}
 	if RefreshBlocksDispatch(auth) {
 		return true, blockReasonOther, auth.NextRetryAfter
 	}
-	if model != "" {
-		if len(auth.ModelStates) > 0 {
-			state, ok := auth.ModelStates[model]
-			if (!ok || state == nil) && model != "" {
-				baseModel := canonicalModelKey(model)
-				if baseModel != "" && baseModel != model {
-					state, ok = auth.ModelStates[baseModel]
-				}
-			}
-			if ok && state != nil {
-				if state.Status == StatusDisabled {
-					return true, blockReasonDisabled, time.Time{}
-				}
-				if state.Unavailable {
-					if state.NextRetryAfter.IsZero() {
-						return false, blockReasonNone, time.Time{}
-					}
-					if state.NextRetryAfter.After(now) {
-						next := state.NextRetryAfter
-						if !state.Quota.NextRecoverAt.IsZero() && state.Quota.NextRecoverAt.After(now) {
-							next = state.Quota.NextRecoverAt
-						}
-						if next.Before(now) {
-							next = now
-						}
-						if state.Quota.Exceeded {
-							return true, blockReasonCooldown, next
-						}
-						return true, blockReasonOther, next
-					}
-				}
-				return false, blockReasonNone, time.Time{}
-			}
-		}
-		return false, blockReasonNone, time.Time{}
+	base := sdkSchedulingBase(auth)
+	blocked, reason, next := sdk.ProjectedModelAvailability(&base, auth.ModelStates, auth.CredentialCooldowns, sdkModelState, model, now)
+	switch reason {
+	case "disabled":
+		return blocked, blockReasonDisabled, next
+	case "cooldown":
+		return blocked, blockReasonCooldown, next
+	case "other":
+		return blocked, blockReasonOther, next
 	}
-	return false, blockReasonNone, time.Time{}
+	return blocked, blockReasonNone, next
 }
 
 // sessionPattern matches Claude Code user_id format:
