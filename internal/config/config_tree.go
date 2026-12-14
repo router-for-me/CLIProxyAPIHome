@@ -1,10 +1,22 @@
 package config
 
-import "gopkg.in/yaml.v3"
+import (
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	"gopkg.in/yaml.v3"
+)
 
 // captureConfigTree keeps the submitted document intact. Flattened credential
 // subtrees only resolve group inheritance for credential storage and dispatch.
 func (cfg *Config) captureConfigTree(source, flat *yaml.Node) error {
+	var shared sdkconfig.Config
+	if err := flat.Decode(&shared); err != nil {
+		return err
+	}
+	cfg.providerGrantConfig = &shared
+	cfg.CredentialRules = sdk.ResultPolicyForConfig(&shared)
+	cfg.CredentialRefresh = sdk.RefreshPolicyForConfig(&shared)
 	cfg.RawConfig = nil
 	if errDecode := source.Decode(&cfg.RawConfig); errDecode != nil {
 		return errDecode
@@ -61,4 +73,27 @@ func (cfg *Config) captureConfigTree(source, flat *yaml.Node) error {
 		}
 	}
 	return nil
+}
+
+// OAuthProviderEnabled checks the original SDK settings without copying the
+// entire configuration on every model publication.
+func (cfg *Config) OAuthProviderEnabled(provider string) bool {
+	var shared *sdkconfig.Config
+	if cfg != nil {
+		shared = cfg.providerGrantConfig
+	}
+	return grants.OAuthProviderEnabled(shared, provider)
+}
+
+// ProviderGrantConfig projects host settings for a direct provider acquisition.
+func (cfg *Config) ProviderGrantConfig() *sdkconfig.Config {
+	if cfg == nil {
+		return nil
+	}
+	var shared sdkconfig.Config
+	if cfg.providerGrantConfig != nil {
+		shared = *cfg.providerGrantConfig
+	}
+	shared.ProxyURL = cfg.ProxyURL
+	return &shared
 }

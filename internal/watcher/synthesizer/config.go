@@ -124,7 +124,7 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, en
 			attrs["api_key"] = key
 		}
 		metadata := map[string]any{}
-		if errOptions := addV8CredentialOptions(entry, attrs, metadata); errOptions != nil {
+		if errOptions := addV8CredentialOptions(provider, entry, attrs, metadata); errOptions != nil {
 			return nil, errOptions
 		}
 		if entry.DisableCooling != nil {
@@ -182,11 +182,12 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) ([]*core
 		base := strings.TrimSpace(ck.BaseURL)
 		id, token := idGen.Next("claude:apikey", key, base)
 		attrs := map[string]string{
-			"source":  fmt.Sprintf("config:claude[%s]", token),
-			"api_key": key,
+			"source":       fmt.Sprintf("config:claude[%s]", token),
+			"config_index": strconv.Itoa(i),
+			"api_key":      key,
 		}
 		metadata := map[string]any{}
-		if errOptions := addV8CredentialOptions(ck, attrs, metadata); errOptions != nil {
+		if errOptions := addV8CredentialOptions("claude", ck, attrs, metadata); errOptions != nil {
 			return nil, errOptions
 		}
 		if ck.DisableCooling != nil {
@@ -257,11 +258,12 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 		baseURL := strings.TrimSpace(entry.BaseURL)
 		id, token := idGen.Next(provider+":apikey", key, baseURL)
 		attrs := map[string]string{
-			"source":  fmt.Sprintf("config:%s[%s]", provider, token),
-			"api_key": key,
+			"source":       fmt.Sprintf("config:%s[%s]", provider, token),
+			"config_index": strconv.Itoa(i),
+			"api_key":      key,
 		}
 		metadata := map[string]any{}
-		if errOptions := addV8CredentialOptions(entry, attrs, metadata); errOptions != nil {
+		if errOptions := addV8CredentialOptions(provider, entry, attrs, metadata); errOptions != nil {
 			return nil, errOptions
 		}
 		if entry.DisableCooling != nil {
@@ -275,33 +277,17 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 			modelType = "openai"
 		}
 		models := buildConfigModels(entry.Models, modelOwner, modelType, now)
-		if provider == "codex" {
-			for _, configured := range entry.Models {
-				alias := strings.TrimSpace(configured.Alias)
-				if alias == "" {
-					alias = strings.TrimSpace(configured.Name)
-				}
-				for _, model := range models {
-					if strings.EqualFold(model.ID, alias) {
-						model.SupportConfigurationUpdate = configured.SupportConfigurationUpdate
-						break
-					}
-				}
-			}
-			models = registry.WithCodexBuiltins(models)
+		if provider == "codex" && len(entry.Models) > 0 {
+			// A nonempty configuration can resolve to zero valid aliases.
+			metadata[homeConfigModelsMetadataKey] = modelInfoMetadataPayload(models)
+		} else {
+			addConfigModelsToMetadata(metadata, models)
 		}
-		addConfigModelsToMetadata(metadata, models)
 		if entry.Priority != 0 {
 			attrs["priority"] = strconv.Itoa(entry.Priority)
 		}
 		if baseURL != "" {
 			attrs["base_url"] = baseURL
-		}
-		if entry.Websockets {
-			attrs["websockets"] = "true"
-		}
-		if provider == "codex" && entry.AlphaSearch {
-			attrs[coreauth.AttributeCodexAlphaSearch] = "true"
 		}
 		if hash := diff.ComputeCodexModelsHash(entry.Models); hash != "" {
 			attrs["models_hash"] = hash
@@ -362,15 +348,16 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) ([]*co
 			id, token := idGen.Next(idKind, key, base, proxyURL)
 			attrs := map[string]string{
 				"source":       fmt.Sprintf("config:%s[%s]", providerName, token),
+				"config_index": strconv.Itoa(i),
 				"base_url":     base,
 				"compat_name":  compat.Name,
 				"provider_key": providerKey,
 			}
 			metadata := map[string]any{}
-			if errOptions := addV8CredentialOptions(compat, attrs, metadata); errOptions != nil {
+			if errOptions := addV8CredentialOptions(providerName, compat, attrs, metadata); errOptions != nil {
 				return nil, errOptions
 			}
-			if errOptions := addV8CredentialOptions(entry, attrs, metadata); errOptions != nil {
+			if errOptions := addV8CredentialOptions(providerName, entry, attrs, metadata); errOptions != nil {
 				return nil, errOptions
 			}
 			if disableCooling != nil {
@@ -413,12 +400,13 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) ([]*co
 			id, token := idGen.Next(idKind, base)
 			attrs := map[string]string{
 				"source":       fmt.Sprintf("config:%s[%s]", providerName, token),
+				"config_index": strconv.Itoa(i),
 				"base_url":     base,
 				"compat_name":  compat.Name,
 				"provider_key": providerKey,
 			}
 			metadata := map[string]any{}
-			if errOptions := addV8CredentialOptions(compat, attrs, metadata); errOptions != nil {
+			if errOptions := addV8CredentialOptions(providerName, compat, attrs, metadata); errOptions != nil {
 				return nil, errOptions
 			}
 			if disableCooling != nil {
@@ -474,11 +462,12 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) ([]*co
 		id, token := idGen.Next(idKind, key, base, proxyURL)
 		attrs := map[string]string{
 			"source":       fmt.Sprintf("config:vertex-apikey[%s]", token),
+			"config_index": strconv.Itoa(i),
 			"base_url":     base,
 			"provider_key": providerName,
 		}
 		metadata := map[string]any{}
-		if errOptions := addV8CredentialOptions(compat, attrs, metadata); errOptions != nil {
+		if errOptions := addV8CredentialOptions(providerName, compat, attrs, metadata); errOptions != nil {
 			return nil, errOptions
 		}
 		if compat.DisableCooling != nil {
@@ -675,9 +664,6 @@ func addRequestRetryToMetadata(requestRetry *int, metadata map[string]any) {
 
 // modelInfoMetadataPayload handles a model info metadata payload.
 func modelInfoMetadataPayload(models []*registry.ModelInfo) []map[string]any {
-	if len(models) == 0 {
-		return nil
-	}
 	out := make([]map[string]any, 0, len(models))
 	for _, model := range models {
 		if model == nil || strings.TrimSpace(model.ID) == "" {

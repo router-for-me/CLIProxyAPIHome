@@ -414,18 +414,22 @@ The config endpoints also accept the fields below. All values are database-backe
 
 | Scope | Fields |
 | --- | --- |
-| Home scheduling | `routing.session-affinity-rebind-on`; `oauth.providers.antigravity.tos-pause-window` |
+| Home scheduling | `routing.session-affinity-rebind-on`; `oauth.providers.antigravity.tos-pause-window`; `oauth.providers.antigravity.aicode-endpoint-mode`; `oauth.providers.antigravity.skip-refresh-on-tos-violation` |
 | Home model catalog | `oauth.settings.<provider>[]` (`name`, optional `alias`, `max-context-length`) |
 | CPA server | `server.max-request-body-bytes`, `server.response-compression.enabled/min-bytes`, `server.shutdown-timeout`, `server.github-token` |
 | CPA client compatibility | `client.codex.enable-apply-patch`, `client.codex.web-search-result-cache.enabled/ttl/limit`, `client.claude.show-codex-commentary` |
 | CPA Codex execution | `upstream.codex.upstream-request-compression`, `upstream.codex.upstream-request-compression-min-bytes`, `upstream.codex.websocket-compression`; `oauth.providers.codex.signin-with-chatgpt-identifier` |
 | CPA Claude execution | `upstream.claude.server-side-fallback`, `upstream.claude.session-date-pin-days` (in-memory mode only; ignored with Home KV); `upstream.claude.header-defaults.native-entrypoints/anthropic-beta-strip/anthropic-beta-append/inject-diagnostics/client-request-id` |
 | CPA prompt policies | `oauth.providers.antigravity.sensitive-patterns-replace`, `oauth.providers.devin.sensitive-patterns-replace`, `api-keys.claude[].keys[].cloak.sensitive-patterns-replace`; ordered `{pattern, replacement}` Go RE2 rules |
-| Credential execution options | `api-keys.<provider>[].connection-pool` (group and per-key); `api-keys.vertex[].interactions`; `api-keys.vertex[].models[].openapi`; `oauth.model-alias.vertex[].openapi` |
+| Credential execution options | `api-keys.<provider>[].connection-pool` and `api-keys.vertex[].stream-function-call-arguments` (group and per-key), `api-keys.vertex[].keys[].interactions` (per-key only), `api-keys.vertex[].models[].openapi`, `oauth.model-alias.vertex[].openapi` |
 
-`routing.session-affinity-rebind-on` controls failover when a bound credential is unavailable: `any` (default) rebinds on any failover; `quota` keeps the binding through transient failures and rebinds only for quota, authentication, or model-support failures; `never` refuses to fail over from a live binding. Changes to available providers do not change the session binding scope: disabling the bound provider's last credential rejects dispatch under `never`, while enabling another provider does not replace a healthy binding. Expired bindings are always eligible for reselection. Only current failures for the requested model, or a credential-wide fence, count; temporary concurrency or retry exclusions do not trigger a rebind under `quota`.
+`routing.session-affinity-rebind-on` controls failover when a bound credential is unavailable: `any` (default) rebinds on any failover; `quota` keeps the binding through transient failures and rebinds only for quota, authentication, or model-support failures; `never` refuses to fail over from a live binding. Changes to available providers do not change the session binding scope: disabling the bound provider's last credential rejects dispatch under `never`, while enabling another provider does not replace a healthy binding. `routing.session-affinity-rebind-on-models` accepts exact normalized model names, not patterns or wildcards, and overrides this setting with `never` for those models even when the global mode is `any` or `quota`. For example, `gpt-*` does not match `gpt-5`. A matching model with a live binding rejects dispatch if its bound credential is unavailable, even if another credential is ready. Expired bindings are always eligible for reselection. Only current failures for the requested model, or a credential-wide fence, count; temporary concurrency or retry exclusions do not trigger a rebind under `quota`.
 
 `tos-pause-window` defaults to `0` (disabled) in Home. Omitted or blank values are explicitly distributed as `"0"` so CPA nodes do not fall back to their own default; explicit non-blank values are preserved. Set a positive duration such as `6h` to enable it; `0`, `off`, `false`, `none`, or `disabled` turns it off. A Google RPC 403 `PERMISSION_DENIED` with `ErrorInfo.reason=TOS_VIOLATION` pauses the whole Antigravity pool for the window. During the pause Home excludes only Antigravity candidates; bindings to other providers stay valid, including under `never`.
+
+`oauth.providers.antigravity.aicode-endpoint-mode` selects the Antigravity upstream protocol mode (`v1internal` default, `auto`, or `v1alpha`) for both downstream CPA nodes and Home's active quota collector. When set to `auto` or `v1alpha`, Home mints downscoped `auth/aicode` tokens and queries `aicode.googleapis.com` (`GET /v1alpha:fetchQuotaStatus` and `GET /v1alpha:fetchLicenses`), automatically falling back to `v1internal` with a 30-minute scope cooldown if a credential lacks the `aicode` scope. The `USE_AICODE=true|false` environment variable overrides the configured mode at runtime.
+
+`oauth.providers.antigravity.skip-refresh-on-tos-violation` defaults to `false` (preserving self-healing refresh behavior). When set to `true`, both Home's background refresh scheduler and downstream CPA nodes skip periodic background OAuth `/token` refreshes for Antigravity credentials in a `403 TOS_VIOLATION` state while continuing to refresh healthy, re-enabled, and non-TOS credentials normally.
 
 `oauth.settings.<provider>[]` overrides `max-context-length` for OAuth models and is applied after exclusions and aliases, before prefixes. For namespaced channels (`copilot`, `devin`), `name` matches either the bare catalog ID or the provider-qualified source ID (for example `gpt-5.3-codex` or `copilot/gpt-5.3-codex`, `swe-2` or `devin/swe-2`). An entry matching an `alias` takes precedence over one matching `name`, and credential-prefixed copies inherit the resolved setting. API-key models are not affected.
 
@@ -748,7 +752,15 @@ Example response:
 
 ## Plugin Store
 
-Plugin store routes list registry entries and install a selected plugin into the DB-backed Home config. Install writes `plugins.configs.<pluginID>.store` with a pinned manifest. GitHub-release installs pin the repository, version, and exact release tag; direct installs pin the version and source registry URL, then Home-mode CPA nodes resolve the current-platform artifact URL and SHA-256 from that registry during runtime config application. Store-installed plugins are not downloaded or loaded by the Home process by default; set `plugins.configs.<pluginID>.load-in-home: true` only for trusted provider/auth plugins that must run inside Home.
+Plugin store routes list registry entries and install a selected plugin into the DB-backed Home config. Install writes a pinned manifest at `plugins.configs.<pluginID>.store`. GitHub-release installs pin the repository, version, and exact release tag. Direct installs pin the version, registry URL, and platform artifact URLs and SHA-256 checksums. For older direct manifests that contain only a version and registry URL, Home resolves that exact version when a CPA requests its platform's artifact. Running store-installed provider/auth plugins in the Home runtime requires `plugins.configs.<pluginID>.load-in-home: true`. ACP catalog reads use a short-lived subprocess.
+
+An enabled ACP plugin with a catalog for its installed version publishes `acp/<registered-model-id>` in the available model lists. Home resolves the same public IDs for every CPA. A credential model or explicit alias has precedence over the same public ID. Among ACP plugins registering the same ID, the greatest configured `priority` wins, with plugin ID in ascending order as the tie-breaker. The serving CPA executes the selected plugin using the original registered model ID and its own local account state.
+
+To exclude models across all ACP plugins and API keys, use `PUT /config/oauth/excluded-models/acp` with a JSON array such as `["agy/*-preview", "acp/team/experimental"]`. Home matches each pattern against both the registered ID and the full public ID, ignoring case and supporting `*` as a wildcard. Matching plugin routes disappear from model lists and direct requests for them return `model_not_found`. A credential route that owns the same public ID keeps its own access rules. Send `[]` or delete this config path to clear the ACP filter.
+
+Home reads the model definitions and registered IDs from the pinned plugin artifact using its static model API. Publishing ACP models requires the store entry to carry the `ACP` tag. The plugin must return a static catalog without a logged-in account and provide a native artifact for Home's platform. Use `PATCH /config/plugins/configs/<pluginID>` to update plugin settings. Disabling the plugin withdraws its routes and retains its pinned catalog artifact. Upgrading or uninstalling the plugin removes obsolete catalog artifacts for Home's platform after their readers finish.
+
+Home sets `CLIPROXY_PLUGIN_MODE=catalog` in each catalog worker. During registration, a plugin that supports this mode writes the single byte `1` to `catalog-v1.ready` in the worker's current directory, with no trailing newline. The first worker probes the plugin's `Metadata.ConfigFields`. A second worker receives the configured values for the declared field names and reads the static models. Each worker uses a fresh directory and needs its own receipt. A plugin without a receipt can publish its default catalog only when its configuration contains host settings alone. Home loads plugins independently and publishes each catalog as it becomes available.
 
 ### GET `/plugins/store`
 
@@ -819,7 +831,7 @@ Common errors:
 
 ### POST `/plugins/store/:id/install`
 
-Installs a plugin config manifest from a registry entry. If multiple configured sources contain the same plugin ID, pass `?source=<source_id>`. `github-release` entries install the latest GitHub release by default; pass `version` to pin a specific release tag such as `1.0.3` or `v1.0.3`. `direct` entries write a source-backed v2 manifest; when `version` is supplied it must match either the registry entry version or an item in `versions[]`.
+Installs a plugin config manifest from a registry entry. If multiple configured sources contain the same plugin ID, pass `?source=<source_id>`. GitHub-release entries use the latest release by default. Pass `version` to pin a tag such as `1.0.3` or `v1.0.3`. Direct entries write a v2 manifest with the selected version's artifacts. A supplied `version` must match the registry entry version or an item in `versions[]`.
 
 Input body: optional JSON.
 
@@ -1884,7 +1896,7 @@ Charge `price_snapshot` audit data includes `requested_service_tier`, optional `
 
 OpenRouter time-based pricing expressions retain image/audio, reasoning, and cache-write TTL token prices in every branch. Optional token prices use their parent rate when unset and remain free when explicitly zero, including when another branch configures the same dimension.
 
-Creates a server-side, immutable model-price import preview from `source` (`"models.dev"`, `"openrouter"`, `"litellm"`, or `"auto"`). The server fetches and pins the source snapshot (or parses inline `catalog_json` when provided); clients provide `targets` (or `auto_discover: true` to combine model IDs from stored usage and price rules with the Copilot and Devin static catalogs and the per-credential billing identities of other available routes, including Devin plugin and legacy routes), matching policy, aliases, row multipliers, and optional source-match overrides. Invalid request-controlled input returns `422 invalid_import_preview`, a catalog fetch failure returns `502 models_dev_fetch_failed`, and an internal preview persistence failure returns `500 billing_import_preview_failed`. A successful response contains `preview_id`, `preview_revision`, source provenance, `generated_at`, `expires_at`, explicit `atomic: true`, rows, and an exact summary.
+Creates a server-side, immutable model-price import preview from `source` (`"models.dev"`, `"openrouter"`, `"litellm"`, or `"auto"`). The server fetches and pins the source snapshot or parses an inline `catalog_json`. Clients provide `targets` or set `auto_discover: true`. Discovery combines stored usage and price rules, Copilot and Devin static catalogs, per-credential billing identities (including Devin plugin and legacy routes), and published ACP routes. Each ACP target uses the plugin ID as its provider and the full registered model ID, even before the first request. Clients can also specify matching policy, aliases, row multipliers, and source-match overrides. Invalid request-controlled input returns `422 invalid_import_preview`, a catalog fetch failure returns `502 models_dev_fetch_failed`, and an internal preview persistence failure returns `500 billing_import_preview_failed`. A successful response contains `preview_id`, `preview_revision`, source provenance, `generated_at`, `expires_at`, explicit `atomic: true`, rows, and an exact summary.
 
 Auto-discovery accepts up to 10,000 distinct targets across all sources. If the combined set exceeds this limit, Home returns `422 import_target_limit_exceeded` before fetching the pricing catalog and creates no preview. Submit explicit `targets` in smaller batches instead.
 
@@ -2094,6 +2106,7 @@ Credits remain local to each Home process and reset on restart, selector replace
 | Field | Provider | Meaning |
 | --- | --- | --- |
 | `disable-codex-cloaking` | Codex | Optional boolean controlling Codex identity headers for this API-key credential. |
+| `http-to-websockets` | Codex | Sends HTTP requests over an upstream WebSocket. Disabled by default. |
 | `websockets` | Codex, xAI | Enables Responses WebSocket transport. |
 | `alpha-search` | Codex | Allows `/v1/alpha/search` through the configured upstream `/alpha/search`. |
 | `cloak` | Claude | Object with `mode`, `strict-mode`, `sensitive-words`, `sensitive-words-replace`, `sensitive-patterns-replace`, and `cache-user-id`. |
@@ -2142,15 +2155,17 @@ Example `PUT /config/api-keys/openai-compatibility` body:
 | --- | --- | --- |
 | `name`, `alias` | All families | Upstream identifier and client-facing alias. |
 | `display-name`, `force-mapping` | All families | Catalog display label; optional response model rewriting to the mapped upstream name. |
-| `thinking` | All families | Explicit thinking capability: `min`, `max`, `zero-allowed`, `dynamic-allowed`, `levels`. Config-tree JSON uses these YAML-style hyphenated names; operational model JSON uses `zero_allowed` / `dynamic_allowed`. |
-| `max-context-length` | All except Vertex | Positive configured context limit, published as model `context_length`. |
+| `thinking` | All families | Explicit thinking capability: `min`, `max`, `zero-allowed`, `dynamic-allowed`, `levels`, `modes`. Config-tree JSON uses these YAML-style hyphenated names; operational model JSON uses `zero_allowed` / `dynamic_allowed`. |
+| `max-context-length` | All families | Positive configured context limit, published as model `context_length`. |
 | `is-compat` | All except Vertex | Executor compatibility option for retaining thinking blocks with empty signatures; not a model-catalog response field. |
 | `support-configuration-update` | Codex | Enables Responses `configuration_update` for this configured model; defaults to `false`. |
 | `image` | OpenAI compatibility | Marks an image model, published with type `openai-image`. |
 | `input-modalities`, `output-modalities` | OpenAI compatibility | Explicit modality lists exposed by the model catalog. |
 | `use-max-completion-tokens` | OpenAI compatibility | Selects the `max_completion_tokens` upstream parameter. |
 
-Thinking levels are trimmed, lowercased, and deduplicated. `none` enables zero-budget support and `auto` enables dynamic-budget support. Explicit `thinking` and positive context limits survive credential persistence and appear in model/dispatch metadata. OpenAI-compatible non-image models retain the default `low`, `medium`, `high` levels when thinking is omitted; image models do not receive that default.
+`thinking.levels` and `thinking.modes` are trimmed, lowercased, and deduplicated independently. In `levels`, `none` enables zero-budget support and `auto` enables dynamic-budget support. `modes` lists client work modes such as `ultra` and `persistent`, not ranked effort levels. Home forwards the declared modes in both the model catalog and dispatch metadata; CPA handles client compatibility and request validation.
+
+Explicit `thinking` and positive context limits survive credential persistence and appear in model/dispatch metadata. OpenAI-compatible non-image models retain the default `low`, `medium`, `high` levels when thinking is omitted; image models do not receive that default.
 
 Request-scoped rules use the exact field spelling `match-regexr`:
 
@@ -2216,6 +2231,7 @@ the current value without downloading the credential JSON:
 | `priority` | integer | Credential selection priority; omitted when unset. |
 | `note` | string | Operator note; omitted when empty. |
 | `websockets` | boolean | Effective runtime websocket flag. |
+| `http_to_websockets` | boolean | When set, indicates whether Codex can send HTTP requests over an upstream WebSocket. |
 | `disable-cooling` | boolean | Optional credential cooling override. `true` disables cooling, `false` explicitly enables it, and the field is omitted when unset so the credential inherits the global setting. |
 | `request-retry` | integer | Optional credential override for additional retry rounds. `0` disables additional rounds, and the field is omitted when unset so the credential inherits the global setting. |
 
@@ -2371,7 +2387,9 @@ Multipart input:
 
 Raw JSON input: the request body is the credential JSON payload. `name` is not required; Home derives or allocates a UUID-backed filename.
 
-GitHub Copilot accepts credential files generated by CPA with `type: copilot`. Home stores the long-lived GitHub credential in `refresh_token` and refreshes the short-lived Copilot token five minutes before it expires. Home discovers each account's models from its trusted Copilot API host and publishes the intersection with the `copilot` section of the general catalog. Models become available after successful discovery. Empty, denied, expired-snapshot, expired-token, or previous-host results yield no published models for that account. Base routes are published as `copilot/<native-model-id>` (matching Devin's `devin/<native-model-id>` convention) and support OAuth aliases, exclusions, OAuth settings, and credential prefixes.
+If a new OAuth upload includes `weight`, use a JSON integer. Fractions, quoted numbers and values above the CPA SDK limit return `400` before the credential is stored. Existing credentials with valid integer strings remain readable.
+
+An OAuth credential can define `model_aliases` (legacy key `model-aliases`) as an array of objects or `null`. For example, `[{"name":"upstream","alias":"public","force-mapping":true}]` maps requests for `public` to `upstream`. Use JSON booleans for `fork`, `force-mapping` and `openapi`. An invalid array or an entry that cannot be decoded returns `400` before Home stores that credential.
 
 Example responses:
 
@@ -2484,12 +2502,17 @@ Editable fields:
 | `proxy-url` | string | Alias for `proxy_url`. |
 | `headers` | object string to string | Extra upstream headers. Empty string deletes a single header. |
 | `priority` | integer or numeric string | Credential selection priority. |
+| `weight` | integer or `null` | The CPA SDK sets the maximum, currently 1,000,000. Non-positive values exclude the credential from weighted round robin. Use `null` to restore the default weight of 1. Invalid input returns `400` and leaves all fields and concurrency policies unchanged. |
+| `plan_type`, `id_token` | string or `null` | An explicit Codex plan takes precedence. Clearing `plan_type` falls back to the ID token. Updating either field rebuilds the plan used for model selection. |
+| `http_to_websockets`, `http-to-websockets` | boolean | Allows Codex to send downstream HTTP requests over an upstream WebSocket. |
 | `note` | string | Operator note; empty value clears it. |
 | `websockets` | boolean or string bool | Runtime websocket flag for supported auths. |
 | `disabled` | boolean or string bool | Updates auth disabled state and status. |
 | `disable-cooling` | boolean or `null` | Credential cooling override. `true` disables cooling, `false` enables it, and `null` clears the override so the credential inherits the global setting. The hyphenated response field is accepted directly by this PATCH route. |
 | `request-retry` | integer or `null` | Additional credential retry-round override. `0` disables additional rounds; `null` or a negative value inherits the global setting. Both `request-retry` and `request_retry` are accepted; when both appear together, `request_retry` takes precedence. |
+| `auth_kind` | string or `null` | Explicit credential kind for file-backed credentials (`apikey` / `api_key` / `api-key`, `oauth` / `oauth2`, or `null` to clear). Updating or clearing `auth_kind` synchronizes the runtime `auth_kind` attribute. For Codex credentials, `use_siwc: true` always takes precedence as `oauth`. |
 | `excluded_models`, `excluded-models` | string array or `null` | Per-credential model exclusion patterns. A non-empty list takes priority over the global OAuth exclusions for this credential (it is not merged with them). `[]` or `null` clears the per-credential list so the credential inherits the current global OAuth exclusions. When both names are provided, `excluded_models` takes precedence. Invalid types, non-string array elements, and nested paths under this field return `400` without applying any changes. |
+| `model_aliases`, `model-aliases` | object array or `null` | Replaces the credential's aliases and updates dispatch immediately. `[]` or `null` clears the override. Aliases in `models`, plugin defaults and global rules can still apply. `model_aliases` takes precedence when both keys are present. Invalid entries or nested paths return `400` without applying the patch. |
 | any other nested path | any valid JSON | Sets arbitrary metadata paths such as `token.access_token`. |
 
 Example response:
@@ -2508,7 +2531,7 @@ Manually refreshes OAuth/file-backed credentials through Home's refresh coordina
 | `auth_index` | string | Alternative credential identifier. |
 | `all` | boolean | Refresh all enabled OAuth/file credentials; query form is `all=true`. |
 
-A JSON body is optional when selectors are supplied in the query. Body `name` and `auth_index` take precedence over query values; `all=true` in either place selects all. Without `all`, a name or auth index is required. API-key credentials are not included in this refresh operation.
+A JSON body is optional when selectors are supplied in the query. Body `name` and `auth_index` take precedence over query values; `all=true` in either place selects all. Without `all`, a name or auth index is required. File-backed credentials classified as `apikey` (including `api_key` / `api-key` aliases, except Codex credentials with `use_siwc: true`) are skipped during `all=true` bulk refresh and rejected without performing an upstream OAuth token exchange on single-credential refresh. Copilot officially supports only standard OAuth device-flow token exchange.
 
 Single-credential success returns `{"ok":true,"auth":{...}}`, where `auth` has the `/credentials` entry shape. Batch success returns:
 
@@ -2524,11 +2547,11 @@ Single-credential success returns `{"ok":true,"auth":{...}}`, where `auth` has t
 
 Batch requests return `200` even when individual refreshes fail; inspect `results[].success`. Invalid input returns `400`, an unknown single credential returns `404`, a failed single refresh returns `500 refresh_failed`, and an unavailable coordinator returns `503`.
 
-Codex refresh uses bounded provider retries for transient transport, response-read, decoding, and missing-access-token failures. Exhausted attempts enter the normal refresh backoff and remain retryable. Explicit grant rejection (`invalid_grant`, expired, revoked, or reused refresh tokens) still requires credential recovery. A missing access token alone does not require replacement credentials.
+Codex claims the refresh grant in the shared database before submission. Only a confirmed pre-send failure releases the grant for retry. An ambiguous rotation produces `refresh_outcome_unknown`. Replace the credential or recover a completed receipt before retrying.
 
 Concurrent Codex refresh waiters honor their own cancellation and deadlines without canceling the shared exchange or other callers. The initiating caller retains the exchange outcome, including any returned token rotation.
 
-Home retains its existing refresh lease coordination and concurrent credential-update protections. Legacy `codex_refresh_outcomes` metadata and `codex_refresh_journal` entries no longer block refresh attempts. The legacy journal table remains part of database snapshots for compatibility with v17 backups; historical receipts can contain credentials, so protect existing database backups accordingly.
+Home stores pending and completed Codex rotations in `codex_refresh_journal`. Database backups must include this table. Requests on another Home node can recover a completed rotation from its receipt. During a rolling upgrade, route Codex refresh work to updated Home nodes because older refresh workers ignore the journal.
 
 ### GET `/oauth/auth-url`
 
@@ -2538,6 +2561,7 @@ Creates a provider login URL or device-flow session. Required query `provider` i
 | --- | --- |
 | `claude` | Anthropic OAuth. The start endpoint uses `claude`, not the old `anthropic-auth-url` spelling. |
 | `codex` | Codex OAuth. |
+| `google-ultra` | Google AI Ultra authorization code flow with PKCE. Set `client-id`, `client-secret` and `client-version` under `oauth.providers.google-ultra`. Missing or invalid settings return `400` and disable the default catalog. The response includes the session lifetime in seconds as `expires_in`. |
 | `antigravity` | Antigravity OAuth. |
 | `kimi` | Kimi device flow using the default Kimi domain. |
 | `kimi-ai` | Device flow using `kimi.ai`; credentials retain the `kimi-ai` provider/domain. |
@@ -2546,6 +2570,8 @@ Creates a provider login URL or device-flow session. Required query `provider` i
 | `meta` | Meta device flow. |
 | `copilot` | GitHub Copilot device flow. |
 | Plugin `oauth_provider` | Login handled by a registered Home-loaded plugin. |
+
+Home keeps the Google AI Ultra client secret, refresh token and private DPoP key. Use CPA nodes that support execution with just the client version and access token.
 
 Common response:
 
@@ -2617,7 +2643,7 @@ This v8 endpoint does not require a management key. It validates the pending DB-
 | `state` | yes | Pending OAuth state; POST may extract it from `redirect_url`. |
 | `code` | conditionally | Authorization code unless an error is supplied. |
 | `error` | conditionally | Provider error when code is absent. GET also accepts `error_description` as a fallback. |
-| `provider` | no | Defaults to the provider stored with the state. Built-in callback aliases include `anthropic`/`claude`, `codex`/`openai`, `antigravity`/`anti-gravity`, `xai`/`x-ai`/`grok`, and `devin`. Plugin sessions use their `oauth_provider`. |
+| `provider` | no | Defaults to the provider stored with the state. Built-in callback aliases include `anthropic`/`claude`, `codex`/`openai`, `antigravity`/`anti-gravity`, `xai`/`x-ai`/`x.ai`/`grok`, `devin`/`cognition`, and `google-ultra`/`google_ultra`/`google-ai-ultra`. Plugin sessions use their `oauth_provider`. |
 | `redirect_url` | no; POST only | Full callback URL used to fill missing state, code, or error. |
 
 Kimi, Kimi AI, Meta, and Copilot use device flow and are not completed by this callback. A provider inconsistent with the state is rejected. Success returns `200 {"status":"ok"}` to acknowledge acceptance; it does not prove token exchange is complete. Built-in code exchange runs in the background. Plugin callbacks save callback metadata, and `/oauth/status` polls the plugin and persists successful credentials.
@@ -2829,7 +2855,7 @@ Example response:
 
 ### GET `/observability/usage/api-keys`
 
-Returns in-memory API-key usage grouped by provider and by `<base_url>|<api_key>`.
+Returns in-memory API-key usage grouped by provider and by `<base_url>|<api_key>`. File and plugin credentials are excluded, even when they declare an API key.
 
 Input: none.
 
@@ -2851,9 +2877,11 @@ Example response:
 
 ### DELETE `/credentials/:credential_id/cooldown`
 
-Clears Home-owned execution quota cooldown state for one credential. Without a query parameter, the operation clears quota cooldowns for every model. With `?model=<model>`, request-option suffixes such as `(high)` are removed and credential-specific public aliases or prefixes are resolved to the canonical upstream model before lookup. The compatibility route-model key is also cleared when it differs from the upstream key.
+Clears Home's execution quota cooldowns for one credential. Without a model, the reset covers all models. With `?model=<model>`, Home resolves the full name using the same routing rules as dispatch. For Copilot and Devin, an exact published alias such as `public(high)` takes precedence over the base route `public`. Home removes request-option suffixes from the resolved upstream model for state lookup. Matching is case-insensitive and includes model quota layers wrapped by an account cooldown. The reset also covers applicable legacy keys for that upstream model.
 
-Execution cooldowns are always scoped to a credential and canonical model pair; Home never creates a credential-wide execution cooldown. CPA execution results without a canonical model are ignored by the cooldown state machine. The effective policy first uses an explicit credential/provider `disable-cooling` value and otherwise inherits the global value: `true` keeps covered request failures and 429 results dispatchable and clears existing covered request-error and quota cooldowns during auth reload, while `false` explicitly enables cooling. While cooling is enabled, HTTP 429 results use authoritative provider quota reset hints (such as Antigravity and Codex reset deadlines up to a 60-day maximum horizon) with the capped model-level exponential backoff ladder as the minimum floor. HTTP 401 and model-not-supported recovery remain unchanged.
+CPA feedback can limit a single model or the entire credential. A model reset clears that model’s own quota. A reset without a model clears the account quota and all model quotas. Both operations preserve independent non-quota cooldowns, including a 403 hidden by an account-level 429. Account cooldown changes do not advance a model's own execution timestamp. A reset rejects earlier quota reports, not independent failures: a later-delivered model 403 or account suspension still applies if it is newer than the last result in that scope. A success from a request already in flight cannot clear an active account cooldown. A late `state_only` report updates credential health only. It does not create a usage row, count another request, trigger billing or usage plugin delivery, or charge a reused selection a second time. CPA execution results without a canonical model are ignored by the cooldown state machine.
+
+The effective policy first uses an explicit credential/provider `disable-cooling` value and otherwise inherits the global value: `true` keeps covered request failures and 429 results dispatchable and clears existing covered request-error and quota cooldowns during auth reload, while `false` explicitly enables cooling. With cooling enabled, quota 429s honor CPA’s retry delay, including provider windows longer than 60 days. Without a provider hint, CPA’s exponential backoff applies. For ordinary model-scoped API key failures, Home follows standalone CPA: with cooling enabled, a 401 pauses the model for 30 minutes and `model_not_supported` for 12 hours by default. With cooling disabled, neither failure starts a cooldown.
 
 This operation is idempotent. It only clears cooldown state created by quota-exceeded/HTTP 429 results: quota flags, retry deadline, and backoff level. It does not enable a manually disabled credential, clear model-level 401/403/404/5xx state, change refresh scheduling, modify provider quota snapshots, or consume provider reset credits.
 
@@ -2923,6 +2951,7 @@ The Management capability `credential_concurrency_limits_v2` declares policy and
 | A supplied limit or model is invalid, or canonical model keys collide | `400` | `invalid_concurrency_policy` | The validation detail, such as `invalid credential concurrency limit`, `invalid credential concurrency model`, or `duplicate credential concurrency model: <model>`. |
 | Credential does not exist | `404` | `not_found` | `credential concurrency policy credential not found` |
 | Submitted `version` is stale | `409` | `concurrency_policy_version_conflict` | `credential concurrency policy version conflict` |
+| A credential changed while `PATCH /credentials/fields` was in progress. Read the current credential before retrying. | `409` | `credential_version_conflict` | `credential version conflict` |
 | Activating a policy is blocked by a legacy CPA, a capability-missing Home, or multiple active Homes on SQLite | `500` | `concurrency_policy_write_failed` | Respectively `legacy CPA membership is active`, `active Home lacks credential concurrency limiter capability`, or `active concurrency limits require a single SQLite Home`. |
 | Policy list/read-after-patch cannot be loaded | `500` | `concurrency_policy_load_failed` | Database error detail. |
 | Authoritative limiter state cannot be loaded | `500` | `concurrency_state_load_failed` | Database error detail. |
@@ -3163,7 +3192,7 @@ Returns the same credential core object, every current window in stable order, o
 
 `reset_credits` is `null` when the provider does not report this capability or no reliable observation is available. It is detail-only and is not included in `GET /quota/credentials` list items. `available_count` is the latest provider-reported number of currently available credits, `observed_at` is the time of that reset-credit observation, and `credits` contains the bounded, expiry-sorted list of currently available Codex rate-limit reset credits. When the usage summary supplies a positive count but the independent detail request fails, `available_count` remains current while `credits` is empty and `collection_status=partial`; older quantities and expired detail rows are not presented as current. Credit entries expose only status and timing metadata; provider reset-credit identifiers are not returned. This endpoint is read-only and does not consume a credit.
 
-The scheduled quota collector scans once per minute. A credential is probed only when Home received usage for it during the previous 30 minutes and that usage is newer than the activity consumed by its last active probe. Exactly 30 minutes without usage is considered inactive. Home records activity at its exact receive time. A lease claim captures but does not consume the eligible activity watermark; the watermark is consumed only when a successful or failed probe result is persisted, so another Home can reclaim an abandoned expired lease while usage received during the probe remains pending. New usage does not bypass snapshot freshness, `next_probe_at`, an active DB lease, or quota retry backoff; it only makes the credential eligible for the next otherwise-due scheduled probe. Activity watermarks are internal runtime state and are not exposed by these APIs.
+The scheduled quota collector scans once per minute. Normally, a credential is probed only when Home received usage for it during the previous 30 minutes and that usage is newer than the activity consumed by its last active probe. Exactly 30 minutes without usage is considered inactive. An active Devin quota cooldown is an exception: even without traffic, Home rechecks it hourly. A fresh probe with positive daily and weekly balances can release the exhausted scope early; missing or zero balances cannot. Home records activity at its exact receive time. A lease claim captures but does not consume the eligible activity watermark; the watermark is consumed only when a successful or failed probe result is persisted, so another Home can reclaim an abandoned expired lease while usage received during the probe remains pending. New usage does not bypass snapshot freshness, `next_probe_at`, an active DB lease, or quota retry backoff; it only makes the credential eligible for the next otherwise-due scheduled probe. Activity watermarks are internal runtime state and are not exposed by these APIs.
 
 Usage activity is attributed to the active DB credential resolved from `auth_index`, so a delegated executor's reported provider does not suppress scheduled collection; provider-specific passive observations still require the reported provider to match the credential provider. When a scheduled scan finds an expired `collecting` lease without a recoverable recent-activity watermark, it clears the lease and returns the collection to `idle` without issuing another upstream request.
 
@@ -3264,7 +3293,7 @@ Key `UsageRecordSummary` fields:
 | `root_session_id` | string/null | Root session identifier representing the entire conversation or agent tree. |
 | `event_type` | string/null | Normalized event type, parsed from payload fields or derived from the endpoint. |
 | `upstream_status_code` | integer/null | Upstream status code parsed from structured usage columns or payload fields. |
-| `source` | string/null | Usage payload source. |
+| `source` | string/null | Source reported by CPA. An empty source returns `null`. A source matching the request's `api_key` uses the same masking format as `client.api_key_masked`. |
 | `service_tier` | string/null | Usage payload service tier. |
 | `reasoning_effort` | string/null | Usage payload reasoning effort. |
 | `token_breakdown` | object | Canonical v2 mutually exclusive input/output/unclassified token buckets. Consume only when `capabilities.usage_token_breakdown_v2=true`. |
@@ -3418,6 +3447,7 @@ The response contains `items`, `total`, `limit`, `offset`, and `sort`. `items[]`
 | `provider` / `model` / `original_model` / `model_alias` / `endpoint` | mixed | Model and routing metadata. |
 | `runtime.home_ip` / `runtime.home_port` / `runtime.home_id` | mixed | Home node that persisted the usage record. `home_id` is `home_ip:home_port` when the port is available. |
 | `runtime.cpa_node_id` / `runtime.cpa_ip` / `runtime.cpa_port` / `runtime.cpa_label` | mixed | CPA ownership metadata. Home fills missing CPA node ID/IP from the trusted RESP/mTLS runtime identity when the CPA payload does not report them. |
+| `source` | string/null | Source reported by CPA, as in `/usage/records`. |
 | `credential` | object | Execution credential type, ID, auth index, provider, label, source, and redacted `api_key_preview`. |
 | `client` | object | User, client key ID/label, redacted `client_key_masked`, and caller client IP. |
 | `error` | object | Redacted error status, upstream status, reason, message, and body preview. |
@@ -3661,6 +3691,12 @@ under the same provider. Billing editors must use these pairs instead of the pub
 merged display `name`. Targets are unique and sorted by provider/model; an empty array means no
 billing identity could be resolved and must not be replaced with an alias-based guess.
 
+Available models include `route_source`. Home sets it to `credential` for a registry route and
+to `acp` for a route published by an enabled ACP plugin. For an ACP route, `id` is the public
+ID and the single `billing_models` entry identifies the plugin and its full registered model ID.
+A credential alias can share both of those identifiers with a plugin. Its winning route carries
+`route_source: "credential"`. Static models omit the field.
+
 The v8 Copilot and Devin static catalogs also include `billing_models`. For example, a Copilot
 entry with catalog `id` `claude-fable-5` has the billing pair
 `{"provider":"copilot","model":"copilot/claude-fable-5"}`. The Devin entry `swe-2` has the billing
@@ -3732,7 +3768,7 @@ Available model metadata reflects configured `display-name`, positive `max-conte
 
 ### GET `/routing/model-definitions/:channel`
 
-Returns static model metadata for one channel.
+Returns static model metadata for one channel. For `antigravity` and channels with active OAuth plugin model discovery, pre-exclusion native model candidates discovered from active credentials are merged with any static or plugin-declared entries while preserving static metadata.
 Returned model entries include the same authoritative `providers` field described above.
 For `copilot` and `devin`, returned model `id` values are namespace-prefixed (`copilot/<id>`, `devin/<id>`) to match OAuth exclusion and alias rules before aliases and credential prefixes.
 
@@ -4187,10 +4223,12 @@ Response:
 `GET` returns the provider-keyed object directly. `PUT` replaces the whole object; `PATCH` merges providers while replacing each submitted provider list. Both use this body shape:
 
 ```json
-{ "claude": ["claude-opus-4.5"], "codex": ["*-preview"] }
+{ "claude": ["claude-opus-4.5"], "codex": ["*-preview"], "acp": ["agy/*-preview"] }
 ```
 
 `PUT /config/oauth/excluded-models/claude` accepts a raw string array. `DELETE /config/oauth/excluded-models/claude` removes only that provider; deleting `/config/oauth/excluded-models` removes the whole map. These rules apply to OAuth/file credentials; upstream API-key groups use their own `excluded-models`. A credential with its own non-empty `excluded_models` uses that list instead of these global rules; every other credential picks up changes here on the next config reload without rewriting credentials.
+
+The `acp` entry also filters every ACP plugin's catalog and local dispatch for all client API keys. See [Plugin Store](#plugin-store) for matching rules.
 
 Upgrade note: earlier Home versions merged these global rules into each OAuth credential when it was saved. The database version 7 startup migration rebuilds every OAuth credential's stored exclusions from its own `excluded_models`, removing those merged copies. Invalid stored `excluded_models` values do not block the migration: as with runtime loading, valid rules are kept and invalid entries are ignored with a warning. This upgrade requires downtime: stop every older Home node before starting the new version, and do not run older and newer nodes against the same database at the same time. A still-running older node can write the merged copies back, and PostgreSQL does not rerun the migration afterwards.
 
@@ -4281,7 +4319,7 @@ The following paths use the v8 config layout. `/config` and `/config.yaml` suppo
 | `plugins.configs` | object | Per-plugin config keyed by plugin ID. Store installs write a pinned `store` manifest under each plugin entry. Home-mode CPA nodes download store entries from that manifest; Home downloads and loads them only when `load-in-home: true` is explicitly set. |
 | `observability.usage.usage-statistics-enabled` | boolean | Enables in-memory usage aggregation. Home normalizes this to `true` in v8 writes and in downstream CPA configuration. |
 | `observability.usage.redis-usage-queue-retention-seconds` | integer | Usage queue retention window. Default `60`, max `3600`. |
-| `routing.cooldown.disable-cooling` | boolean | Globally disables Home request-error and quota cooldown scheduling (402/403/404, 408/500/502/503/504, and model-level 429) only when a credential/provider does not explicitly set the same field. An explicit credential/provider `true` or `false` takes precedence. HTTP 401 and model-not-supported recovery remain unchanged. This Home-local value is persisted and applied on reload; config sent to downstream CPA nodes is independently forced to `true`. |
+| `routing.cooldown.disable-cooling` | boolean | Prevents ordinary request errors (including API key 401 and `model_not_supported`) and 429 quota failures from starting a Home cooldown, unless a credential/provider overrides the global setting. Forced cooldown rules still apply; disabling cooling does not bypass credential refresh or re-enable a disabled credential. This Home-local value is persisted and applied on reload; config sent to downstream CPA nodes is independently forced to `true`. |
 | `oauth.auth-auto-refresh-workers` | integer | Overrides auth auto-refresh worker count. |
 | `routing.retry.request-retry` | integer | Used by the CPA execution layer: additional retry rounds after the first credential round is exhausted on HTTP 403, 408, 429, 500, 502, 503, or 504. Round `0` is the initial round; additional round `r` only admits credentials whose effective `request-retry` is at least `r`. An explicit non-negative credential/provider override takes precedence; an omitted or negative override inherits this global value, and explicit `0` admits only round `0`. Home returns `request_retry` as the maximum applicable value for the current candidate set, which is only the CPA request-level outer limit; Home applies the per-credential round filter separately. New CPA-to-Home RESP payloads carry an explicit `retry_round: 0` in the initial round, increment it for additional rounds, and exclude credentials already tried in the current round; legacy payloads without these fields retain the count-based cap for compatibility. |
 | `routing.retry.max-retry-credentials` | integer | Maximum different credentials tried in each credential retry round after round filtering; `<=0` means all available credentials in that round. Credentials skipped by this cap still age according to their effective retry window, so this setting does not guarantee that every credential receives the configured number of actual attempts. |
@@ -4316,7 +4354,7 @@ The following paths use the v8 config layout. `/config` and `/config.yaml` suppo
 | `upstream.claude.header-defaults.stabilize-device-profile` | boolean pointer | Enables stable Claude device profile baseline. |
 | `api-keys.openai-compatibility` | array of groups | Upstream openai-compatibility groups with `keys`; see the provider configuration section. |
 | `api-keys.vertex` | array of groups | Upstream vertex groups with `keys`; see the provider configuration section. |
-| `oauth.excluded-models` | object string to array of string | Per-provider OAuth/file-backed auth excluded models. |
+| `oauth.excluded-models` | object string to array of string | Per-provider model exclusions for OAuth/file credentials. The `acp` entry also filters all local ACP plugin routes. |
 | `oauth.model-alias` | object string to array of `OAuthModelAlias` | Per-channel OAuth model aliases. |
 | `oauth.model-alias.*[].force-mapping` | boolean | When true, response model fields use the mapped upstream model name. |
 | `requests.payload.default` | array of `PayloadRule` | Sets missing JSON payload params. |
@@ -4362,6 +4400,7 @@ These fields supplement the reference above. Settings under `oauth.providers` ap
 | `oauth.providers.codex.live-media-relay.public-ip` | string | Advertised relay address. |
 | `oauth.providers.codex.live-media-relay.udp-port-min` / `udp-port-max` | integer | Relay UDP port range. |
 | `oauth.providers.codex.live-media-relay.ice-servers` | object array | Each entry has `urls` and optional `username` / `credential`; JSON reads redact the latter two. |
+| `oauth.providers.devin.model-level-cooling` | boolean | Limits daily/weekly exhaustion to the reporting model. Enabling it also releases siblings from an existing account quota without clearing their own cooldowns. |
 | `upstream.claude.model-level-cooling` | boolean | Scopes Claude quota cooldown to a model. |
 | `upstream.claude.tool-search` | boolean | Enables Codex client `tool_search` on Claude Responses routes (Anthropic native tool search where supported); default `false` keeps the pre-tool-search behavior. |
 | `upstream.claude.disable-claude-cloak-mode` | boolean | Disables Claude cloaking on OAuth and opted-in API-key CLI profiles. |

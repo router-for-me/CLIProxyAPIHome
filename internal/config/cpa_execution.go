@@ -26,6 +26,13 @@ func (cfg *Config) ValidateHomePolicies() error {
 			return fmt.Errorf("oauth.providers.antigravity.tos-pause-window must be a positive duration or a disabling value")
 		}
 	}
+	aicodeMode := strings.ToLower(strings.TrimSpace(cfg.Antigravity.AICodeEndpointMode))
+	switch aicodeMode {
+	case "", AntigravityAICodeEndpointModeV1Internal, AntigravityAICodeEndpointModeAuto, AntigravityAICodeEndpointModeV1Alpha:
+		cfg.Antigravity.AICodeEndpointMode = aicodeMode
+	default:
+		return fmt.Errorf("oauth.providers.antigravity.aicode-endpoint-mode must be v1internal, auto, or v1alpha")
+	}
 	settings := cpaconfig.Config{OAuthSettings: cfg.OAuthSettings}
 	settings.SanitizeOAuthSettings()
 	cfg.OAuthSettings = settings.OAuthSettings

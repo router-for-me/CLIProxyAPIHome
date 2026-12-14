@@ -27,7 +27,7 @@ func TestOAuthModelConfigSourcesAndReload(t *testing.T) {
 					} else {
 						cfg.OAuthSettings["codex"][0].MaxContextLength = 0
 					}
-					models, candidates := applyOAuthModelConfig(cfg, "codex", authKind, base, []string{"hidden"})
+					models, candidates := applyOAuthModelConfig(cfg, "codex", authKind, base, []string{"hidden"}, nil)
 					wantID, wantContext := "upstream", 1000
 					if authKind == "oauth" {
 						wantID = "public"
@@ -107,7 +107,7 @@ func TestOAuthModelConfigCopilotDisplayName(t *testing.T) {
 			model := tc.model
 			setCopilotModelDisplayName(&model, tc.nativeID)
 			applyModelNamespace(&model, "copilot", tc.nativeID, model.ID)
-			models, _ := applyOAuthModelConfig(cfg, "copilot", "oauth", []*ModelInfo{&model}, nil)
+			models, _ := applyOAuthModelConfig(cfg, "copilot", "oauth", []*ModelInfo{&model}, nil, nil)
 			if len(models) != 1 || models[0].DisplayName != tc.want {
 				t.Fatalf("published models = %+v, want one model named %q", models, tc.want)
 			}

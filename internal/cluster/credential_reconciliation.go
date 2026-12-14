@@ -142,6 +142,10 @@ func (r *Repository) reconcileProviderAuthsWithLockedActivationGateTx(ctx contex
 	if tx == nil {
 		return fmt.Errorf("database connection is nil")
 	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return fmt.Errorf("%w: provider config key is required", ErrCredentialValidation)
+	}
 	existing, errList := r.ListAuthsUnscoped(ctx, tx)
 	if errList != nil {
 		return errList
@@ -162,13 +166,13 @@ func (r *Repository) reconcileProviderAuthsWithLockedActivationGateTx(ctx contex
 		if errUUID != nil || parsed.String() != auth.ID {
 			return fmt.Errorf("%w: provider credential id must be a canonical UUID", ErrCredentialValidation)
 		}
-		if !isProviderAuthForConfigKey(auth, key) {
+		if CredentialConfigKey(auth) != key {
 			return fmt.Errorf("%w: credential does not belong to provider config key %s", ErrCredentialValidation, key)
 		}
 		if _, duplicate := nextIDs[auth.ID]; duplicate {
 			return fmt.Errorf("%w: duplicate provider credential id: %s", ErrCredentialIdentityConflict, auth.ID)
 		}
-		if previous := existingByID[auth.ID]; previous != nil && (!isProviderAuthForConfigKey(previous, key) || previous.Provider != auth.Provider) {
+		if previous := existingByID[auth.ID]; previous != nil && (CredentialConfigKey(previous) != key || previous.Provider != auth.Provider) {
 			return fmt.Errorf("%w: provider credential id belongs to another auth: %s", ErrCredentialIdentityConflict, auth.ID)
 		}
 		nextIDs[auth.ID] = struct{}{}
@@ -176,7 +180,7 @@ func (r *Repository) reconcileProviderAuthsWithLockedActivationGateTx(ctx contex
 
 	providerIDs := make([]string, 0, len(existing))
 	for _, auth := range existing {
-		if isProviderAuthForConfigKey(auth, key) {
+		if CredentialConfigKey(auth) == key {
 			providerIDs = append(providerIDs, auth.ID)
 		}
 	}
@@ -186,7 +190,7 @@ func (r *Repository) reconcileProviderAuthsWithLockedActivationGateTx(ctx contex
 	}
 
 	for _, auth := range existing {
-		if !isProviderAuthForConfigKey(auth, key) {
+		if CredentialConfigKey(auth) != key {
 			continue
 		}
 		if _, active := activeByID[auth.ID]; !active {
@@ -229,7 +233,7 @@ func (r *Repository) lockAllProviderAuthsForReconciliationTx(ctx context.Context
 	}
 	credentialIDs := make([]string, 0, len(existing))
 	for _, auth := range existing {
-		if isAnyProviderConfigAuth(auth) {
+		if CredentialConfigKey(auth) != "" {
 			credentialIDs = append(credentialIDs, auth.ID)
 		}
 	}
@@ -287,31 +291,4 @@ func mapCredentialConcurrencyOrphan(err error) error {
 		return fmt.Errorf("%w: %w", ErrCredentialConcurrencyOrphan, err)
 	}
 	return err
-}
-
-func isProviderAuthForConfigKey(auth *coreauth.Auth, key string) bool {
-	if auth == nil || auth.Attributes == nil {
-		return false
-	}
-	source := strings.TrimSpace(auth.Attributes["source"])
-	switch strings.TrimSpace(key) {
-	case "gemini-api-key":
-		return auth.Provider == "gemini" && strings.HasPrefix(source, "config:gemini[")
-	case "interactions-api-key":
-		return auth.Provider == "gemini-interactions" && strings.HasPrefix(source, "config:interactions[")
-	case "vertex-api-key":
-		return auth.Provider == "vertex" && strings.HasPrefix(source, "config:vertex-apikey[")
-	case "codex-api-key":
-		return auth.Provider == "codex" && strings.HasPrefix(source, "config:codex[")
-	case "xai-api-key":
-		return auth.Provider == "xai" && strings.HasPrefix(source, "config:xai[")
-	case "meta-api-key":
-		return auth.Provider == "meta" && strings.HasPrefix(source, "config:meta[")
-	case "claude-api-key":
-		return auth.Provider == "claude" && strings.HasPrefix(source, "config:claude[")
-	case "openai-compatibility":
-		return isOpenAICompatConfigAuth(auth)
-	default:
-		return false
-	}
 }

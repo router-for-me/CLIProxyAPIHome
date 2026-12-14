@@ -2,12 +2,15 @@ package home
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
+	copilotauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/copilot"
+	sdkusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/tidwall/gjson"
 )
@@ -36,6 +39,9 @@ func (r *Runtime) recordUsagePayload(ctx context.Context, payload string, skipRe
 	if payload == "" || !gjson.Valid(payload) {
 		return fmt.Errorf("invalid usage json")
 	}
+	if IsLocalExecutorUsage(gjson.Get(payload, "provider").String(), gjson.Get(payload, "executor_type").String(), gjson.Get(payload, "auth_id").String(), gjson.Get(payload, "alias").String()) {
+		return nil
+	}
 
 	authIndex := strings.TrimSpace(gjson.Get(payload, "auth_index").String())
 	if authIndex == "" {
@@ -48,7 +54,13 @@ func (r *Runtime) recordUsagePayload(ctx context.Context, payload string, skipRe
 		return nil
 	}
 
-	statusCode := int(gjson.Get(payload, "fail.status_code").Int())
+	var failure sdkusage.Failure
+	if raw := gjson.Get(payload, "fail"); raw.Exists() {
+		if err := json.Unmarshal([]byte(raw.Raw), &failure); err != nil {
+			return fmt.Errorf("invalid usage failure: %w", err)
+		}
+	}
+	statusCode := failure.StatusCode
 	if statusCode <= 0 {
 		if gjson.Get(payload, "failed").Bool() {
 			statusCode = 500
@@ -56,8 +68,20 @@ func (r *Runtime) recordUsagePayload(ctx context.Context, payload string, skipRe
 			statusCode = 200
 		}
 	}
-	body := gjson.Get(payload, "fail.body").String()
-	failCode := strings.TrimSpace(gjson.Get(payload, "fail.code").String())
+	failure.StatusCode = statusCode
+	additionalFusion := false
+	if provider == copilotauth.Provider {
+		feedbackModel := gjson.Get(payload, "home_selection.result_model").String()
+		if copilotauth.ModelTier(feedbackModel) != "" {
+			model = feedbackModel
+			additionalFusion = gjson.Get(payload, "home_selection.additional").Bool()
+			// A speculative phase contributes cost. Only credential failures also
+			// affect availability; the delivered phase reports logical request stats.
+			if additionalFusion && !copilotauth.IsCredentialStatus(statusCode) && failure.Code != coreauth.ErrorCodeForceCooldown {
+				return nil
+			}
+		}
+	}
 
 	observedAt, valid := usagePayloadObservedAt(payload, time.Now())
 	if !valid {
@@ -72,11 +96,19 @@ func (r *Runtime) recordUsagePayload(ctx context.Context, payload string, skipRe
 	if errAccount := r.accountReusedUsage(ctx, payload); errAccount != nil {
 		return errAccount
 	}
-	result := coreauth.NewUsageResultWithCode(authIndex, provider, model, statusCode, body, failCode)
+	result := coreauth.NewReportedResult(authIndex, provider, model, failure)
+	if !observedAt.IsZero() {
+		// usagePayloadObservedAt has already validated this duration and timestamp.
+		result.StartedAt = observedAt.Add(-time.Duration(gjson.Get(payload, "latency_ms").Int()) * time.Millisecond)
+	}
 	result.AccessTokenSHA256 = strings.TrimSpace(gjson.Get(payload, "access_token_sha256").String())
 	result.ObservedAt = observedAt
 	result.RequestStatsEventID = strings.TrimSpace(gjson.Get(payload, "execution_id").String())
 	result.SkipRequestStats = skipRequestStats
+	if additionalFusion || failure.StateOnly {
+		result.RequestStatsEventID = ""
+		result.SkipRequestStats = true
+	}
 	errMark := r.coreManager.MarkResult(ctx, result)
 	if errors.Is(errMark, coreauth.ErrAuthNotFound) || errors.Is(errMark, coreauth.ErrFullAuthNotFound) {
 		return nil

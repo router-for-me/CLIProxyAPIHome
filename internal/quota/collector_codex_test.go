@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 )
 
@@ -320,4 +321,25 @@ func TestCodexPlanFromAuthFallsBackToIDTokenClaims(t *testing.T) {
 
 func quotaIntPtr(value int) *int {
 	return &value
+}
+
+func TestQuotaProbeSkipsPluginAPIKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		attrKey, metaKind string
+	}{
+		{name: "metadata identifies API key", metaKind: "api-key"},
+		{name: "attribute contains API key", attrKey: "sk-plugin-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &coreauth.Auth{
+				ID: t.Name(), Provider: "codex", Status: coreauth.StatusActive,
+				Attributes: map[string]string{"auth_kind": "setup_token", "api_key": tc.attrKey},
+				Metadata:   map[string]any{"type": "codex", "auth_kind": tc.metaKind, "access_token": "sk-plugin"},
+			}
+			if quotaProbeEligible(a) {
+				t.Fatal("plugin API key was eligible for an OAuth quota probe")
+			}
+		})
+	}
 }

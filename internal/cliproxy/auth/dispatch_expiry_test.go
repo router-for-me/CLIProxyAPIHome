@@ -127,3 +127,12 @@ func TestDispatchExpiryRechecksFullCredential(t *testing.T) {
 		})
 	}
 }
+
+func TestDispatchExpiryKeepsDisabledReason(t *testing.T) {
+	now := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
+	a := &Auth{ID: "disabled", Provider: "gemini", Status: StatusDisabled, Disabled: true, Attributes: map[string]string{"auth_kind": AuthKindOAuth}, Metadata: map[string]any{"expired": now.Add(-time.Hour).Format(time.RFC3339Nano)}}
+	blocked, reason, _ := isAuthBlockedForModel(a, "model", now)
+	if !blocked || reason != blockReasonDisabled {
+		t.Fatalf("blocked=%v reason=%v, want disabled", blocked, reason)
+	}
+}

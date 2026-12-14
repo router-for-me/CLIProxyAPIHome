@@ -8,8 +8,11 @@ import (
 )
 
 func TestXAIAPIKeyDoesNotUseOAuthModelAliases(t *testing.T) {
-	if channel := OAuthModelAliasChannel("xai", "api_key"); channel != "" {
-		t.Fatalf("OAuthModelAliasChannel(xai, api_key) = %q, want empty", channel)
+	m := NewManager(nil, nil, nil)
+	m.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{"xai": {{Name: "upstream", Alias: "visible"}}})
+	a := &Auth{Provider: "xai", Attributes: map[string]string{"auth_kind": "api_key", "api_key": "fixture"}}
+	if got := m.ResolveExecutionModel(a, "visible"); got != "visible" {
+		t.Fatalf("API key used OAuth alias %q", got)
 	}
 }
 

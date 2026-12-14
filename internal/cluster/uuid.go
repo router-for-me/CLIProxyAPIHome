@@ -4,16 +4,18 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 )
 
 var clusterUUIDNamespace = []byte("0f6c4f02-df9f-4d8d-a383-0c6e4b7a9d43")
 
-// EnsureOAuthPayloadUUID validates ensure o auth payload uuid.
+// EnsureOAuthPayloadUUID validates a supplied UUID or appends one without
+// re-encoding any input fields before the SDK validates them.
 func EnsureOAuthPayloadUUID(raw []byte) ([]byte, string, bool, error) {
-	// Resolve credential context before calling upstream OAuth services.
 	var payload map[string]any
 	if errUnmarshal := json.Unmarshal(raw, &payload); errUnmarshal != nil {
 		return nil, "", false, errUnmarshal
@@ -41,13 +43,11 @@ func EnsureOAuthPayloadUUID(raw []byte) ([]byte, string, bool, error) {
 	if errRandomUUID != nil {
 		return nil, "", false, errRandomUUID
 	}
-	payload["uuid"] = generatedUUID
-	updatedRaw, errMarshal := json.MarshalIndent(payload, "", "  ")
-	if errMarshal != nil {
-		return nil, "", false, errMarshal
+	doc := ojson.NewDoc(raw)
+	if errSet := doc.Set("uuid", generatedUUID); errSet != nil {
+		return nil, "", false, fmt.Errorf("set oauth payload uuid: %w", errSet)
 	}
-	updatedRaw = append(updatedRaw, '\n')
-	return updatedRaw, generatedUUID, true, nil
+	return doc.Bytes(), generatedUUID, true, nil
 }
 
 // DeterministicAPIKeyUUID handles a deterministic api key uuid.

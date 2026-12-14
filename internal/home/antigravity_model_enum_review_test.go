@@ -57,7 +57,7 @@ func TestAntigravityModelEnumsRejectOlderCrossNodeProbe(t *testing.T) {
 		_, _ = fmt.Fprintf(w, `{"models":{"gemini-2.5-pro":{"model":%q}}}`, value)
 	}))
 	t.Cleanup(srv.Close)
-	old := &coreauth.Auth{ID: "cluster-probe", Provider: "antigravity", Metadata: map[string]any{"access_token": "old", "refresh_token": "same-grant", "base_url": srv.URL}}
+	old := &coreauth.Auth{ID: "cluster-probe", Provider: "antigravity", Attributes: map[string]string{"base_url": srv.URL}, Metadata: map[string]any{"access_token": "old", "refresh_token": "same-grant"}}
 	newer := old.Clone()
 	newer.Metadata["access_token"] = "new"
 	adapter := &antigravityEnumTestAdapter{fakeAntigravityClusterAdapter: &fakeAntigravityClusterAdapter{}, kvStore: &runtimeKVTestAdapter{}}

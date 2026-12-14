@@ -7,7 +7,8 @@ import "time"
 const dispatchExpirySafetyWindow = 5 * time.Minute
 
 func credentialExpiryBlocksDispatch(auth *Auth, now time.Time) bool {
-	if auth == nil || auth.AuthKind() != AuthKindOAuth {
+	// Disabled credentials keep reporting as disabled.
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.AuthKind() != AuthKindOAuth {
 		return false
 	}
 	expiresAt, known := auth.ExpirationTime()

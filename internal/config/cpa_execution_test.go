@@ -113,8 +113,8 @@ func TestCPAExecutionCredentialGroupInheritance(t *testing.T) {
         - api-key: third
           connection-pool: null
   vertex:
-    - interactions: true
-      keys: [{api-key: vertex-key}]
+    - stream-function-call-arguments: true
+      keys: [{api-key: vertex-key, interactions: true}]
 `)
 	if errValidate := ValidateV8Config(source); errValidate != nil {
 		t.Fatal(errValidate)
@@ -129,7 +129,7 @@ func TestCPAExecutionCredentialGroupInheritance(t *testing.T) {
 			t.Fatalf("key %d pool = %+v", i, pool)
 		}
 	}
-	if cfg.VertexCompatAPIKey[0].RawConfig["interactions"] != true {
+	if cfg.VertexCompatAPIKey[0].RawConfig["interactions"] != true || cfg.VertexCompatAPIKey[0].RawConfig["stream-function-call-arguments"] != true {
 		t.Fatal("Vertex group capability was lost")
 	}
 }
@@ -192,5 +192,30 @@ func TestCPAExecutionPolicyValidation(t *testing.T) {
 		if errValidate := ValidateV8Config([]byte(source)); errValidate == nil {
 			t.Fatalf("accepted invalid policy: %s", source)
 		}
+	}
+}
+
+func TestV8GroupFieldsMatchCPA(t *testing.T) {
+	for _, tc := range []struct {
+		provider, field string
+		allowed         bool
+	}{
+		{"vertex", "stream-function-call-arguments", true},
+		{"claude", "stream-function-call-arguments", false},
+		{"vertex", "openapi", false},
+		{"vertex", "interactions", false},
+		{"codex", "disable-image-generation", true},
+		{"gemini", "allow-vertex-signatures", true},
+		{"claude", "allow-vertex-signatures", false},
+	} {
+		t.Run(tc.provider+"/"+tc.field, func(t *testing.T) {
+			data := []byte("api-keys:\n  " + tc.provider + ":\n    - name: test\n      " + tc.field + ": true\n      keys: [{api-key: sample}]\n")
+			var cfg Config
+			homeErr := yaml.Unmarshal(data, &cfg)
+			_, sdkErr := cpaconfig.ParseConfigBytes(data)
+			if (sdkErr == nil) != tc.allowed || (homeErr == nil) != tc.allowed {
+				t.Fatalf("allowed=%t Home=%v CPA=%v", tc.allowed, homeErr, sdkErr)
+			}
+		})
 	}
 }

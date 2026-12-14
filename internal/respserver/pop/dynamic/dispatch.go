@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/access"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -138,72 +139,38 @@ func prepareDispatchResponse(result *home.DispatchResult, userAPIKey string, cfg
 	if auth == nil {
 		return nil, nil, errors.New(homeerrors.MessageNoAuthAvailable)
 	}
-	authJSON, errMarshal := json.Marshal(auth)
-	if errMarshal != nil {
-		return nil, nil, errMarshal
-	}
 	authIndex := strings.TrimSpace(auth.EnsureIndex())
 	if authIndex == "" {
 		return nil, nil, errors.New(homeerrors.MessageNoAuthAvailable)
 	}
-	build := func(accounted bool) ([]byte, error) {
-		out := []byte("{}")
-		set := func(path string, value any) error {
-			var errSet error
-			out, errSet = sjson.SetBytes(out, path, value)
-			return errSet
-		}
-		if errSet := set("model", strings.TrimSpace(result.Model)); errSet != nil {
-			return nil, errSet
-		}
-		if errSet := set("provider", strings.TrimSpace(result.Provider)); errSet != nil {
-			return nil, errSet
-		}
-		if errSet := set("request_retry", result.RequestRetry); errSet != nil {
-			return nil, errSet
-		}
-		if result.SelectionID != "" {
-			if errSet := set("selection_id", result.SelectionID); errSet != nil {
-				return nil, errSet
-			}
-		}
-		if result.ForceMapping && strings.TrimSpace(result.OriginalAlias) != "" {
-			if errSet := set("force_mapping", true); errSet != nil {
-				return nil, errSet
-			}
-			if errSet := set("original_alias", strings.TrimSpace(result.OriginalAlias)); errSet != nil {
-				return nil, errSet
-			}
-		}
-		if result.ModelInfo != nil {
-			if errSet := set("model_info", result.ModelInfo); errSet != nil {
-				return nil, errSet
-			}
-		}
-		if errSet := set("auth_index", authIndex); errSet != nil {
-			return nil, errSet
-		}
-		if errSet := set("user_api_key", strings.TrimSpace(userAPIKey)); errSet != nil {
-			return nil, errSet
-		}
-		var errSetAuth error
-		out, errSetAuth = sjson.SetRawBytes(out, "auth", authJSON)
-		if errSetAuth != nil {
-			return nil, errSetAuth
-		}
-		if accounted {
-			out, errSetAuth = sjson.SetBytes(out, "concurrency", dispatchConcurrencyResponse{Accounted: true, CredentialID: result.Concurrency.CredentialID, Model: result.Concurrency.Model})
-			if errSetAuth != nil {
-				return nil, errSetAuth
-			}
-		}
-		return out, nil
+	reply := map[string]any{
+		"model":         strings.TrimSpace(result.Model),
+		"provider":      strings.TrimSpace(result.Provider),
+		"request_retry": result.RequestRetry,
+		"auth_index":    authIndex,
+		"user_api_key":  strings.TrimSpace(userAPIKey),
+		"auth":          auth,
 	}
-	unaccounted, errUnaccounted := build(false)
+	if result.SelectionID != "" {
+		reply["selection_id"] = result.SelectionID
+	}
+	if alias := strings.TrimSpace(result.OriginalAlias); result.ForceMapping && alias != "" {
+		reply["force_mapping"] = true
+		reply["original_alias"] = alias
+	}
+	if result.ModelInfo != nil {
+		reply["model_info"] = result.ModelInfo
+	}
+	if result.CopilotCatalog != nil {
+		reply["copilot_catalog"] = result.CopilotCatalog
+	}
+	unaccounted, errUnaccounted := json.Marshal(reply)
 	if errUnaccounted != nil {
 		return nil, nil, errUnaccounted
 	}
-	accounted, errAccounted := build(true)
+	accounted, errAccounted := sjson.SetBytes(unaccounted, "concurrency", dispatchConcurrencyResponse{
+		Accounted: true, CredentialID: result.Concurrency.CredentialID, Model: result.Concurrency.Model,
+	})
 	if errAccounted != nil {
 		return nil, nil, errAccounted
 	}
@@ -258,8 +225,14 @@ func dispatchRequest(ctx context.Context, env dispatch.Env, args []string) (*hom
 		reply := dispatch.BulkString([]byte(buildErrorJSON(homeerrors.MessageInvalidRequestJSON)))
 		return nil, "", &reply
 	}
+	sessionAliases, validSessionAliases := dispatchSessionAliases(jsonArg)
+	if !validSessionAliases {
+		reply := dispatch.BulkString([]byte(buildErrorJSON(homeerrors.MessageInvalidRequestJSON)))
+		return nil, "", &reply
+	}
 
 	var schedulerContext struct {
+		EntryProtocol      string `json:"entry_protocol"`
 		Stream             bool   `json:"stream"`
 		RequestID          string `json:"request_id"`
 		TraceID            string `json:"trace_id"`
@@ -311,9 +284,10 @@ func dispatchRequest(ctx context.Context, env dispatch.Env, args []string) (*hom
 
 	concurrencyReq := dispatchConcurrencyRequest{Protocol: int(gjson.Get(jsonArg, "concurrency_protocol").Int())}
 	result, errDispatch := env.Runtime.DispatchForAPIKeyWithConcurrency(ctx, model, headers, userAPIKey, credentialPolicy, excludedAuthIDs, pinnedAuthID, home.DispatchConcurrencyContext{
-		Stream: schedulerContext.Stream, RequestID: schedulerContext.RequestID,
+		EntryProtocol: schedulerContext.EntryProtocol, Stream: schedulerContext.Stream, RequestID: schedulerContext.RequestID,
 		TraceID: schedulerContext.TraceID, ExecutionSessionID: schedulerContext.ExecutionSessionID,
 		RequestedModel:    schedulerContext.RequestedModel,
+		SessionAliases:    sessionAliases,
 		Fingerprint:       env.ConnectionLifetime.Fingerprint,
 		ConnectedAt:       env.ConnectionLifetime.ConnectedAt,
 		Controlled:        env.ConnectionLifetime.Controlled,
@@ -399,6 +373,46 @@ func dispatchExcludedAuthIDs(jsonArg string) ([]string, bool, bool) {
 	return excluded, true, true
 }
 
+func dispatchSessionAliases(jsonArg string) ([]string, bool) {
+	values := gjson.Get(jsonArg, "session_aliases")
+	if !values.Exists() || values.Type == gjson.Null {
+		return nil, true
+	}
+	if !values.IsArray() {
+		return nil, false
+	}
+	const maxDispatchSessionAliases = 8
+	seen := make(map[string]struct{}, len(values.Array()))
+	aliases := make([]string, 0, min(len(values.Array()), maxDispatchSessionAliases))
+	valid := true
+	values.ForEach(func(_, value gjson.Result) bool {
+		if value.Type != gjson.String {
+			valid = false
+			return false
+		}
+		if len(aliases) >= maxDispatchSessionAliases {
+			return true
+		}
+		alias := coreauth.NormalizeExplicitID(value.String())
+		if alias == "" {
+			return true
+		}
+		if _, exists := seen[alias]; exists {
+			return true
+		}
+		seen[alias] = struct{}{}
+		aliases = append(aliases, alias)
+		return true
+	})
+	if !valid {
+		return nil, false
+	}
+	if len(aliases) == 0 {
+		return nil, true
+	}
+	return aliases, true
+}
+
 func dispatchPinnedAuthID(jsonArg string) (string, bool) {
 	value := gjson.Get(jsonArg, "pinned_auth_id")
 	if !value.Exists() || value.Type == gjson.Null {
@@ -412,7 +426,7 @@ func dispatchPinnedAuthID(jsonArg string) (string, bool) {
 
 func dispatchCredentialPolicy(jsonArg string) (string, error) {
 	policy := strings.TrimSpace(gjson.Get(jsonArg, "credential_policy").String())
-	normalized, okPolicy := coreauth.NormalizeCredentialPolicy(policy)
+	normalized, okPolicy := sdk.NormalizeCredentialPolicy(policy)
 	if !okPolicy {
 		return "", fmt.Errorf("unsupported_credential_policy: unsupported credential policy %q", policy)
 	}

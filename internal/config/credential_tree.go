@@ -1,9 +1,10 @@
 package config
 
 import (
-	"encoding/json"
 	"fmt"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
 	cpaconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"gopkg.in/yaml.v3"
 )
@@ -29,6 +30,24 @@ func (c *CredentialConfig) SetConfigTree(tree map[string]any) { c.RawConfig = tr
 
 func (c CredentialConfig) V8GroupScope() map[string]any { return c.GroupScope }
 
+// CredentialExecutionOptions resolves the SDK schema and effective settings for
+// both Home admission and CPA execution. Compatibility names can overlap built-in providers.
+func CredentialExecutionOptions(provider string, attrs map[string]string, metadata map[string]any) (string, map[string]any, error) {
+	if attrs["compat_name"] != "" {
+		provider = "openai-compatibility"
+	}
+	tree, _ := metadata[HomeCredentialConfigMetadataKey].(map[string]any)
+	stored := metadata["credential_options"]
+	if tree == nil && stored == nil {
+		return provider, nil, nil
+	}
+	options, err := credentials.ExecutionOptionsFromConfig(provider, tree, stored)
+	if err != nil {
+		return "", nil, fmt.Errorf("project credential execution options: %w", err)
+	}
+	return provider, options, nil
+}
+
 // SDK credential types define the CPA wire contract; Home does not mirror it.
 func newSDKCredential(entry any) (any, error) {
 	var sdk any
@@ -49,31 +68,6 @@ func newSDKCredential(entry any) (any, error) {
 		return nil, fmt.Errorf("unsupported credential configuration %T", entry)
 	}
 	return sdk, nil
-}
-
-// CredentialExecutionOptions translates YAML to CPA JSON using SDK types.
-// This projection is not used to reconstruct newly stored configuration.
-func CredentialExecutionOptions(entry any) (map[string]any, error) {
-	sdk, errSDK := newSDKCredential(entry)
-	if errSDK != nil {
-		return nil, errSDK
-	}
-	data, errMarshal := yaml.Marshal(entry)
-	if errMarshal != nil {
-		return nil, errMarshal
-	}
-	if errDecode := yaml.Unmarshal(data, sdk); errDecode != nil {
-		return nil, errDecode
-	}
-	wire, errWire := json.Marshal(sdk)
-	if errWire != nil {
-		return nil, errWire
-	}
-	var fields map[string]any
-	if errDecode := json.Unmarshal(wire, &fields); errDecode != nil {
-		return nil, errDecode
-	}
-	return fields, nil
 }
 
 // CredentialConfigFromOptions upgrades older records that only retained the CPA

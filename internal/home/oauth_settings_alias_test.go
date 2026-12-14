@@ -61,7 +61,7 @@ func TestOAuthSettingsAliasCatalogAndDispatch(t *testing.T) {
 				} {
 					t.Run(phase.name, func(t *testing.T) {
 						cfg.OAuthSettings = map[string][]config.OAuthModelSetting{"codex": phase.settings}
-						models, candidates := applyOAuthModelConfig(cfg, "codex", "oauth", base, []string{"hidden"})
+						models, candidates := applyOAuthModelConfig(cfg, "codex", "oauth", base, []string{"hidden"}, nil)
 						runtime.registerResolvedModelsForAuth(auth, "codex", applyModelPrefixes(models, prefix, true), candidates)
 						manager.RefreshSchedulerEntry(auth.ID)
 						if len(models) != 3 || len(candidates) != 2 || candidates[0].ContextLength != phase.want["upstream"] {
@@ -140,7 +140,7 @@ func TestOAuthSettingsAliasAPIKeyIsolation(t *testing.T) {
 		OAuthModelAlias: map[string][]config.OAuthModelAlias{"codex": {{Name: "upstream", Alias: "public"}}},
 	}
 	base := []*ModelInfo{{ID: "upstream", ContextLength: 1000}, {ID: "public", ContextLength: 2000}}
-	models, candidates := applyOAuthModelConfig(cfg, "codex", "apikey", base, nil)
+	models, candidates := applyOAuthModelConfig(cfg, "codex", "apikey", base, nil, nil)
 	if len(models) != 2 || models[0].ID != "upstream" || models[0].ContextLength != 1000 || models[1].ContextLength != 2000 || candidates[1].ContextLength != 2000 {
 		t.Fatalf("OAuth aliases or settings changed API-key models: %+v", models)
 	}

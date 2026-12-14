@@ -16,6 +16,8 @@ import (
 	"syscall"
 
 	"github.com/google/uuid"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/crypto/bcrypt"
@@ -31,6 +33,7 @@ var ErrInvalidProviderCredentialID = errors.New("provider credential id must be 
 
 // Config represents the application's configuration, loaded from a YAML file.
 type Config struct {
+	providerGrantConfig *sdkconfig.Config
 	// RawConfig is the complete submitted configuration, not an execution-field remainder.
 	// Runtime fields below are a read projection; configuration writes update the tree.
 	RawConfig map[string]any `yaml:"-" json:"-"`
@@ -94,7 +97,9 @@ type Config struct {
 	UsageStatisticsEnabled bool `yaml:"usage-statistics-enabled" json:"usage-statistics-enabled"`
 
 	// DisableCooling disables Home request-error and quota cooldown scheduling when true.
-	DisableCooling bool `yaml:"disable-cooling" json:"disable-cooling"`
+	DisableCooling    bool                           `yaml:"disable-cooling" json:"disable-cooling"`
+	CredentialRefresh sdkauth.RefreshPolicy          `yaml:"-" json:"-"`
+	CredentialRules   sdkauth.CredentialResultPolicy `yaml:"-" json:"-"`
 
 	// AuthAutoRefreshWorkers overrides the size of the core auth auto-refresh worker pool.
 	// When <= 0, the default worker count is used.
@@ -147,7 +152,7 @@ type Config struct {
 	// Used for services that use Vertex AI-style paths but with simple API key authentication.
 	VertexCompatAPIKey []VertexCompatKey `yaml:"vertex-api-key" json:"vertex-api-key"`
 
-	// OAuthExcludedModels defines per-provider global model exclusions applied to OAuth/file-backed auth entries.
+	// OAuthExcludedModels filters each provider's OAuth/file-backed models and all local ACP routes under the "acp" key.
 	OAuthExcludedModels map[string][]string `yaml:"oauth-excluded-models,omitempty" json:"oauth-excluded-models,omitempty"`
 
 	// OAuthModelAlias defines global model name aliases for OAuth/file-backed auth channels.
@@ -161,9 +166,20 @@ type Config struct {
 	OAuthRequestScopedErrors map[string][]RequestScopedErrorRule `yaml:"oauth-request-scoped-errors,omitempty" json:"oauth-request-scoped-errors,omitempty"`
 }
 
+const (
+	// AntigravityAICodeEndpointModeV1Internal routes Antigravity to legacy daily-cloudcode-pa (v1internal).
+	AntigravityAICodeEndpointModeV1Internal = "v1internal"
+	// AntigravityAICodeEndpointModeAuto lets verified upstream flags select the catalog protocol.
+	AntigravityAICodeEndpointModeAuto = "auto"
+	// AntigravityAICodeEndpointModeV1Alpha probes v1alpha first and only falls back for an unsupported endpoint.
+	AntigravityAICodeEndpointModeV1Alpha = "v1alpha"
+)
+
 // AntigravityConfig configures provider-wide Antigravity request behavior.
 type AntigravityConfig struct {
-	TOSPauseWindow string `yaml:"tos-pause-window,omitempty" json:"tos-pause-window,omitempty"`
+	TOSPauseWindow            string `yaml:"tos-pause-window,omitempty" json:"tos-pause-window,omitempty"`
+	AICodeEndpointMode        string `yaml:"aicode-endpoint-mode,omitempty" json:"aicode-endpoint-mode,omitempty"`
+	SkipRefreshOnTOSViolation bool   `yaml:"skip-refresh-on-tos-violation,omitempty" json:"skip-refresh-on-tos-violation,omitempty"`
 }
 
 // TLSConfig holds HTTPS server settings.
@@ -239,7 +255,8 @@ type QuotaExceeded struct {
 // RoutingConfig configures how credentials are selected for requests.
 type RoutingConfig struct {
 	// SessionAffinityRebindOn controls failover binding changes: any, quota, or never.
-	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
+	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models,omitempty" json:"session-affinity-rebind-on-models,omitempty"`
+	SessionAffinityRebindOn       string   `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
 	// Strategy selects the credential selection strategy.
 	// Supported values: "round-robin" (default), "fill-first".
 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`
@@ -266,17 +283,7 @@ type RoutingConfig struct {
 // It maps the upstream model name (Name) to the client-visible alias (Alias).
 // When Fork is true, the alias is added as an additional model in listings while
 // keeping the original model ID available.
-type OAuthModelAlias struct {
-	Name         string `yaml:"name" json:"name"`
-	Alias        string `yaml:"alias" json:"alias"`
-	Fork         bool   `yaml:"fork,omitempty" json:"fork,omitempty"`
-	ForceMapping bool   `yaml:"force-mapping,omitempty" json:"force-mapping,omitempty"`
-
-	// Settings shared with CPA V8.
-	DisplayName string `yaml:"display-name,omitempty" json:"display-name,omitempty"`
-	// OpenAPI selects the Vertex execution endpoint without changing Home alias resolution.
-	OpenAPI *bool `yaml:"openapi,omitempty" json:"openapi,omitempty"`
-}
+type OAuthModelAlias = sdkconfig.OAuthModelAlias
 
 // ResolveOAuthModelSetting finds the best matching OAuthModelSetting for a given model.
 // An exact Alias match on the model ID takes precedence over a general Name match.
@@ -668,6 +675,11 @@ type OpenAICompatibility struct {
 	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
 }
 
+// CompatibilityIdentity returns the fields used to select a provider group.
+func (c OpenAICompatibility) CompatibilityIdentity() (string, string, bool) {
+	return c.Name, c.BaseURL, c.Disabled
+}
+
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.
 type OpenAICompatibilityAPIKey struct {
 	CredentialConfig `yaml:",inline" json:"-"`
@@ -848,6 +860,9 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 	return &cfg, nil
 }
 
+// GetForceMapping returns the configured response model policy.
+func (m OpenAICompatibilityModel) GetForceMapping() bool { return m.ForceMapping }
+
 func optionalConfigFallback() *Config {
 	return &Config{
 		CredentialConcurrency: DefaultCredentialConcurrencyConfig(),
@@ -859,51 +874,12 @@ func optionalConfigFallback() *Config {
 // It trims whitespace, normalizes channel keys to lower-case, drops empty entries,
 // allows multiple aliases per upstream name, and ensures aliases are unique within each channel.
 func (cfg *Config) SanitizeOAuthModelAlias() {
-	// Resolve credential context before calling upstream OAuth services.
-	if cfg == nil || len(cfg.OAuthModelAlias) == 0 {
+	if cfg == nil {
 		return
 	}
-	out := make(map[string][]OAuthModelAlias, len(cfg.OAuthModelAlias))
-	for rawChannel, aliases := range cfg.OAuthModelAlias {
-		channel := strings.ToLower(strings.TrimSpace(rawChannel))
-		if channel == "" || len(aliases) == 0 {
-			continue
-		}
-		seenAlias := make(map[string]struct{}, len(aliases))
-		clean := make([]OAuthModelAlias, 0, len(aliases))
-		for _, entry := range aliases {
-			name := strings.TrimSpace(entry.Name)
-			alias := strings.TrimSpace(entry.Alias)
-			if name == "" || alias == "" {
-				continue
-			}
-			if strings.EqualFold(name, alias) {
-				continue
-			}
-			aliasKey := strings.ToLower(alias)
-			if _, ok := seenAlias[aliasKey]; ok {
-				continue
-			}
-			seenAlias[aliasKey] = struct{}{}
-			var openAPI *bool
-			if channel == "vertex" && entry.OpenAPI != nil {
-				value := *entry.OpenAPI
-				openAPI = &value
-			}
-			clean = append(clean, OAuthModelAlias{
-				Name:         name,
-				Alias:        alias,
-				Fork:         entry.Fork,
-				DisplayName:  strings.TrimSpace(entry.DisplayName),
-				ForceMapping: entry.ForceMapping,
-				OpenAPI:      openAPI,
-			})
-		}
-		if len(clean) > 0 {
-			out[channel] = clean
-		}
-	}
-	cfg.OAuthModelAlias = out
+	shared := sdkconfig.Config{OAuthModelAlias: cfg.OAuthModelAlias}
+	shared.SanitizeOAuthModelAlias()
+	cfg.OAuthModelAlias = shared.OAuthModelAlias
 }
 
 // NormalizeProviderCredentialIDs normalizes legacy UUID input to immutable IDs.
