@@ -185,7 +185,7 @@ func applyCredentialConfigToRoot(root map[string]any, auths []*coreauth.Auth, re
 
 // CredentialConfigKey returns the config key represented by an auth record.
 func CredentialConfigKey(auth *coreauth.Auth) string {
-	if !auth.AllowsConfigLookup() || auth.Attributes == nil || strings.EqualFold(strings.TrimSpace(auth.Attributes[coreauth.AttributePluginAuth]), "true") {
+	if !auth.CanExposeConfigKey() || auth.Attributes == nil {
 		return ""
 	}
 	source := strings.TrimSpace(auth.Attributes["source"])

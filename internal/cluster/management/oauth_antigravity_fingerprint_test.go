@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 )
 
 type antigravityLoginTransport func(*http.Request) (*http.Response, error)
@@ -14,7 +16,7 @@ func (f antigravityLoginTransport) RoundTrip(req *http.Request) (*http.Response,
 }
 
 func TestOAuthAntigravityHTTPClientUsesHTTP11NoALPN(t *testing.T) {
-	client, cleanup := (&Handler{}).oauthAntigravityHTTPClient()
+	client, cleanup := grants.AntigravityOAuthClient((&Handler{}).oauthHTTPClient())
 	defer cleanup()
 
 	tr, ok := client.Transport.(*http.Transport)
@@ -97,7 +99,7 @@ func TestOAuthAntigravityHTTPClientOverridesBaseTransportHTTP2Protocols(t *testi
 	defer base.CloseIdleConnections()
 	http.DefaultTransport = base
 
-	client, cleanup := (&Handler{}).oauthAntigravityHTTPClient()
+	client, cleanup := grants.AntigravityOAuthClient((&Handler{}).oauthHTTPClient())
 	defer cleanup()
 
 	tr, ok := client.Transport.(*http.Transport)

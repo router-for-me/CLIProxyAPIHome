@@ -1,6 +1,7 @@
 package config
 
 import (
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"gopkg.in/yaml.v3"
@@ -72,6 +73,16 @@ func (cfg *Config) captureConfigTree(source, flat *yaml.Node) error {
 		}
 	}
 	return nil
+}
+
+// OAuthProviderEnabled checks the original SDK settings without copying the
+// entire configuration on every model publication.
+func (cfg *Config) OAuthProviderEnabled(provider string) bool {
+	var shared *sdkconfig.Config
+	if cfg != nil {
+		shared = cfg.providerGrantConfig
+	}
+	return grants.OAuthProviderEnabled(shared, provider)
 }
 
 // ProviderGrantConfig projects host settings for a direct provider acquisition.

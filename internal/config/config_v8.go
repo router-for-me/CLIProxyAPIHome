@@ -77,12 +77,7 @@ var v8SharedStructPaths = []configPath{
 	{"oauth.providers.xai", "upstream.xai"},
 }
 
-var v8KeyFamilies = []configPath{
-	{"gemini-api-key", "gemini"}, {"interactions-api-key", "interactions"},
-	{"vertex-api-key", "vertex"}, {"codex-api-key", "codex"},
-	{"claude-api-key", "claude"}, {"xai-api-key", "xai"}, {"meta-api-key", "meta"},
-	{"openai-compatibility", "openai-compatibility"},
-}
+var v8KeyFamilies = cpaconfig.CredentialKeyFamilies()
 
 func buildV8Paths() []configPath {
 	prefixes := []configPath{
@@ -99,27 +94,6 @@ func buildV8Paths() []configPath {
 		{"transient-error-cooldown-seconds", "routing.cooldown.transient-error-cooldown-seconds"},
 		{"proxy-url", "requests.proxy-url"}, {"tls-handshake-timeout-seconds", "requests.tls-handshake-timeout-seconds"}, {"passthrough-headers", "requests.passthrough-headers"},
 		{"nonstream-keepalive-interval", "requests.nonstream-keepalive-interval"}, {"streaming", "requests.streaming"}, {"payload", "requests.payload"},
-		{"auth-dir", "oauth.auth-dir"}, {"auth-auto-refresh-workers", "oauth.auth-auto-refresh-workers"},
-		{"oauth-model-alias", "oauth.model-alias"}, {"oauth-excluded-models", "oauth.excluded-models"}, {"oauth-settings", "oauth.settings"},
-		{"oauth-request-scoped-errors", "oauth.request-scoped-errors"}, {"ws-auth", "oauth.providers.aistudio.ws-auth"},
-		{"codex.disable-codex-cloaking", "upstream.codex.disable-codex-cloaking"},
-		{"codex.stream-bootstrap-buffering", "upstream.codex.stream-bootstrap-buffering"},
-		{"codex.stream-bootstrap-timeout", "upstream.codex.stream-bootstrap-timeout"},
-		{"codex.orphan-delegation-compatibility", "upstream.codex.orphan-delegation-compatibility"},
-		{"codex.model-level-cooling", "upstream.codex.model-level-cooling"},
-		{"codex.response-steering", "upstream.codex.response-steering"},
-		{"codex.upstream-request-compression", "upstream.codex.upstream-request-compression"},
-		{"codex.upstream-request-compression-min-bytes", "upstream.codex.upstream-request-compression-min-bytes"},
-		{"codex.websocket-compression", "upstream.codex.websocket-compression"},
-		{"codex", "oauth.providers.codex"}, {"codex-header-defaults", "oauth.providers.codex.header-defaults"},
-		{"claude", "upstream.claude"}, {"claude-code", "upstream.claude"},
-		{"disable-claude-cloak-mode", "upstream.claude.disable-claude-cloak-mode"},
-		{"claude-header-defaults", "upstream.claude.header-defaults"},
-		{"antigravity", "oauth.providers.antigravity"},
-		{"antigravity-signature-cache-enabled", "oauth.providers.antigravity.signature-cache-enabled"},
-		{"antigravity-signature-bypass-strict", "oauth.providers.antigravity.signature-bypass-strict"},
-		{"quota-exceeded.antigravity-credits", "oauth.providers.antigravity.antigravity-credits"},
-		{"xai", "upstream.xai"}, {"devin", "oauth.providers.devin"},
 		{"disable-image-generation", "multimedia.disable-image-generation"}, {"gpt-image-2-base-model", "multimedia.gpt-image-2-base-model"},
 		{"video-result-auth-cache-ttl", "multimedia.video-result-auth-cache-ttl"},
 		{"debug", "observability.logs.debug"}, {"logging-to-file", "observability.logs.logging-to-file"},
@@ -127,6 +101,9 @@ func buildV8Paths() []configPath {
 		{"error-logs-max-files", "observability.logs.error-logs-max-files"},
 		{"usage-statistics-enabled", "observability.usage.usage-statistics-enabled"},
 		{"redis-usage-queue-retention-seconds", "observability.usage.redis-usage-queue-retention-seconds"}, {"pprof", "observability.pprof"},
+	}
+	for _, path := range cpaconfig.CredentialConfigPaths() {
+		prefixes = append(prefixes, configPath{path.Legacy, path.Path})
 	}
 	var out []configPath
 	seen := make(map[string]bool)
@@ -231,16 +208,6 @@ func (cfg *Config) UnmarshalYAML(node *yaml.Node) error {
 	if err != nil {
 		return err
 	}
-	for _, family := range v8KeyFamilies {
-		keys := yamlPath(root, family.old)
-		if family.old == "openai-compatibility" {
-			if errValidate := validateOpenAICompatibilityWeightNodes(keys); errValidate != nil {
-				return errValidate
-			}
-		} else if errValidate := validateWeightSequenceNode(keys, family.old); errValidate != nil {
-			return errValidate
-		}
-	}
 	decoded := legacyConfig(*cfg)
 	if err = root.Decode(&decoded); err != nil {
 		return err
@@ -255,10 +222,8 @@ func (cfg *Config) UnmarshalYAML(node *yaml.Node) error {
 	if errValidate := cfg.ValidateHomePolicies(); errValidate != nil {
 		return errValidate
 	}
+	// The SDK validates both the original YAML weight types and their bounds.
 	if errValidate := validateCPAExecution(root); errValidate != nil {
-		return errValidate
-	}
-	if errValidate := cfg.ValidateCredentialWeights(); errValidate != nil {
 		return errValidate
 	}
 	cfg.OAuthOnlyFields = nil
@@ -346,12 +311,12 @@ func flattenV8(node *yaml.Node) (*yaml.Node, error) {
 		}
 	}
 	for _, family := range v8KeyFamilies {
-		if groups := yamlPath(node, "api-keys."+family.current); groups != nil {
-			keys, err := cpaconfig.ExpandV8Groups(groups, family.current)
+		if groups := yamlPath(node, "api-keys."+family.Name); groups != nil {
+			keys, err := cpaconfig.ExpandV8Groups(groups, family.Name)
 			if err != nil {
 				return nil, err
 			}
-			setYAMLPath(root, family.old, keys)
+			setYAMLPath(root, family.Legacy, keys)
 		}
 	}
 	pruneEmptyV8Containers(root)
@@ -425,18 +390,18 @@ func NormalizeConfigLayout(data []byte, migrate bool) ([]byte, bool, error) {
 		changed = true
 	}
 	for _, family := range v8KeyFamilies {
-		old := yamlPath(root, family.old)
+		old := yamlPath(root, family.Legacy)
 		if old == nil {
 			continue
 		}
-		path := "api-keys." + family.current
+		path := "api-keys." + family.Name
 		if yamlPath(root, path) == nil {
 			if !migrate {
 				continue
 			}
-			setYAMLPath(root, path, cpaconfig.GroupLegacyKeys(old, family.current))
+			setYAMLPath(root, path, cpaconfig.GroupLegacyKeys(old, family.Name))
 		}
-		deleteYAMLPath(root, family.old)
+		deleteYAMLPath(root, family.Legacy)
 		changed = true
 	}
 	if migrate {
@@ -607,7 +572,7 @@ func ValidateV8Config(data []byte) error {
 		for i := 0; i < len(groups.Content); i += 2 {
 			found := false
 			for _, family := range v8KeyFamilies {
-				if groups.Content[i].Value == family.current {
+				if groups.Content[i].Value == family.Name {
 					found = true
 					break
 				}

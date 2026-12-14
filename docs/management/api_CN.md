@@ -2097,6 +2097,7 @@ key 上缺省或为 `null` 的共享字段继承分组值，再使用该字段�
 | 字段 | Provider | 含义 |
 | --- | --- | --- |
 | `disable-codex-cloaking` | Codex | 可选布尔值，控制该 API Key 凭证的 Codex 身份请求头。 |
+| `http-to-websockets` | Codex | 将 HTTP 请求转到上游 WebSocket，默认关闭。 |
 | `websockets` | Codex、xAI | 启用 Responses WebSocket 传输。 |
 | `alpha-search` | Codex | 允许 `/v1/alpha/search` 通过配置的上游 `/alpha/search` 执行。 |
 | `cloak` | Claude | 包含 `mode`、`strict-mode`、`sensitive-words`、`sensitive-words-replace`、`sensitive-patterns-replace`、`cache-user-id` 的对象。 |
@@ -2220,6 +2221,7 @@ Gemini/Interactions 接受 API key 或非空分组 base URL。Vertex 将 `api-ke
 | `priority` | integer | 凭证选择优先级；未设置时省略。 |
 | `note` | string | 运维备注；为空时省略。 |
 | `websockets` | boolean | 实际生效的运行时 WebSocket 标志。 |
+| `http_to_websockets` | boolean | 配置过该选项时返回，表示是否允许 Codex 通过上游 WebSocket 发送 HTTP 请求。 |
 | `disable-cooling` | boolean | 可选凭证级冷却覆盖。`true` 禁用冷却，`false` 显式启用；未设置时省略该字段并继承全局设置。 |
 | `request-retry` | integer | 可选凭证级额外重试轮次覆盖。`0` 禁用额外轮次；未设置时省略该字段并继承全局设置。 |
 
@@ -2375,6 +2377,10 @@ Multipart 输入：
 
 Raw JSON 输入：请求体是 credential JSON payload；`name` 不是必填，Home 会推导或分配 UUID-backed 文件名。
 
+新上传的 OAuth 凭证如包含 `weight`，必须使用 JSON 整数。小数、数字字符串或超出 CPA SDK 上限的值会返回 `400`，该凭证不会写入数据库。读取已保存的旧凭证时仍兼容可解析的整数字符串。
+
+OAuth 凭证可通过 `model_aliases`（兼容旧名称 `model-aliases`）设置模型别名，值为对象数组或 `null`。例如，`[{"name":"upstream","alias":"public","force-mapping":true}]` 会将对 `public` 的请求派发到 `upstream`。`fork`、`force-mapping` 和 `openapi` 使用 JSON 布尔值。数组格式无效或任一条目无法解码时，Home 返回 `400`，不保存该凭证。
+
 输出示例：
 
 ```json
@@ -2486,6 +2492,9 @@ Selector 字段：
 | `proxy-url` | string | `proxy_url` 的 alias。 |
 | `headers` | object string to string | 额外上游 headers。空字符串会删除单个 header。 |
 | `priority` | integer or numeric string | 凭证选择优先级。 |
+| `weight` | 整数或 `null` | 上限由 CPA SDK 定义，当前为 1,000,000。非正数使该凭证退出加权轮询，`null` 恢复默认权重 1。非法权重返回 `400`，同一请求中的其他字段和并发策略也不会写入。 |
+| `plan_type`、`id_token` | 字符串或 `null` | Codex 优先使用显式套餐。清空 `plan_type` 后会从 `id_token` 解析套餐。修改任一字段都会重建用于模型调度的套餐属性。 |
+| `http_to_websockets`、`http-to-websockets` | 布尔值 | Codex 可将下游 HTTP 请求通过上游 WebSocket 发送。 |
 | `note` | string | 操作备注；空值清空。 |
 | `websockets` | boolean or string bool | 支持的 auth 的 runtime websocket flag。 |
 | `disabled` | boolean or string bool | 更新 auth disabled state 和 status。 |
@@ -2493,6 +2502,7 @@ Selector 字段：
 | `request-retry` | integer 或 `null` | 凭证级额外重试轮次覆盖。`0` 禁用额外轮次；`null` 或负值继承全局设置。接受 `request-retry` 和 `request_retry`；两者同时提供时以 `request_retry` 优先。 |
 | `auth_kind` | string 或 `null` | 文件凭证显式认证类型（`apikey` / `api_key` / `api-key`、`oauth` / `oauth2`，或 `null` 清空）。更新或删除 `auth_kind` 时会同步更新运行时 `auth_kind` 属性；对 Codex 凭证而言，`use_siwc: true` 始终优先识别为 `oauth`。 |
 | `excluded_models`, `excluded-models` | string array 或 `null` | 凭证级模型排除规则。非空时对该凭证优先于全局 OAuth 排除规则（覆盖而非合并）。`[]` 或 `null` 清除凭证级规则，使该凭证继承当前的全局 OAuth 排除规则。两种名称同时提供时以 `excluded_models` 优先。非法类型、包含非字符串元素的数组及该字段下的 nested path 返回 `400`，不会应用任何修改。 |
+| `model_aliases`, `model-aliases` | 对象数组或 `null` | 替换凭证的模型别名并立即更新派发规则。`[]` 或 `null` 清除该字段的覆盖，`models` 中的别名、插件默认别名和全局规则仍可生效。两种名称同时提供时以 `model_aliases` 优先。条目无法解码或使用嵌套路径时返回 `400`，整次修改均不生效。 |
 | 其他任意 nested path | any valid JSON | 可以设置任意 metadata path，例如 `token.access_token`。 |
 
 输出示例：
@@ -2541,6 +2551,7 @@ Home 在 `codex_refresh_journal` 中保存 Codex 轮换占用和完成回执，�
 | --- | --- |
 | `claude` | Anthropic OAuth；启动参数使用 `claude`，不使用旧 `anthropic-auth-url` 的拼写。 |
 | `codex` | Codex OAuth。 |
+| `google-ultra` | Google AI Ultra 授权码流程，使用 PKCE。需配置 `oauth.providers.google-ultra` 下的 `client-id`、`client-secret` 和 `client-version`。配置缺失或无效时返回 `400`，不发布默认模型。成功时 `expires_in` 表示授权会话的有效秒数。 |
 | `antigravity` | Antigravity OAuth。 |
 | `kimi` | 默认 Kimi 域名的设备授权流程。 |
 | `kimi-ai` | `kimi.ai` 的设备授权流程，凭证保留 `kimi-ai` provider/domain。 |
@@ -2549,6 +2560,8 @@ Home 在 `codex_refresh_journal` 中保存 Codex 轮换占用和完成回执，�
 | `meta` | Meta 设备授权流程。 |
 | `copilot` | GitHub Copilot 设备授权流程。 |
 | 插件 `oauth_provider` | 由 Home 已加载并注册的插件处理登录。 |
+
+Google AI Ultra 的客户端密钥、刷新令牌和 DPoP 私钥由 Home 保管。执行节点需要支持仅凭客户端版本和访问令牌执行请求的 CPA 版本。
 
 通用响应：
 
@@ -2620,7 +2633,7 @@ Query 参数：
 | `state` | 是 | 待完成的 OAuth state；POST 可从 `redirect_url` 提取。 |
 | `code` | 条件必填 | 未提供错误时的授权码。 |
 | `error` | 条件必填 | 未提供 code 时的 provider 错误；GET 还接受 `error_description` 作为回退。 |
-| `provider` | 否 | 默认取 state 对应会话的 provider。内置回调兼容 `anthropic`/`claude`、`codex`/`openai`、`antigravity`/`anti-gravity`、`xai`/`x-ai`/`grok`、`devin`；插件会话使用其 `oauth_provider`。 |
+| `provider` | 否 | 默认取 state 对应会话的 provider。内置回调兼容 `anthropic`/`claude`、`codex`/`openai`、`antigravity`/`anti-gravity`、`xai`/`x-ai`/`x.ai`/`grok`、`devin`/`cognition`、`google-ultra`/`google_ultra`/`google-ai-ultra`。插件会话使用其 `oauth_provider`。 |
 | `redirect_url` | 否，仅 POST | 完整回调 URL，用于补全缺失的 state、code 或 error。 |
 
 Kimi、Kimi AI、Meta 和 Copilot 使用设备授权，不通过此回调完成。provider 与 state 不匹配会被拒绝。成功返回 `200 {"status":"ok"}` 仅表示接受回调，不代表 token 交换完成。内置 provider 在后台交换 code；插件回调保存元数据，后续 `/oauth/status` 轮询插件并持久化成功的凭证。
@@ -2928,6 +2941,7 @@ Management capability `credential_concurrency_limits_v2` 声明 policy 和 admit
 | 提供的 limit 或 model 无效，或 canonical model key 冲突 | `400` | `invalid_concurrency_policy` | validation detail，例如 `invalid credential concurrency limit`、`invalid credential concurrency model` 或 `duplicate credential concurrency model: <model>`。 |
 | credential 不存在 | `404` | `not_found` | `credential concurrency policy credential not found` |
 | 提交的 `version` 已过期 | `409` | `concurrency_policy_version_conflict` | `credential concurrency policy version conflict` |
+| 处理 `PATCH /credentials/fields` 期间凭证已刷新或被另一个请求修改，请重新读取后重试 | `409` | `credential_version_conflict` | `credential version conflict` |
 | activation 被 legacy CPA、缺少 capability 的 Home，或 SQLite 上多个 active Home 阻止 | `500` | `concurrency_policy_write_failed` | 依次为 `legacy CPA membership is active`、`active Home lacks credential concurrency limiter capability` 或 `active concurrency limits require a single SQLite Home`。 |
 | 无法加载 policy list 或 PATCH 后的 policy | `500` | `concurrency_policy_load_failed` | Database error detail。 |
 | 无法加载权威 limiter state | `500` | `concurrency_state_load_failed` | Database error detail。 |

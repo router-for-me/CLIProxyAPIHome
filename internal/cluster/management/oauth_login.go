@@ -3,9 +3,6 @@ package management
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,8 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
-	cpasdkapi "github.com/router-for-me/CLIProxyAPI/v8/sdk/api"
 	cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	copilotauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/copilot"
 	cpaAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -24,25 +22,12 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const (
-	devinRedirectURI    = "http://127.0.0.1:57121/callback"
-	xaiRedirectURI      = "http://127.0.0.1:56121/callback"
-	maxOAuthStateLength = 128
-
-	codexRedirectURI = "http://localhost:1455/auth/callback"
-
-	antigravityCallbackPort = 51121
-)
+const maxOAuthStateLength = 128
 
 var (
 	errInvalidOAuthState   = errors.New("invalid oauth state")
 	errUnsupportedProvider = errors.New("unsupported oauth provider")
 )
-
-type pkceCodes struct {
-	CodeVerifier  string
-	CodeChallenge string
-}
 
 type oauthCallbackRequest struct {
 	Provider    string `json:"provider"`
@@ -52,93 +37,34 @@ type oauthCallbackRequest struct {
 	Error       string `json:"error"`
 }
 
-// RequestAnthropicToken handles request anthropic token.
-func (h *Handler) RequestAnthropicToken(c *gin.Context) {
-	// Resolve credential context before calling upstream OAuth services.
-	pkce, errPKCE := generatePKCECodes()
-	if errPKCE != nil {
-		log.Errorf("cluster oauth: failed to generate anthropic PKCE codes: %v", errPKCE)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
-		return
-	}
-	state, errState := generateOAuthState("cla")
+// requestBrowserLogin only persists the private session in the cluster database.
+// Force consent for explicit logins so renewal does not depend on a local file.
+func (h *Handler) requestBrowserLogin(c *gin.Context, provider string) {
+	state, errState := generateOAuthState(provider)
 	if errState != nil {
-		log.Errorf("cluster oauth: failed to generate anthropic state: %v", errState)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
 		return
 	}
-	client := cpasdkauth.NewClaudeGrantClient(h.oauthConfig().ProviderGrantConfig(), "", nil)
-	authURL, _, errAuthURL := client.GenerateAuthURL(state, &cpasdkauth.ClaudePKCE{CodeChallenge: pkce.CodeChallenge})
-	if errAuthURL != nil {
+	ctx, cancel := context.WithTimeout(requestContextOrBackground(c), 30*time.Second)
+	defer cancel()
+	login, errLogin := cpasdkauth.BeginBrowserLogin(ctx, h.oauthConfig().ProviderGrantConfig(), provider, state, true)
+	if errLogin != nil {
+		if errors.Is(errLogin, cpasdkauth.ErrLoginNotConfigured) {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": errLogin.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization URL"})
 		return
 	}
-	if errRegister := h.registerOAuthSession(c, "anthropic", state, map[string]any{
-		"code_verifier":  pkce.CodeVerifier,
-		"code_challenge": pkce.CodeChallenge,
-	}); errRegister != nil {
+	if errRegister := h.registerOAuthSessionWithLifetime(c, login.SessionProvider, state, login.SessionData, login.Lifetime); errRegister != nil {
 		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errRegister)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": authURL, "state": state})
-}
-
-// RequestCodexToken handles request codex token.
-func (h *Handler) RequestCodexToken(c *gin.Context) {
-	// Resolve credential context before calling upstream OAuth services.
-	pkce, errPKCE := generatePKCECodes()
-	if errPKCE != nil {
-		log.Errorf("cluster oauth: failed to generate codex PKCE codes: %v", errPKCE)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
-		return
+	response := gin.H{"status": "ok", "url": login.URL, "state": state}
+	if login.Lifetime > 0 {
+		response["expires_in"] = int(login.Lifetime.Seconds())
 	}
-	state, errState := generateOAuthState("cdx")
-	if errState != nil {
-		log.Errorf("cluster oauth: failed to generate codex state: %v", errState)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
-		return
-	}
-	client := cpasdkauth.NewCodexGrantClient(h.oauthConfig().ProviderGrantConfig(), "", nil)
-	authURL, errAuthURL := client.GenerateAuthURL(state, &cpasdkauth.CodexPKCE{CodeChallenge: pkce.CodeChallenge})
-	if errAuthURL != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization URL"})
-		return
-	}
-	if errRegister := h.registerOAuthSession(c, "codex", state, map[string]any{
-		"code_verifier":  pkce.CodeVerifier,
-		"code_challenge": pkce.CodeChallenge,
-	}); errRegister != nil {
-		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errRegister)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": authURL, "state": state})
-}
-
-// RequestAntigravityToken handles request antigravity token.
-func (h *Handler) RequestAntigravityToken(c *gin.Context) {
-	pkce, errPKCE := generatePKCECodes()
-	if errPKCE != nil {
-		log.Errorf("cluster oauth: failed to generate antigravity PKCE codes: %v", errPKCE)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
-		return
-	}
-	state, errState := generateOAuthState("agv")
-	if errState != nil {
-		log.Errorf("cluster oauth: failed to generate antigravity state: %v", errState)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
-		return
-	}
-	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", antigravityCallbackPort)
-	authURL := cpasdkauth.BuildAntigravityAuthURLWithPKCE(state, redirectURI, pkce.CodeChallenge)
-	if errRegister := h.registerOAuthSession(c, "antigravity", state, map[string]any{
-		"redirect_uri":   redirectURI,
-		"code_verifier":  pkce.CodeVerifier,
-		"code_challenge": pkce.CodeChallenge,
-	}); errRegister != nil {
-		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errRegister)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": authURL, "state": state})
+	c.JSON(http.StatusOK, response)
 }
 
 // RequestKimiToken handles request kimi token.
@@ -181,91 +107,6 @@ func (h *Handler) RequestKimiToken(c *gin.Context) {
 
 	go h.waitForKimiAuthorization(state, kimiAuth, deviceFlow, provider, domain)
 
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": authURL, "state": state})
-}
-
-// RequestXAIToken handles request xAI token.
-func (h *Handler) RequestXAIToken(c *gin.Context) {
-	// Resolve credential context before calling upstream OAuth services.
-	ctx, cancel := context.WithTimeout(requestContextOrBackground(c), 30*time.Second)
-	defer cancel()
-
-	pkceCodes, errPKCE := generatePKCECodes()
-	if errPKCE != nil {
-		log.Errorf("cluster oauth: failed to generate xai PKCE codes: %v", errPKCE)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
-		return
-	}
-	state, errState := generateOAuthState("xai")
-	if errState != nil {
-		log.Errorf("cluster oauth: failed to generate xai state: %v", errState)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
-		return
-	}
-	nonce, errNonce := randomURLSafe(24)
-	if errNonce != nil {
-		log.Errorf("cluster oauth: failed to generate xai nonce: %v", errNonce)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate nonce parameter"})
-		return
-	}
-
-	authSvc := cpasdkauth.NewXAIBrowserLogin(h.oauthConfig().ProviderGrantConfig())
-	discovery, errDiscover := authSvc.DiscoverBrowser(ctx)
-	if errDiscover != nil {
-		log.Errorf("cluster oauth: failed to discover xai OAuth endpoints: %v", errDiscover)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to discover oauth endpoints"})
-		return
-	}
-
-	redirectURI := xaiRedirectURI
-	authURL, errAuthURL := cpasdkauth.BuildXAIAuthorizationURL(discovery.AuthorizationEndpoint, redirectURI, pkceCodes.CodeChallenge, state, nonce)
-	if errAuthURL != nil {
-		log.Errorf("cluster oauth: failed to generate xai authorization URL: %v", errAuthURL)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
-		return
-	}
-
-	if errRegister := h.registerOAuthSession(c, "xai", state, map[string]any{
-		"code_verifier":          pkceCodes.CodeVerifier,
-		"code_challenge":         pkceCodes.CodeChallenge,
-		"nonce":                  nonce,
-		"redirect_uri":           redirectURI,
-		"authorization_endpoint": discovery.AuthorizationEndpoint,
-		"token_endpoint":         discovery.TokenEndpoint,
-	}); errRegister != nil {
-		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errRegister)
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": authURL, "state": state})
-}
-
-// RequestDevinToken handles request Devin token.
-func (h *Handler) RequestDevinToken(c *gin.Context) {
-	pkceCodes, errPKCE := cpasdkauth.GenerateDevinPKCE()
-	if errPKCE != nil {
-		log.Errorf("cluster oauth: failed to generate devin PKCE codes: %v", errPKCE)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
-		return
-	}
-	state, errState := generateOAuthState("dvn")
-	if errState != nil {
-		log.Errorf("cluster oauth: failed to generate devin state: %v", errState)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
-		return
-	}
-
-	authSvc := cpasdkauth.NewDevinLogin(h.oauthHTTPClient())
-	redirectURI := devinRedirectURI
-	authURL := authSvc.BuildAuthorizationURL(redirectURI, pkceCodes.CodeChallenge, state)
-	if errRegister := h.registerOAuthSession(c, "devin", state, map[string]any{
-		"code_verifier":  pkceCodes.CodeVerifier,
-		"code_challenge": pkceCodes.CodeChallenge,
-		"redirect_uri":   redirectURI,
-	}); errRegister != nil {
-		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errRegister)
-		return
-	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": authURL, "state": state})
 }
 
@@ -484,11 +325,8 @@ func (h *Handler) handleOAuthCallback(c *gin.Context) {
 	if isPlugin {
 		provider, errProvider = normalizePluginOAuthProvider(providerInput)
 	} else {
-		provider, errProvider = cpasdkapi.NormalizeOAuthProvider(providerInput)
-		// Only browser flows started by Home can complete through this callback.
-		switch provider {
-		case "anthropic", "codex", "antigravity", "xai", "devin":
-		default:
+		provider = cpasdkauth.OAuthSessionProvider(providerInput)
+		if !cpasdkauth.IsBrowserSession(provider) {
 			errProvider = errUnsupportedProvider
 		}
 	}
@@ -566,24 +404,10 @@ func (h *Handler) processOAuthCallback(provider, state, code string) {
 		return
 	}
 
-	var errProcess error
-	switch provider {
-	case "anthropic":
-		errProcess = h.exchangeAnthropicCallback(ctx, state, code, data)
-	case "codex":
-		errProcess = h.exchangeCodexCallback(ctx, code, data)
-	case "antigravity":
-		errProcess = h.exchangeAntigravityCallback(ctx, code, data)
-	case "xai":
-		errProcess = h.exchangeXAICallback(ctx, code, data)
-	case "devin":
-		errProcess = h.exchangeDevinCallback(ctx, code, data)
-	default:
-		errProcess = fmt.Errorf("unsupported provider: %s", provider)
-	}
+	errProcess := h.exchangeBrowserCallback(ctx, provider, state, code, data)
 	if errProcess != nil {
 		_ = h.repo.SetOAuthSessionError(ctx, state, authStatusMessage(provider, errProcess))
-		log.Errorf("cluster oauth: %s callback failed: %v", provider, errProcess)
+		log.WithField("provider", provider).Error("cluster oauth: callback failed")
 		return
 	}
 }
@@ -627,71 +451,25 @@ func (h *Handler) waitForMetaAuthorization(state string, metaAuth *cpasdkauth.Me
 	}
 }
 
-// registerOAuthSession handles a register o auth session.
 func (h *Handler) registerOAuthSession(c *gin.Context, provider, state string, data map[string]any) error {
+	return h.registerOAuthSessionWithLifetime(c, provider, state, data, 0)
+}
+
+func (h *Handler) registerOAuthSessionWithLifetime(c *gin.Context, provider, state string, data map[string]any, lifetime time.Duration) error {
 	ctx, cancel := h.requestContext(c)
 	defer cancel()
 	record, errRecord := cluster.NewOAuthSessionRecord(provider, state, data, time.Now().UTC())
 	if errRecord != nil {
 		return errRecord
 	}
+	if lifetime > 0 && lifetime < cluster.OAuthSessionTTL {
+		record.ExpiresAt = record.CreatedAt.Add(lifetime)
+	}
 	return h.repo.UpsertOAuthSession(ctx, record)
 }
 
-// exchangeAnthropicCallback handles an exchange anthropic callback.
-func (h *Handler) exchangeAnthropicCallback(ctx context.Context, state, code string, data map[string]any) error {
-	if verifier := stringFromAny(data["code_verifier"]); verifier != "" {
-		client := cpasdkauth.NewClaudeGrantClient(h.oauthConfig().ProviderGrantConfig(), "", nil)
-		record, err := cpasdkauth.CompleteClaudeCode(ctx, client, strings.TrimSpace(code), state, &cpasdkauth.ClaudePKCE{CodeVerifier: verifier})
-		return h.storeGrantLogin(ctx, record, err)
-	}
-	return fmt.Errorf("missing PKCE verifier")
-}
-
-// exchangeCodexCallback handles an exchange codex callback.
-func (h *Handler) exchangeCodexCallback(ctx context.Context, code string, data map[string]any) error {
-	if verifier := stringFromAny(data["code_verifier"]); verifier != "" {
-		client := cpasdkauth.NewCodexGrantClient(h.oauthConfig().ProviderGrantConfig(), "", h.oauthHTTPClient())
-		record, err := cpasdkauth.CompleteCodexCode(ctx, client, strings.TrimSpace(code), codexRedirectURI, &cpasdkauth.CodexPKCE{CodeVerifier: verifier})
-		return h.storeGrantLogin(ctx, record, err)
-	}
-	return fmt.Errorf("missing PKCE verifier")
-}
-
-// exchangeAntigravityCallback handles an exchange antigravity callback.
-func (h *Handler) exchangeAntigravityCallback(ctx context.Context, code string, data map[string]any) error {
-	// Validate request inputs before mutating persisted state.
-	redirectURI := stringFromAny(data["redirect_uri"])
-	if redirectURI == "" {
-		redirectURI = fmt.Sprintf("http://localhost:%d/oauth-callback", antigravityCallbackPort)
-	}
-
-	client, cleanup := h.oauthAntigravityHTTPClient()
-	defer cleanup()
-	record, err := cpasdkauth.CompleteAntigravityOAuthWithPKCE(ctx, strings.TrimSpace(code), redirectURI, stringFromAny(data["code_verifier"]), client)
-	return h.storeGrantLogin(ctx, record, err)
-}
-
-// exchangeXAICallback handles an exchange xAI callback.
-func (h *Handler) exchangeXAICallback(ctx context.Context, code string, data map[string]any) error {
-	redirect := firstNonEmptyString(stringFromAny(data["redirect_uri"]), xaiRedirectURI)
-	client := cpasdkauth.NewXAIBrowserLogin(h.oauthConfig().ProviderGrantConfig())
-	record, err := cpasdkauth.CompleteXAIBrowserCode(ctx, client, strings.TrimSpace(code), redirect, stringFromAny(data["code_verifier"]), stringFromAny(data["token_endpoint"]))
-	return h.storeGrantLogin(ctx, record, err)
-}
-
-// exchangeDevinCallback handles a Devin OAuth callback.
-func (h *Handler) exchangeDevinCallback(ctx context.Context, code string, data map[string]any) error {
-	codeVerifier := stringFromAny(data["code_verifier"])
-	if codeVerifier == "" {
-		return fmt.Errorf("missing PKCE verifier")
-	}
-	authSvc := cpasdkauth.NewDevinLogin(h.oauthHTTPClient())
-	token, errExchange := authSvc.ExchangeCodeForToken(ctx, strings.TrimSpace(code), codeVerifier)
-	if errExchange != nil {
-		return errExchange
-	}
-	record, err := authSvc.CreateAuthRecord(ctx, token)
+func (h *Handler) exchangeBrowserCallback(ctx context.Context, provider, state, code string, data map[string]any) error {
+	record, err := cpasdkauth.CompleteBrowserLogin(ctx, h.oauthConfig().ProviderGrantConfig(), provider, state, code, data, nil)
 	return h.storeGrantLogin(ctx, record, err)
 }
 
@@ -704,18 +482,6 @@ func (h *Handler) storeOAuthMetadataWithContext(ctx context.Context, metadata ma
 	raw = append(raw, '\n')
 	_, errStore := h.storeOAuthPayloadWithContext(ctx, raw, originalFilename)
 	return errStore
-}
-
-func generatePKCECodes() (*pkceCodes, error) {
-	verifier, errVerifier := randomURLSafe(96)
-	if errVerifier != nil {
-		return nil, errVerifier
-	}
-	hash := sha256.Sum256([]byte(verifier))
-	return &pkceCodes{
-		CodeVerifier:  verifier,
-		CodeChallenge: base64.RawURLEncoding.EncodeToString(hash[:]),
-	}, nil
 }
 
 // generateOAuthState generates an o auth state.
@@ -825,31 +591,12 @@ func (h *Handler) oauthHTTPClient() *http.Client {
 	return util.SetProxy(&sdkCfg, &http.Client{Timeout: 60 * time.Second})
 }
 
-// oauthAntigravityHTTPClient returns an isolated HTTP/1.1 no-ALPN client for
-// Antigravity OAuth login and onboarding requests, matching native Hub 2.36.0.
-func (h *Handler) oauthAntigravityHTTPClient() (*http.Client, func()) {
-	client := h.oauthHTTPClient()
-	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
-	}
-	return cpasdkauth.AntigravityOAuthClient(client)
-}
-
 // requestContextOrBackground handles a request context or background.
 func requestContextOrBackground(c *gin.Context) context.Context {
 	if c != nil && c.Request != nil && c.Request.Context() != nil {
 		return c.Request.Context()
 	}
 	return context.Background()
-}
-
-func firstNonEmptyString(values ...string) string {
-	for _, value := range values {
-		if trimmed := strings.TrimSpace(value); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
 }
 
 const oauthSessionErrorAttemptTimeout = 5 * time.Second

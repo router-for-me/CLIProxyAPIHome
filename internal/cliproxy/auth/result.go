@@ -624,89 +624,28 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 		auth.NextRetryAfter = auth.Quota.NextRecoverAt
 		return
 	}
-	if len(auth.ModelStates) == 0 {
-		clearAggregatedAvailability(auth)
-		return
-	}
-	allUnavailable := true
-	earliestRetry := time.Time{}
-	hasState := false
+	var models sdk.ModelAvailabilitySummary
 	for _, state := range auth.ModelStates {
 		if state == nil {
 			continue
 		}
-		hasState = true
-		stateUnavailable := false
-		if state.Status == StatusDisabled {
-			stateUnavailable = true
-		} else if state.Unavailable {
-			if state.NextRetryAfter.IsZero() {
-				stateUnavailable = false
-			} else if state.NextRetryAfter.After(now) {
-				stateUnavailable = true
-				if earliestRetry.IsZero() || state.NextRetryAfter.Before(earliestRetry) {
-					earliestRetry = state.NextRetryAfter
-				}
-			} else {
-				state.Unavailable = false
-				state.NextRetryAfter = time.Time{}
-			}
-		}
-		if !stateUnavailable {
-			allUnavailable = false
-		}
+		view := sdk.ModelState{Status: sdk.Status(state.Status), Unavailable: state.Unavailable, NextRetryAfter: state.NextRetryAfter, Quota: sdkQuota(state.Quota)}
+		models.Observe(&view, now)
+		state.Unavailable, state.NextRetryAfter = view.Unavailable, view.NextRetryAfter
 	}
-	if !hasState {
-		clearAggregatedAvailability(auth)
-		return
-	}
-	auth.Unavailable = allUnavailable
-	if allUnavailable {
-		auth.NextRetryAfter = earliestRetry
-	} else {
-		auth.NextRetryAfter = time.Time{}
-	}
-	auth.Quota = aggregateModelQuota(auth.ModelStates)
+	auth.Unavailable, auth.NextRetryAfter = models.Unavailable, models.NextRetryAfter
+	auth.Quota = homeQuota(models.Quota)
 }
 
-// aggregateModelQuota builds the credential-level quota view derived from all
-// model states.
+// aggregateModelQuota reconstructs model quotas without changing retry state.
 func aggregateModelQuota(states map[string]*ModelState) QuotaState {
-	quotaExceeded := false
-	quotaRecover := time.Time{}
-	maxBackoffLevel := 0
+	var models sdk.ModelAvailabilitySummary
 	for _, state := range states {
-		if state == nil || !state.Quota.Exceeded {
-			continue
-		}
-		quotaExceeded = true
-		if quotaRecover.IsZero() || (!state.Quota.NextRecoverAt.IsZero() && state.Quota.NextRecoverAt.Before(quotaRecover)) {
-			quotaRecover = state.Quota.NextRecoverAt
-		}
-		if state.Quota.BackoffLevel > maxBackoffLevel {
-			maxBackoffLevel = state.Quota.BackoffLevel
+		if state != nil {
+			models.ObserveQuota(sdkQuota(state.Quota))
 		}
 	}
-	if !quotaExceeded {
-		return QuotaState{}
-	}
-	return QuotaState{
-		Exceeded:      true,
-		Scope:         quotaScopeModel,
-		Reason:        "quota",
-		NextRecoverAt: quotaRecover,
-		BackoffLevel:  maxBackoffLevel,
-	}
-}
-
-// clearAggregatedAvailability clears an aggregated availability.
-func clearAggregatedAvailability(auth *Auth) {
-	if auth == nil {
-		return
-	}
-	auth.Unavailable = false
-	auth.NextRetryAfter = time.Time{}
-	auth.Quota = QuotaState{}
+	return homeQuota(models.Quota)
 }
 
 // hasModelError reports whether a model error still keeps the credential in

@@ -2,14 +2,14 @@ package cluster
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"io"
 	"net/http"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 	codexauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -18,6 +18,15 @@ import (
 )
 
 func TestCodexRefreshPersistsPlanTypeAndReloadsModels(t *testing.T) {
+	for _, db := range []struct {
+		name string
+		open func(*testing.T) *Repository
+	}{{"SQLite", newRefreshTestRepository}, {"PostgreSQL", newPostgresQuiescenceRepository}} {
+		t.Run(db.name, func(t *testing.T) { testCodexRefreshAndPeerReload(t, db.open(t)) })
+	}
+}
+
+func testCodexRefreshAndPeerReload(t *testing.T, repo *Repository) {
 	// Keep this test serial because Codex uses the default HTTP transport.
 	const authID = "codex-plan-upgrade"
 	ctx := context.Background()
@@ -44,7 +53,6 @@ func TestCodexRefreshPersistsPlanTypeAndReloadsModels(t *testing.T) {
 		}, nil
 	})
 
-	repo := newRefreshTestRepository(t)
 	auth := &coreauth.Auth{
 		ID:         authID,
 		Index:      authID,
@@ -75,6 +83,20 @@ func TestCodexRefreshPersistsPlanTypeAndReloadsModels(t *testing.T) {
 	}
 	if got := len(modelRegistry.GetModelsForClient(authID)); got != len(registry.GetCodexFreeModels()) {
 		t.Fatalf("initial model count = %d, want Free models", got)
+	}
+
+	peer, errPeer := home.NewRuntime(&config.Config{})
+	if errPeer != nil {
+		t.Fatal(errPeer)
+	}
+	t.Cleanup(peer.Stop)
+	peerAdapter := NewRuntimeAdapter(repo, "192.0.2.21")
+	peer.SetClusterAdapter(peerAdapter)
+	if errLoad := peer.ReloadAuths(ctx); errLoad != nil {
+		t.Fatal(errLoad)
+	}
+	if current, ok := peer.CoreManager().GetByID(authID); !ok || current.Attributes["plan_type"] != "free" {
+		t.Fatal("peer missing original plan")
 	}
 
 	lastSeenID, errMaxEventID := repo.MaxEventID(ctx)
@@ -110,16 +132,19 @@ func TestCodexRefreshPersistsPlanTypeAndReloadsModels(t *testing.T) {
 			return nil
 		}
 		processedAuthEvents++
-		if errApplyEvent := adapter.ApplyEvent(eventCtx, event); errApplyEvent != nil {
+		if errApplyEvent := peerAdapter.ApplyEvent(eventCtx, event); errApplyEvent != nil {
 			return errApplyEvent
 		}
-		return runtime.ReloadAuths(eventCtx)
+		return peer.ReloadAuths(eventCtx)
 	})
 	if errPoll := watcher.poll(ctx); errPoll != nil {
 		t.Fatalf("poll auth events: %v", errPoll)
 	}
 	if processedAuthEvents == 0 {
 		t.Fatal("refresh did not publish an auth change event")
+	}
+	if current, ok := peer.CoreManager().GetByID(authID); !ok || current.Attributes["plan_type"] != "plus" {
+		t.Fatal("peer did not apply updated plan")
 	}
 	gotModels := make(map[string]bool)
 	for _, model := range modelRegistry.GetModelsForClient(authID) {

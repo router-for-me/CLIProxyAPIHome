@@ -29,13 +29,6 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-// AntigravityRequestUserAgent returns the Antigravity Hub User-Agent using
-// Home's Hub 2.39.0 floor (cl=1038497264) so OAuth and probe requests stay
-// aligned even when go.mod pins an older SDK release.
-func AntigravityRequestUserAgent(configured string) string {
-	return defaultAntigravityModelUserAgent(configured)
-}
-
 var (
 	// ErrAntigravityAICodeScopeInsufficient indicates the credential cannot mint
 	// a downscoped auth/aicode token due to missing refresh_token, missing scope,
@@ -140,7 +133,6 @@ func nextAntigravityFailure(previous antigravityFailureState, now time.Time, ran
 
 var (
 	antigravityNowFunc                     = time.Now
-	antigravityModelUserAgent              = defaultAntigravityModelUserAgent
 	antigravityCapabilityMu                sync.RWMutex
 	antigravityCapabilityCache             = make(map[string]antigravityCapabilityCacheEntry)
 	antigravityAuthFailureCache            = make(map[string]antigravityFailureState)
@@ -1130,7 +1122,7 @@ func resolveAntigravityModelUserAgent(auth *coreauth.Auth) string {
 			}
 		}
 	}
-	return antigravityModelUserAgent(configured)
+	return sdkgrant.AntigravityRequestUserAgent(configured)
 }
 
 func antigravityProjectID(auth *coreauth.Auth) string {

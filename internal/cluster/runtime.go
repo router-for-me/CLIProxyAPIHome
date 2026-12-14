@@ -852,20 +852,12 @@ func authFromIndex(item AuthIndex) *coreauth.Auth {
 	}
 }
 
-// modelMetadataFromAuth keeps only Home-owned metadata needed for minimal
-// runtime scheduling and model registration.
+// modelMetadataFromAuth adds Home's catalog and probe hints to the SDK scheduling view.
 func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 	if auth == nil {
 		return nil
 	}
-	metadata := make(map[string]any, 4)
-	// Keep inferred kinds available without changing the attributes that
-	// model probes compare with the full credential.
-	if strings.TrimSpace(auth.Attributes[sdk.AttributeAuthKind]) == "" {
-		if kind := auth.AuthKind(); kind != "" {
-			metadata[sdk.AttributeAuthKind] = kind
-		}
-	}
+	metadata := auth.SchedulingMetadata()
 	// Plugin-specific kinds such as setup_token can depend on the file's
 	// explicit metadata even when the plugin supplies its own attribute.
 	if kind, _ := auth.Metadata[sdk.AttributeAuthKind].(string); strings.TrimSpace(kind) != "" && auth.Attributes[sdk.AttributeAuthKind] != "" {
@@ -900,20 +892,6 @@ func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 		if grant := auth.CopilotGrantFingerprint(); grant != "" {
 			metadata[coreauth.CopilotGrantFingerprintKey] = grant
 		}
-	}
-	if requestRetry, ok := auth.RequestRetryOverride(); ok {
-		metadata["request_retry"] = requestRetry
-	}
-	if rules, exists := auth.Metadata["request_scoped_errors"]; exists && rules != nil {
-		metadata["request_scoped_errors"] = cloneMetadataValue(rules)
-	} else if rules, exists := auth.Metadata["request-scoped-errors"]; exists && rules != nil {
-		metadata["request_scoped_errors"] = cloneMetadataValue(rules)
-	}
-	if sdk.AuthWebsocketsEnabled(&sdk.Auth{Attributes: auth.Attributes, Metadata: auth.Metadata}) {
-		metadata["websockets"] = true
-	}
-	if weight, exists := auth.Metadata["weight"]; exists {
-		metadata["weight"] = weight
 	}
 	if len(metadata) == 0 {
 		return nil

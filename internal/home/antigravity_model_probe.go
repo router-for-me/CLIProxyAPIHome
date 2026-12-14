@@ -50,7 +50,6 @@ const (
 	antigravityAICodeDefaultPreprodEndpoint              = "https://preprod-aicode.sandbox.googleapis.com"
 	antigravityOAuthDefaultTokenEndpoint                 = "https://oauth2.googleapis.com/token"
 	antigravityEndpointFingerprintPrefix                 = "sha256:"
-	antigravityHubFallbackVersion                        = agauth.HubFallbackVersion
 	antigravityAICodeScopeCooldown                       = agauth.AICodeScopeCooldown
 	antigravityAICodeTokenRefreshBuffer                  = 5 * time.Minute
 	antigravityAICodeTokenRequestTimeout                 = 30 * time.Second
@@ -62,7 +61,6 @@ const (
 )
 
 var (
-	antigravityHubChangelists        = agauth.HubChangelists
 	antigravityModelDefaultBaseURL   = antigravityModelBaseURLDaily
 	antigravityAICodeTokenEndpoint   = antigravityOAuthDefaultTokenEndpoint
 	antigravityAICodeProdEndpoint    = antigravityAICodeDefaultProdEndpoint

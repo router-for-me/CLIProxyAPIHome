@@ -1,12 +1,12 @@
 package management
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 )
@@ -215,6 +215,8 @@ func respondConcurrencyPolicyError(c *gin.Context, errValue error) {
 	switch {
 	case errors.Is(errValue, cluster.ErrConcurrencyCredentialNotFound):
 		respondError(c, http.StatusNotFound, "not_found", errValue)
+	case errors.Is(errValue, cluster.ErrCredentialVersionConflict):
+		respondError(c, http.StatusConflict, "credential_version_conflict", errValue)
 	case errors.Is(errValue, cluster.ErrConcurrencyPolicyVersionConflict):
 		respondError(c, http.StatusConflict, "concurrency_policy_version_conflict", errValue)
 	case errors.Is(errValue, cluster.ErrConcurrencyInvalidLimit), errors.Is(errValue, cluster.ErrConcurrencyInvalidModel), errors.Is(errValue, cluster.ErrConcurrencyDuplicateModel):

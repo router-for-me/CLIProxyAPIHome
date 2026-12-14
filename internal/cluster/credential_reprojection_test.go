@@ -23,10 +23,11 @@ func TestStoredCredentialOptionsApplyBeforeSelection(t *testing.T) {
 			attrs := map[string]string{"source": "config:codex[fixture]", "api_key": "fixture"}
 			if !enabled {
 				attrs[coreauth.AttributeCodexAlphaSearch], attrs["websockets"] = "true", "true"
+				attrs[sdk.AttributeHTTPToWebsockets] = "true"
 			}
 			a := &coreauth.Auth{ID: t.Name(), Index: t.Name(), Provider: "codex", Attributes: attrs, Metadata: map[string]any{
-				config.HomeCredentialConfigMetadataKey: map[string]any{"alpha-search": enabled, "websockets": enabled},
-				"credential_options":                   map[string]any{"alpha-search": !enabled, "websockets": !enabled},
+				config.HomeCredentialConfigMetadataKey: map[string]any{"alpha-search": enabled, "websockets": enabled, "http-to-websockets": enabled},
+				"credential_options":                   map[string]any{"alpha-search": !enabled, "websockets": !enabled, "http-to-websockets": !enabled},
 			}}
 			record, err := AuthToRecord(a)
 			if err != nil {
@@ -39,7 +40,7 @@ func TestStoredCredentialOptionsApplyBeforeSelection(t *testing.T) {
 			projected := authFromIndex(authIndexFromRecord(record, full))
 			for _, got := range []*coreauth.Auth{full, projected} {
 				view := &sdk.Auth{Provider: got.Provider, Attributes: got.Attributes, Metadata: got.Metadata}
-				if sdk.CredentialPolicyAllows(sdk.CredentialPolicyCodexAlphaSearchV1, view) != enabled || sdk.AuthWebsocketsEnabled(view) != enabled {
+				if sdk.CredentialPolicyAllows(sdk.CredentialPolicyCodexAlphaSearchV1, view) != enabled || sdk.AuthWebsocketsEnabled(view) != enabled || (view.Attributes[sdk.AttributeHTTPToWebsockets] == "true") != enabled {
 					t.Errorf("projection=%t ignored the current SDK options before selection", got.RuntimeProjection)
 				}
 			}

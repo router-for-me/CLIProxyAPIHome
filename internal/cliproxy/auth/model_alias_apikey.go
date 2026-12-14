@@ -25,44 +25,24 @@ func configuredModelAliases(cfg *internalconfig.Config, auth *sdk.Auth) []sdk.Mo
 	if cfg == nil || auth == nil {
 		return nil
 	}
-	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
-	case "gemini":
-		if entry := sdk.ResolveAPIKeyConfig(cfg.GeminiKey, auth); entry != nil {
-			return sdk.ModelAliasEntries(entry.Models)
-		}
-	case "gemini-interactions":
-		if entry := sdk.ResolveAPIKeyConfig(cfg.InteractionsKey, auth); entry != nil {
-			return sdk.ModelAliasEntries(entry.Models)
-		}
-	case "claude":
-		if entry := sdk.ResolveAPIKeyConfig(cfg.ClaudeKey, auth); entry != nil {
-			return sdk.ModelAliasEntries(entry.Models)
-		}
-	case "codex":
-		if entry := sdk.ResolveAPIKeyConfig(cfg.CodexKey, auth); entry != nil {
-			return sdk.ModelAliasEntries(entry.Models)
-		}
-	case "xai":
-		if entry := sdk.ResolveAPIKeyConfig(cfg.XAIKey, auth); entry != nil {
-			return sdk.ModelAliasEntries(entry.Models)
-		}
-	case "meta":
-		if entry := sdk.ResolveAPIKeyConfig(cfg.MetaKey, auth); entry != nil {
-			return sdk.ModelAliasEntries(entry.Models)
-		}
-	case "vertex":
-		if entry := sdk.ResolveAPIKeyConfig(cfg.VertexCompatAPIKey, auth); entry != nil {
-			return sdk.ModelAliasEntries(entry.Models)
-		}
-	default:
-		compatName := strings.TrimSpace(auth.Attributes["compat_name"])
-		if compatName != "" || strings.EqualFold(strings.TrimSpace(auth.Provider), "openai-compatibility") {
-			if entry := sdk.ResolveOpenAICompatConfig(cfg.OpenAICompatibility, auth, auth.Attributes["provider_key"], compatName); entry != nil {
+	gemini := func(k *internalconfig.GeminiKey) []internalconfig.GeminiModel { return k.Models }
+	codex := func(k *internalconfig.CodexKey) []internalconfig.CodexModel { return k.Models }
+	sources := sdk.ModelAliasSources{
+		Gemini:       sdk.KeyModelSource(cfg.GeminiKey, gemini),
+		Interactions: sdk.KeyModelSource(cfg.InteractionsKey, gemini),
+		Claude:       sdk.KeyModelSource(cfg.ClaudeKey, func(k *internalconfig.ClaudeKey) []internalconfig.ClaudeModel { return k.Models }),
+		Codex:        sdk.KeyModelSource(cfg.CodexKey, codex),
+		XAI:          sdk.KeyModelSource(cfg.XAIKey, codex),
+		Meta:         sdk.KeyModelSource(cfg.MetaKey, codex),
+		Vertex:       sdk.KeyModelSource(cfg.VertexCompatAPIKey, func(k *internalconfig.VertexCompatKey) []internalconfig.VertexCompatModel { return k.Models }),
+		Compatibility: func(a *sdk.Auth, key, name string) []sdk.ModelAliasEntry {
+			if entry := sdk.ResolveOpenAICompatConfig(cfg.OpenAICompatibility, a, key, name); entry != nil {
 				return sdk.ModelAliasEntries(entry.Models)
 			}
-		}
+			return nil
+		},
 	}
-	return nil
+	return sources.ForAuth(auth)
 }
 
 // ResolveExecutionModel returns the dispatch target or an empty string when a

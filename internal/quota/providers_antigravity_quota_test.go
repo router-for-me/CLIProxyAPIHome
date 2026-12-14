@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -256,7 +257,7 @@ func TestProbeAntigravityUsesRequestUserAgent(t *testing.T) {
 		{
 			name: "default hub user agent",
 			auth: &coreauth.Auth{Provider: "antigravity", Metadata: map[string]any{"access_token": "ag-secret", "project_id": "project-123"}},
-			want: antigravityauth.RequestUserAgent(""),
+			want: sdkgrant.AntigravityRequestUserAgent(""),
 		},
 		{
 			name: "configured metadata user agent",
@@ -4519,16 +4520,12 @@ func TestAntigravityReviewFindingsQuotaRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("Finding 11 & 12: trailing DNS dot X-Goog-User-Project and Hub 2.39.0 CL 1038497264 default UA", func(t *testing.T) {
+	t.Run("trailing DNS dot X-Goog-User-Project", func(t *testing.T) {
 		if !shouldOmitAntigravityUserProjectHeader("", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
 			t.Fatal("consumer must omit X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
 		}
 		if shouldOmitAntigravityUserProjectHeader("business_licensed_enterprise", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
 			t.Fatal("enterprise must keep X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
-		}
-		ua := antigravityauth.RequestUserAgent("")
-		if !strings.Contains(ua, "antigravity/hub/2.39.0") || !strings.Contains(ua, "cl=1038497264") {
-			t.Fatalf("default UA = %q, want Hub 2.39.0 + cl=1038497264", ua)
 		}
 	})
 }

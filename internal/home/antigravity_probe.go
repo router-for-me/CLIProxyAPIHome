@@ -1,11 +1,6 @@
-//go:build cpadev
-
 package home
 
-import (
-	cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
-	agauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
-)
+import cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 
 const (
 	antigravityModelBaseURLDaily     = cpasdkauth.AntigravityModelBaseURLDaily
@@ -50,8 +45,4 @@ func parsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 
 func normalizeAntigravityFetchedModelID(modelID string) string {
 	return cpasdkauth.NormalizeAntigravityModelID(modelID)
-}
-
-func defaultAntigravityModelUserAgent(configured string) string {
-	return agauth.RequestUserAgent(configured)
 }

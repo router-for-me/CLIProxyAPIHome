@@ -3,8 +3,6 @@ package management
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -97,16 +97,17 @@ func TestOAuthAuthorizationURLMatchesStoredSession(t *testing.T) {
 	handler := NewHandler(repo, nil, "127.0.0.1", 0)
 	for _, tc := range []struct {
 		provider string
-		request  gin.HandlerFunc
+		name     string
 	}{
-		{"anthropic", handler.RequestAnthropicToken},
-		{"codex", handler.RequestCodexToken},
+		{"anthropic", "claude"},
+		{"codex", "codex"},
+		{"devin", "devin"},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
 			engine := gin.New()
-			engine.GET("/auth-url", tc.request)
+			engine.GET("/auth-url", handler.StartOAuthV8)
 			resp := httptest.NewRecorder()
-			engine.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/auth-url", nil))
+			engine.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/auth-url?provider="+tc.name, nil))
 			var payload struct{ URL, State string }
 			if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &payload) != nil || payload.State == "" {
 				t.Fatalf("expected an authorization URL and state, got HTTP %d", resp.Code)
@@ -140,10 +141,10 @@ func TestRequestAntigravityTokenUsesPKCES256AndAllSixScopes(t *testing.T) {
 	repo := cluster.NewRepository(db)
 	handler := NewHandler(repo, nil, "127.0.0.1", 0)
 	engine := gin.New()
-	engine.GET("/antigravity-auth-url", handler.RequestAntigravityToken)
+	engine.GET("/antigravity-auth-url", handler.StartOAuthV8)
 
 	resp := httptest.NewRecorder()
-	engine.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/antigravity-auth-url", nil))
+	engine.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/antigravity-auth-url?provider=antigravity", nil))
 	if resp.Code != http.StatusOK {
 		t.Fatalf("GET /antigravity-auth-url status = %d, body = %s", resp.Code, resp.Body.String())
 	}
@@ -251,11 +252,11 @@ func TestRequestAntigravityTokenUsesPKCES256AndAllSixScopes(t *testing.T) {
 		}
 	})
 
-	if errExchange := handler.exchangeAntigravityCallback(context.Background(), "auth-code-123", sessionData); errExchange != nil {
-		t.Fatalf("exchangeAntigravityCallback() error = %v", errExchange)
+	if errExchange := handler.exchangeBrowserCallback(context.Background(), "antigravity", payload.State, "auth-code-123", sessionData); errExchange != nil {
+		t.Fatalf("exchangeBrowserCallback() error = %v", errExchange)
 	}
 	if gotVerifier != verifier {
-		t.Fatalf("token exchange code_verifier = %q, want %q", gotVerifier, verifier)
+		t.Fatal("token exchange used a different PKCE verifier")
 	}
 }
 
@@ -266,20 +267,25 @@ func TestAntigravityCallbackRejectsUnverifiedIdentity(t *testing.T) {
 	h := NewHandler(repo, nil, "127.0.0.1", 0)
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
+	checkedIdentity := false
 	http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
 		body := ""
 		switch req.URL.Host {
 		case "oauth2.googleapis.com":
 			body = `{"access_token":"login-access","refresh_token":"login-grant","expires_in":3600}`
 		case "www.googleapis.com":
+			checkedIdentity = true
 			body = `{"email":"unverified@example.com","id":"1234567","verified_email":false}`
 		default:
 			t.Fatalf("unexpected stage after denied identity: %s", req.URL.Path)
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	})
-	if err := h.exchangeAntigravityCallback(t.Context(), "code", map[string]any{"code_verifier": "verifier"}); err == nil {
+	if err := h.exchangeBrowserCallback(t.Context(), "antigravity", "fixture-state", "code", map[string]any{"code_verifier": "verifier"}); err == nil {
 		t.Fatal("stored an unverified login")
+	}
+	if !checkedIdentity {
+		t.Fatal("authorization failed before the identity lookup")
 	}
 	var count int64
 	if err := db.Model(&cluster.AuthRecord{}).Count(&count).Error; err != nil || count != 0 {

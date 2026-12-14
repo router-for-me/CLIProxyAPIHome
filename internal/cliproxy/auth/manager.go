@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -17,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -1560,21 +1560,7 @@ func isDispatchRetryRoundCooldown(auth *Auth, model string, now time.Time) bool 
 	if state == nil || !state.Unavailable || state.NextRetryAfter.IsZero() || !state.NextRetryAfter.After(now) {
 		return false
 	}
-	if state.LastError == nil {
-		return state.Quota.Exceeded
-	}
-	switch statusCodeFromResult(state.LastError) {
-	case http.StatusForbidden,
-		http.StatusRequestTimeout,
-		http.StatusTooManyRequests,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
-		return true
-	default:
-		return false
-	}
+	return sdk.CredentialRetryRoundStateEligible(sdkError(state.LastError), state.Quota.Exceeded)
 }
 
 func classifyDispatchAvailability(auth *Auth, blockedModel string, blocked bool, reason blockReason, next time.Time, now time.Time) (bool, blockReason, time.Time) {

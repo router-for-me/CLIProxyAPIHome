@@ -59,6 +59,12 @@ func (a *Auth) AllowsConfigLookup() bool {
 	return source == sdk.AuthSourceConfig || (source == "" && !hasPluginAuthProvenance(a))
 }
 
+// CanExposeConfigKey excludes plugin-owned keys from exports and usage
+// responses even when a legacy config source allows model lookup.
+func (a *Auth) CanExposeConfigKey() bool {
+	return a.AllowsConfigLookup() && !hasPluginAuthProvenance(a)
+}
+
 // ReconcileLegacyFileAuthKind repairs native file rows that older Home
 // versions stamped as OAuth even when the file declared a static key.
 func ReconcileLegacyFileAuthKind(a *Auth) bool {
@@ -123,4 +129,9 @@ func credentialPolicyFromOptions(opts Options) string {
 
 func credentialPolicyAllows(policy string, auth *Auth) bool {
 	return sdk.CredentialPolicyAllows(policy, auth.policyCredential())
+}
+
+// SchedulingMetadata keeps the SDK projection independent from the stored grant.
+func (a *Auth) SchedulingMetadata() map[string]any {
+	return a.policyCredential().SchedulingMetadata()
 }

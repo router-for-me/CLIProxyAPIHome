@@ -2,15 +2,14 @@ package synthesizer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 
-	"github.com/MoeForge/moego/json"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -53,13 +52,9 @@ func (s *FileSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth, e
 		if errRead != nil || len(data) == 0 {
 			continue
 		}
-		auths, errSynthesize := synthesizeFileAuths(ctx, full, data)
+		auths, errSynthesize := synthesizeFileAuths(ctx, full, data, false)
 		if errSynthesize != nil {
-			if len(auths) == 0 {
-				log.WithError(errSynthesize).Warnf("skipping auth file %s", name)
-				continue
-			}
-			log.WithError(errSynthesize).Warnf("ignoring invalid excluded models in auth file %s", name)
+			log.WithError(errSynthesize).Warnf("invalid metadata in auth file %s", name)
 		}
 		if len(auths) == 0 {
 			continue
@@ -69,27 +64,27 @@ func (s *FileSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth, e
 	return out, nil
 }
 
-// SynthesizeAuthFile generates Auth entries for one auth JSON file payload.
-// Unsupported payloads yield no auths and a nil error; a recognized credential
-// with an invalid excluded_models field returns the auths built with the valid
-// rules together with an error naming the file.
+// SynthesizeAuthFile validates a credential before upload or import. Invalid
+// aliases reject the payload. Invalid exclusions return the usable credentials
+// with an error so local imports can retain the valid rules.
 func SynthesizeAuthFile(ctx *SynthesisContext, fullPath string, data []byte) ([]*coreauth.Auth, error) {
-	return synthesizeFileAuths(ctx, fullPath, data)
+	return synthesizeFileAuths(ctx, fullPath, data, true)
 }
 
-// synthesizeFileAuths handles a synthesize file auths.
-func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([]*coreauth.Auth, error) {
+func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte, strict bool) ([]*coreauth.Auth, error) {
 	if ctx == nil || len(data) == 0 {
 		return nil, nil
 	}
 	now := ctx.Now
-	var metadata map[string]any
-	if errUnmarshal := json.Unmarshal(data, &metadata); errUnmarshal != nil {
+	metadata, perAccountExcluded, errMetadata := sdkauth.DecodeOAuthFileMetadata(data, strict)
+	if metadata == nil && !strict {
 		return nil, nil
 	}
-	sdk.NormalizeCredentialMetadata(metadata)
-	if errWeight := sdk.ValidateAuthWeight(&sdk.Auth{Metadata: metadata}); errWeight != nil {
-		return nil, fmt.Errorf("invalid weight in %s: %w", filepath.Base(fullPath), errWeight)
+	if errMetadata != nil {
+		errMetadata = fmt.Errorf("auth file %s: %w", fullPath, errMetadata)
+		if !errors.Is(errMetadata, sdkauth.ErrInvalidOAuthExclusions) {
+			return nil, errMetadata
+		}
 	}
 	provider, pluginRequired := sdkauth.OAuthFileProvider(metadata)
 	if ctx.PluginAuthParser != nil {
@@ -110,10 +105,6 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 			if ctx.ClusterMode && len(auths) > 1 {
 				return nil, fmt.Errorf("multi-credential plugin auth file %s is not supported in cluster mode (%d credentials)", filepath.Base(fullPath), len(auths))
 			}
-			perAccountExcluded, errExcluded := ExtractExcludedModelsFromMetadata(metadata)
-			if errExcluded != nil {
-				errExcluded = fmt.Errorf("auth file %s: %w", fullPath, errExcluded)
-			}
 			for _, auth := range auths {
 				auth.CreatedAt = now
 				auth.UpdatedAt = now
@@ -125,9 +116,6 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 				auth.Attributes["path"] = fullPath
 				auth.Attributes["source"] = fullPath
 				auth.Attributes[coreauth.AttributePluginAuth] = "true"
-				if errMetadata := auth.ApplyOAuthFileMetadata(metadata, true); errMetadata != nil {
-					return nil, fmt.Errorf("invalid plugin auth metadata in %s: %w", filepath.Base(fullPath), errMetadata)
-				}
 				if len(auths) == 1 {
 					// A cluster row must round-trip fields the plugin did not consume.
 					if auth.Metadata == nil {
@@ -139,10 +127,13 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 						}
 					}
 				}
+				if errApply := auth.ApplyOAuthFileMetadata(metadata, true); errApply != nil {
+					return nil, fmt.Errorf("invalid plugin auth metadata in %s: %w", filepath.Base(fullPath), errApply)
+				}
 				ApplyAuthExcludedModelsMeta(auth, perAccountExcluded, resolveSynthesizedFileAuthKind(auth))
 				applyClusterUUID(ctx, auth)
 			}
-			return auths, errExcluded
+			return auths, errMetadata
 		}
 	}
 	if provider == "" || pluginRequired {
@@ -177,12 +168,6 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		id = strings.ToLower(id)
 	}
 
-	// Read per-account excluded models from the OAuth JSON file.
-	perAccountExcluded, errExcluded := ExtractExcludedModelsFromMetadata(metadata)
-	if errExcluded != nil {
-		errExcluded = fmt.Errorf("auth file %s: %w", fullPath, errExcluded)
-	}
-
 	a := &coreauth.Auth{
 		ID:       id,
 		Provider: provider,
@@ -196,23 +181,12 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if errMetadata := a.ApplyOAuthFileMetadata(metadata, false); errMetadata != nil {
-		return nil, fmt.Errorf("invalid auth metadata in %s: %w", filepath.Base(fullPath), errMetadata)
-	}
-	// Read using_api from auth file.
-	if rawUsingAPI, ok := metadata["using_api"]; ok {
-		switch v := rawUsingAPI.(type) {
-		case bool:
-			a.Attributes["using_api"] = strconv.FormatBool(v)
-		case string:
-			if parsed, errParse := strconv.ParseBool(strings.TrimSpace(v)); errParse == nil {
-				a.Attributes["using_api"] = strconv.FormatBool(parsed)
-			}
-		}
+	if errApply := a.ApplyOAuthFileMetadata(metadata, false); errApply != nil {
+		return nil, fmt.Errorf("invalid auth metadata in %s: %w", filepath.Base(fullPath), errApply)
 	}
 	ApplyAuthExcludedModelsMeta(a, perAccountExcluded, resolveSynthesizedFileAuthKind(a))
 	applyClusterUUID(ctx, a)
-	return []*coreauth.Auth{a}, errExcluded
+	return []*coreauth.Auth{a}, errMetadata
 }
 
 func resolveSynthesizedFileAuthKind(auth *coreauth.Auth) string {

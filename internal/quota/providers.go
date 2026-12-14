@@ -80,7 +80,7 @@ func (c *Collector) probeAntigravity(ctx context.Context, auth *coreauth.Auth) (
 	if configuredUserAgent == "" {
 		configuredUserAgent = quotaMetadataString(auth.Metadata, "user_agent")
 	}
-	userAgent := antigravityauth.RequestUserAgent(configuredUserAgent)
+	userAgent := sdkgrant.AntigravityRequestUserAgent(configuredUserAgent)
 
 	switch mode := c.antigravityAICodeEndpointMode(); mode {
 	case "v1alpha":

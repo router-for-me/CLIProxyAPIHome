@@ -63,3 +63,29 @@ func TestCredentialFeedbackProjectionRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+// Exercise the complete client/server error range so changes to the SDK's
+// retry status set are detected without maintaining a second copy here.
+func TestCredentialSDKRetryRoundStatus(t *testing.T) {
+	now := time.Unix(100, 0)
+	state := &ModelState{Unavailable: true, NextRetryAfter: now.Add(time.Minute)}
+	a := &Auth{ModelStates: map[string]*ModelState{"model": state}}
+	var eligible []int
+	for status := 400; status < 600; status++ {
+		state.LastError = &Error{HTTPStatus: status}
+		want := sdk.CredentialRetryRoundStateEligible(&sdk.Error{HTTPStatus: status}, false)
+		got := isDispatchRetryRoundCooldown(a, "model", now)
+		if got != want {
+			t.Errorf("HTTP %d: Home eligibility %t, SDK %t", status, got, want)
+		}
+		if got {
+			eligible = append(eligible, status)
+		}
+	}
+	t.Logf("retryable HTTP statuses %v", eligible)
+	state.LastError = nil
+	state.Quota.Exceeded = true
+	if !isDispatchRetryRoundCooldown(a, "model", now) || isDispatchRetryRoundCooldown(a, "model", state.NextRetryAfter) {
+		t.Fatal("quota-only retry must stop at the cooldown boundary")
+	}
+}

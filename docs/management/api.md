@@ -2106,6 +2106,7 @@ Credits remain local to each Home process and reset on restart, selector replace
 | Field | Provider | Meaning |
 | --- | --- | --- |
 | `disable-codex-cloaking` | Codex | Optional boolean controlling Codex identity headers for this API-key credential. |
+| `http-to-websockets` | Codex | Sends HTTP requests over an upstream WebSocket. Disabled by default. |
 | `websockets` | Codex, xAI | Enables Responses WebSocket transport. |
 | `alpha-search` | Codex | Allows `/v1/alpha/search` through the configured upstream `/alpha/search`. |
 | `cloak` | Claude | Object with `mode`, `strict-mode`, `sensitive-words`, `sensitive-words-replace`, `sensitive-patterns-replace`, and `cache-user-id`. |
@@ -2230,6 +2231,7 @@ the current value without downloading the credential JSON:
 | `priority` | integer | Credential selection priority; omitted when unset. |
 | `note` | string | Operator note; omitted when empty. |
 | `websockets` | boolean | Effective runtime websocket flag. |
+| `http_to_websockets` | boolean | When set, indicates whether Codex can send HTTP requests over an upstream WebSocket. |
 | `disable-cooling` | boolean | Optional credential cooling override. `true` disables cooling, `false` explicitly enables it, and the field is omitted when unset so the credential inherits the global setting. |
 | `request-retry` | integer | Optional credential override for additional retry rounds. `0` disables additional rounds, and the field is omitted when unset so the credential inherits the global setting. |
 
@@ -2385,6 +2387,10 @@ Multipart input:
 
 Raw JSON input: the request body is the credential JSON payload. `name` is not required; Home derives or allocates a UUID-backed filename.
 
+If a new OAuth upload includes `weight`, use a JSON integer. Fractions, quoted numbers and values above the CPA SDK limit return `400` before the credential is stored. Existing credentials with valid integer strings remain readable.
+
+An OAuth credential can define `model_aliases` (legacy key `model-aliases`) as an array of objects or `null`. For example, `[{"name":"upstream","alias":"public","force-mapping":true}]` maps requests for `public` to `upstream`. Use JSON booleans for `fork`, `force-mapping` and `openapi`. An invalid array or an entry that cannot be decoded returns `400` before Home stores that credential.
+
 Example responses:
 
 ```json
@@ -2496,6 +2502,9 @@ Editable fields:
 | `proxy-url` | string | Alias for `proxy_url`. |
 | `headers` | object string to string | Extra upstream headers. Empty string deletes a single header. |
 | `priority` | integer or numeric string | Credential selection priority. |
+| `weight` | integer or `null` | The CPA SDK sets the maximum, currently 1,000,000. Non-positive values exclude the credential from weighted round robin. Use `null` to restore the default weight of 1. Invalid input returns `400` and leaves all fields and concurrency policies unchanged. |
+| `plan_type`, `id_token` | string or `null` | An explicit Codex plan takes precedence. Clearing `plan_type` falls back to the ID token. Updating either field rebuilds the plan used for model selection. |
+| `http_to_websockets`, `http-to-websockets` | boolean | Allows Codex to send downstream HTTP requests over an upstream WebSocket. |
 | `note` | string | Operator note; empty value clears it. |
 | `websockets` | boolean or string bool | Runtime websocket flag for supported auths. |
 | `disabled` | boolean or string bool | Updates auth disabled state and status. |
@@ -2503,6 +2512,7 @@ Editable fields:
 | `request-retry` | integer or `null` | Additional credential retry-round override. `0` disables additional rounds; `null` or a negative value inherits the global setting. Both `request-retry` and `request_retry` are accepted; when both appear together, `request_retry` takes precedence. |
 | `auth_kind` | string or `null` | Explicit credential kind for file-backed credentials (`apikey` / `api_key` / `api-key`, `oauth` / `oauth2`, or `null` to clear). Updating or clearing `auth_kind` synchronizes the runtime `auth_kind` attribute. For Codex credentials, `use_siwc: true` always takes precedence as `oauth`. |
 | `excluded_models`, `excluded-models` | string array or `null` | Per-credential model exclusion patterns. A non-empty list takes priority over the global OAuth exclusions for this credential (it is not merged with them). `[]` or `null` clears the per-credential list so the credential inherits the current global OAuth exclusions. When both names are provided, `excluded_models` takes precedence. Invalid types, non-string array elements, and nested paths under this field return `400` without applying any changes. |
+| `model_aliases`, `model-aliases` | object array or `null` | Replaces the credential's aliases and updates dispatch immediately. `[]` or `null` clears the override. Aliases in `models`, plugin defaults and global rules can still apply. `model_aliases` takes precedence when both keys are present. Invalid entries or nested paths return `400` without applying the patch. |
 | any other nested path | any valid JSON | Sets arbitrary metadata paths such as `token.access_token`. |
 
 Example response:
@@ -2551,6 +2561,7 @@ Creates a provider login URL or device-flow session. Required query `provider` i
 | --- | --- |
 | `claude` | Anthropic OAuth. The start endpoint uses `claude`, not the old `anthropic-auth-url` spelling. |
 | `codex` | Codex OAuth. |
+| `google-ultra` | Google AI Ultra authorization code flow with PKCE. Set `client-id`, `client-secret` and `client-version` under `oauth.providers.google-ultra`. Missing or invalid settings return `400` and disable the default catalog. The response includes the session lifetime in seconds as `expires_in`. |
 | `antigravity` | Antigravity OAuth. |
 | `kimi` | Kimi device flow using the default Kimi domain. |
 | `kimi-ai` | Device flow using `kimi.ai`; credentials retain the `kimi-ai` provider/domain. |
@@ -2559,6 +2570,8 @@ Creates a provider login URL or device-flow session. Required query `provider` i
 | `meta` | Meta device flow. |
 | `copilot` | GitHub Copilot device flow. |
 | Plugin `oauth_provider` | Login handled by a registered Home-loaded plugin. |
+
+Home keeps the Google AI Ultra client secret, refresh token and private DPoP key. Use CPA nodes that support execution with just the client version and access token.
 
 Common response:
 
@@ -2630,7 +2643,7 @@ This v8 endpoint does not require a management key. It validates the pending DB-
 | `state` | yes | Pending OAuth state; POST may extract it from `redirect_url`. |
 | `code` | conditionally | Authorization code unless an error is supplied. |
 | `error` | conditionally | Provider error when code is absent. GET also accepts `error_description` as a fallback. |
-| `provider` | no | Defaults to the provider stored with the state. Built-in callback aliases include `anthropic`/`claude`, `codex`/`openai`, `antigravity`/`anti-gravity`, `xai`/`x-ai`/`grok`, and `devin`. Plugin sessions use their `oauth_provider`. |
+| `provider` | no | Defaults to the provider stored with the state. Built-in callback aliases include `anthropic`/`claude`, `codex`/`openai`, `antigravity`/`anti-gravity`, `xai`/`x-ai`/`x.ai`/`grok`, `devin`/`cognition`, and `google-ultra`/`google_ultra`/`google-ai-ultra`. Plugin sessions use their `oauth_provider`. |
 | `redirect_url` | no; POST only | Full callback URL used to fill missing state, code, or error. |
 
 Kimi, Kimi AI, Meta, and Copilot use device flow and are not completed by this callback. A provider inconsistent with the state is rejected. Success returns `200 {"status":"ok"}` to acknowledge acceptance; it does not prove token exchange is complete. Built-in code exchange runs in the background. Plugin callbacks save callback metadata, and `/oauth/status` polls the plugin and persists successful credentials.
@@ -2938,6 +2951,7 @@ The Management capability `credential_concurrency_limits_v2` declares policy and
 | A supplied limit or model is invalid, or canonical model keys collide | `400` | `invalid_concurrency_policy` | The validation detail, such as `invalid credential concurrency limit`, `invalid credential concurrency model`, or `duplicate credential concurrency model: <model>`. |
 | Credential does not exist | `404` | `not_found` | `credential concurrency policy credential not found` |
 | Submitted `version` is stale | `409` | `concurrency_policy_version_conflict` | `credential concurrency policy version conflict` |
+| A credential changed while `PATCH /credentials/fields` was in progress. Read the current credential before retrying. | `409` | `credential_version_conflict` | `credential version conflict` |
 | Activating a policy is blocked by a legacy CPA, a capability-missing Home, or multiple active Homes on SQLite | `500` | `concurrency_policy_write_failed` | Respectively `legacy CPA membership is active`, `active Home lacks credential concurrency limiter capability`, or `active concurrency limits require a single SQLite Home`. |
 | Policy list/read-after-patch cannot be loaded | `500` | `concurrency_policy_load_failed` | Database error detail. |
 | Authoritative limiter state cannot be loaded | `500` | `concurrency_state_load_failed` | Database error detail. |

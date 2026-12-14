@@ -3,7 +3,7 @@ package cluster
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/util"
@@ -623,12 +625,6 @@ func collectImportAuthFiles(cfg *appconfig.Config, authDir string, now time.Time
 		if errUUID != nil {
 			return errUUID
 		}
-		if changed {
-			if errWriteFile := os.WriteFile(fullPath, updatedPayload, 0o600); errWriteFile != nil {
-				return errWriteFile
-			}
-		}
-
 		currentFileUUID := fileUUID
 		sctx := &synthesizer.SynthesisContext{
 			Config:           cfg,
@@ -644,12 +640,17 @@ func collectImportAuthFiles(cfg *appconfig.Config, authDir string, now time.Time
 		}
 
 		auths, errSynthesize := synthesizer.SynthesizeAuthFile(sctx, fullPath, updatedPayload)
+		if errSynthesize != nil && (len(auths) == 0 || !errors.Is(errSynthesize, grants.ErrInvalidOAuthExclusions)) {
+			return fmt.Errorf("import auth file %s: %w", entry.Name(), errSynthesize)
+		}
 		if errSynthesize != nil {
-			if len(auths) == 0 {
-				return fmt.Errorf("import auth file %s: %w", entry.Name(), errSynthesize)
+			// Keep valid exclusions from older credentials. Other validation failures abort the import.
+			log.WithError(errSynthesize).Warnf("invalid credential metadata in auth file %s", entry.Name())
+		}
+		if changed {
+			if errWriteFile := os.WriteFile(fullPath, updatedPayload, 0o600); errWriteFile != nil {
+				return errWriteFile
 			}
-			// Imported files are existing credentials: keep them with only their valid exclusion rules.
-			log.WithError(errSynthesize).Warnf("ignoring invalid excluded models in auth file %s", entry.Name())
 		}
 		if len(auths) == 0 {
 			stats.Skipped++

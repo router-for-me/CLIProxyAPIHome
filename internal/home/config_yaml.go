@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
 	"gopkg.in/yaml.v3"
 
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -121,18 +122,9 @@ func (r *Runtime) PublishConfigYAML(payload []byte) {
 var downstreamExcludedConfigKeys = []string{
 	"remote-management",
 	"user-email",
-	"api-keys",
 	"auth-dir",
 	"allow-host",
 	"tls",
-	"gemini-api-key",
-	"interactions-api-key",
-	"codex-api-key",
-	"xai-api-key",
-	"meta-api-key",
-	"claude-api-key",
-	"openai-compatibility",
-	"vertex-api-key",
 	"oauth-model-alias",
 	"home-copilot-decisions",
 }
@@ -174,6 +166,7 @@ func sanitizeConfigYAMLForDownstream(payload []byte, continuity ...bool) ([]byte
 			}
 		}
 	}
+	credentials.StripCredentialConfig(normalized)
 	for _, key := range downstreamExcludedConfigKeys {
 		delete(normalized, key)
 	}

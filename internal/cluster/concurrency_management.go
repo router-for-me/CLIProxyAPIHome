@@ -11,6 +11,10 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// ErrCredentialVersionConflict prevents a stale management edit from replacing
+// a grant refreshed or edited by another Home after the initial read.
+var ErrCredentialVersionConflict = errors.New("credential version conflict")
+
 // AuthConcurrencyPatchRequest combines an optional auth update with a presence-aware limiter policy update.
 type AuthConcurrencyPatchRequest struct {
 	CredentialID          string
@@ -69,6 +73,9 @@ func (r *Repository) patchAuthTx(ctx context.Context, tx *gorm.DB, credentialID 
 	}
 	if errExisting != nil {
 		return errExisting
+	}
+	if auth.StateVersion > 0 && auth.StateVersion != existing.Version {
+		return ErrCredentialVersionConflict
 	}
 	sameJSON, errEqual := semanticJSONEqual([]byte(existing.AuthJSON), []byte(record.AuthJSON))
 	if errEqual != nil {

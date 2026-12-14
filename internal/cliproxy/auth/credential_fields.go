@@ -3,6 +3,7 @@ package auth
 import (
 	"maps"
 	"strings"
+	"time"
 
 	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -16,6 +17,9 @@ func (a *Auth) ApplyOAuthFileMetadata(metadata map[string]any, plugin bool) erro
 	}
 	view := a.policyCredential()
 	if plugin {
+		if view.Attributes == nil {
+			view.Attributes = make(map[string]string)
+		}
 		sdk.InheritFileAuthKind(view, metadata)
 		// Plugin routing overrides are authoritative for each parsed account.
 		metadata = maps.Clone(metadata)
@@ -31,9 +35,7 @@ func (a *Auth) ApplyOAuthFileMetadata(metadata map[string]any, plugin bool) erro
 	if err := grants.ApplyOAuthFileMetadata(view, metadata, plugin); err != nil {
 		return err
 	}
-	a.Attributes, a.Metadata = view.Attributes, view.Metadata
-	a.Prefix, a.ProxyURL = view.Prefix, view.ProxyURL
-	a.Disabled, a.Status = view.Disabled, Status(view.Status)
+	a.applyCredentialChanges(view)
 	return nil
 }
 
@@ -45,4 +47,37 @@ func ApplyCustomHeadersFromMetadata(auth *Auth) {
 	view := auth.policyCredential()
 	sdk.ApplyCustomHeadersFromMetadata(view)
 	auth.Attributes = view.Attributes
+}
+
+// ApplyCredentialFieldPatch keeps Home's row identity and scheduling state while
+// applying the same validated metadata changes as a standalone CPA credential.
+func (a *Auth) ApplyCredentialFieldPatch(patch *grants.CredentialFieldPatch) {
+	view := a.policyCredential()
+	patch.Apply(view)
+	a.applyCredentialChanges(view)
+}
+
+func (a *Auth) SetCredentialDisabled(disabled bool) {
+	view := a.policyCredential()
+	grants.SetCredentialDisabled(view, disabled)
+	a.applyCredentialChanges(view)
+}
+
+func (a *Auth) applyCredentialChanges(view *sdk.Auth) {
+	if a == nil || view == nil {
+		return
+	}
+	a.Attributes, a.Metadata = view.Attributes, view.Metadata
+	a.Prefix, a.ProxyURL = view.Prefix, view.ProxyURL
+	a.Disabled, a.Status, a.StatusMessage = view.Disabled, Status(view.Status), view.StatusMessage
+	a.Unavailable = view.Unavailable
+	if view.LastError == nil {
+		a.LastError = nil
+	}
+	ClearAPIKeyRefreshBlock(a, time.Time{})
+}
+
+// CredentialFields returns the SDK's public management fields for this row.
+func (a *Auth) CredentialFields() grants.CredentialFields {
+	return grants.ReadCredentialFields(a.policyCredential())
 }

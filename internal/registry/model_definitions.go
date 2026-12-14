@@ -5,6 +5,8 @@ package registry
 import (
 	"sort"
 	"strings"
+
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 )
 
 const (
@@ -374,8 +376,30 @@ func staticModelDefinitionsByChannel(channel string) ([]*ModelInfo, string) {
 	case "meta", "muse":
 		return data.Meta, "meta"
 	default:
-		return nil, ""
+		return SDKDefaultOAuthModels(channel), channel
 	}
+}
+
+// SDKDefaultOAuthModels adapts independent SDK catalog copies to the Home registry.
+// Providers with a live Home catalog keep that catalog and their local policies.
+func SDKDefaultOAuthModels(provider string) []*ModelInfo {
+	var models []*ModelInfo
+	for _, m := range grants.DefaultOAuthModels(provider) {
+		if m == nil {
+			continue
+		}
+		models = append(models, &ModelInfo{
+			ID: m.ID, Object: m.Object, Created: m.Created, OwnedBy: m.OwnedBy, Type: m.Type,
+			DisplayName: m.DisplayName, Name: m.Name, Version: m.Version, Description: m.Description,
+			InputTokenLimit: m.InputTokenLimit, OutputTokenLimit: m.OutputTokenLimit,
+			SupportedGenerationMethods: m.SupportedGenerationMethods, ContextLength: m.ContextLength,
+			MaxCompletionTokens: m.MaxCompletionTokens, SupportedParameters: m.SupportedParameters,
+			SupportedInputModalities: m.SupportedInputModalities, SupportedOutputModalities: m.SupportedOutputModalities,
+			SupportsDecisions: m.SupportsDecisions, SupportConfigurationUpdate: m.SupportConfigurationUpdate,
+			NativeCapabilities: (*NativeCapabilities)(m.NativeCapabilities), Thinking: (*ThinkingSupport)(m.Thinking),
+		})
+	}
+	return models
 }
 
 // LookupStaticModelInfoByChannel searches one provider-specific static section.

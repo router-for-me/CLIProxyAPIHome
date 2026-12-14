@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -180,7 +181,7 @@ func TestAntigravityDynamicModelFetchIntersectionAndPersistence(t *testing.T) {
 	resetAntigravityCapabilityCache()
 	t.Cleanup(resetAntigravityCapabilityCache)
 
-	wantDefaultUA := defaultAntigravityModelUserAgent("")
+	wantDefaultUA := sdkgrant.AntigravityRequestUserAgent("")
 
 	var (
 		gotUA      string

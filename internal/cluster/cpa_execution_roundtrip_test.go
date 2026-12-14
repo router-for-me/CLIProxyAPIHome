@@ -1,7 +1,6 @@
 package cluster
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	cpaauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cpaconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
@@ -194,6 +194,7 @@ api-keys:
       keys:
         - api-key: codex-key
           disable-codex-cloaking: false
+          http-to-websockets: true
           connection-pool: {enabled: false}
   gemini:
     - models: [{name: gemini-model, alias: gemini-alias, is-compat: true}]
@@ -267,6 +268,9 @@ api-keys:
 				t.Fatalf("%s lost inherited pool settings: %+v", auth.Provider, pool)
 			}
 			if auth.Provider == "codex" {
+				if options["http-to-websockets"] != true || downstream.Attributes[cpaauth.AttributeHTTPToWebsockets] != "true" {
+					t.Fatal("dispatch lost the SDK-only Codex HTTP transport option")
+				}
 				if options["disable-codex-cloaking"] != false || downstream.Attributes["codex_disable_cloaking"] != "false" {
 					t.Fatal("Codex dispatch lost explicit false cloaking override")
 				}
@@ -331,7 +335,7 @@ api-keys:
 		t.Fatal("export lost Claude execution options")
 	}
 	compat := cpa.OpenAICompatibility[0]
-	if !cpa.CodexKey[0].Models[0].IsCompat || !cpa.GeminiKey[0].Models[0].IsCompat || !claude.Models[0].IsCompat ||
+	if !cpa.CodexKey[0].HTTPToWebsockets || !cpa.CodexKey[0].Models[0].IsCompat || !cpa.GeminiKey[0].Models[0].IsCompat || !claude.Models[0].IsCompat ||
 		!compat.SupportPromptCacheKey || !compat.Models[0].IsCompat || !compat.Models[0].UseMaxCompletionTokens {
 		t.Fatal("export lost model or compatibility execution options")
 	}

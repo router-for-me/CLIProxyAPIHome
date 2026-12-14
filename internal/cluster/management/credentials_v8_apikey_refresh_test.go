@@ -2,10 +2,7 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/watcher/synthesizer"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,12 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/watcher/synthesizer"
 )
 
 type mgmtRefreshCountingRT struct {
@@ -116,15 +115,15 @@ func TestV8RefreshAuthFilesSkipsAPIKeyWithoutUpstreamExchange(t *testing.T) {
 	}
 }
 
-func TestSyncOAuthMetadataFieldsSyncsAuthKindAndUseSIWC(t *testing.T) {
+func TestOAuthFieldPatchSyncsAuthKindAndUseSIWC(t *testing.T) {
 	auth := &coreauth.Auth{
 		ID:         "kimi-toggle",
 		Provider:   "kimi",
 		Attributes: map[string]string{"auth_kind": coreauth.AuthKindAPIKey},
-		Metadata:   map[string]any{"type": "kimi", "auth_kind": "oauth", "access_token": "tok"},
+		Metadata:   map[string]any{"type": "kimi", "auth_kind": "apikey", "access_token": "tok"},
 	}
-	if errSync := syncOAuthMetadataFields(auth, map[string]struct{}{"auth_kind": {}}); errSync != nil {
-		t.Fatalf("syncOAuthMetadataFields(apikey->oauth) error = %v", errSync)
+	if _, errPatch := applyOAuthFieldPatch(auth, map[string]json.RawMessage{"auth_kind": json.RawMessage("\"oauth\"")}); errPatch != nil {
+		t.Fatalf("applyOAuthFieldPatch(apikey->oauth) error = %v", errPatch)
 	}
 	if got := auth.Attributes["auth_kind"]; got != coreauth.AuthKindOAuth {
 		t.Fatalf("apikey->oauth Attributes[auth_kind] = %q, want %q", got, coreauth.AuthKindOAuth)
@@ -134,9 +133,8 @@ func TestSyncOAuthMetadataFieldsSyncsAuthKindAndUseSIWC(t *testing.T) {
 	auth.RuntimeRefreshBlocked = true
 	auth.Status = coreauth.StatusError
 	auth.LastError = &coreauth.Error{Code: "refresh_temporarily_unavailable", Message: "oauth refresh failed"}
-	auth.Metadata["auth_kind"] = "api-key"
-	if errSync := syncOAuthMetadataFields(auth, map[string]struct{}{"auth_kind": {}}); errSync != nil {
-		t.Fatalf("syncOAuthMetadataFields(oauth->api-key) error = %v", errSync)
+	if _, errPatch := applyOAuthFieldPatch(auth, map[string]json.RawMessage{"auth_kind": json.RawMessage("\"api-key\"")}); errPatch != nil {
+		t.Fatalf("applyOAuthFieldPatch(oauth->api-key) error = %v", errPatch)
 	}
 	if got := auth.Attributes["auth_kind"]; got != coreauth.AuthKindAPIKey {
 		t.Fatalf("oauth->api-key Attributes[auth_kind] = %q, want %q", got, coreauth.AuthKindAPIKey)
@@ -145,9 +143,8 @@ func TestSyncOAuthMetadataFieldsSyncsAuthKindAndUseSIWC(t *testing.T) {
 		t.Fatalf("oauth->api-key switch retained refresh dispatch block: unavailable=%t runtimeBlocked=%t", auth.Unavailable, auth.RuntimeRefreshBlocked)
 	}
 
-	delete(auth.Metadata, "auth_kind")
-	if errSync := syncOAuthMetadataFields(auth, map[string]struct{}{"auth_kind": {}}); errSync != nil {
-		t.Fatalf("syncOAuthMetadataFields(delete auth_kind) error = %v", errSync)
+	if _, errPatch := applyOAuthFieldPatch(auth, map[string]json.RawMessage{"auth_kind": json.RawMessage("null")}); errPatch != nil {
+		t.Fatalf("applyOAuthFieldPatch(delete auth_kind) error = %v", errPatch)
 	}
 	if got := auth.Attributes["auth_kind"]; got != coreauth.AuthKindOAuth {
 		t.Fatalf("delete auth_kind Attributes[auth_kind] = %q, want %q", got, coreauth.AuthKindOAuth)
@@ -157,17 +154,16 @@ func TestSyncOAuthMetadataFieldsSyncsAuthKindAndUseSIWC(t *testing.T) {
 		ID:         "codex-siwc",
 		Provider:   "codex",
 		Attributes: map[string]string{"auth_kind": coreauth.AuthKindAPIKey},
-		Metadata:   map[string]any{"type": "codex", "auth_kind": "apikey", "use_siwc": true},
+		Metadata:   map[string]any{"type": "codex", "auth_kind": "apikey"},
 	}
-	if errSync := syncOAuthMetadataFields(codexAuth, map[string]struct{}{"use_siwc": {}}); errSync != nil {
-		t.Fatalf("syncOAuthMetadataFields(use_siwc=true) error = %v", errSync)
+	if _, errPatch := applyOAuthFieldPatch(codexAuth, map[string]json.RawMessage{"use_siwc": json.RawMessage("true")}); errPatch != nil {
+		t.Fatalf("applyOAuthFieldPatch(use_siwc=true) error = %v", errPatch)
 	}
 	if got := codexAuth.Attributes["auth_kind"]; got != coreauth.AuthKindOAuth {
 		t.Fatalf("codex use_siwc=true Attributes[auth_kind] = %q, want %q", got, coreauth.AuthKindOAuth)
 	}
-	codexAuth.Metadata["use_siwc"] = false
-	if errSync := syncOAuthMetadataFields(codexAuth, map[string]struct{}{"use_siwc": {}}); errSync != nil {
-		t.Fatalf("syncOAuthMetadataFields(use_siwc=false) error = %v", errSync)
+	if _, errPatch := applyOAuthFieldPatch(codexAuth, map[string]json.RawMessage{"use_siwc": json.RawMessage("false")}); errPatch != nil {
+		t.Fatalf("applyOAuthFieldPatch(use_siwc=false) error = %v", errPatch)
 	}
 	if got := codexAuth.Attributes["auth_kind"]; got != coreauth.AuthKindAPIKey {
 		t.Fatalf("codex use_siwc=false Attributes[auth_kind] = %q, want %q", got, coreauth.AuthKindAPIKey)
@@ -177,10 +173,10 @@ func TestSyncOAuthMetadataFieldsSyncsAuthKindAndUseSIWC(t *testing.T) {
 		ID:         "acme-setup",
 		Provider:   "acme",
 		Attributes: map[string]string{"auth_kind": "setup_token"},
-		Metadata:   map[string]any{"type": "acme", "use_siwc": true},
+		Metadata:   map[string]any{"type": "acme"},
 	}
-	if errSync := syncOAuthMetadataFields(pluginSetup, map[string]struct{}{"use_siwc": {}}); errSync != nil {
-		t.Fatalf("syncOAuthMetadataFields(non-codex use_siwc) error = %v", errSync)
+	if _, errPatch := applyOAuthFieldPatch(pluginSetup, map[string]json.RawMessage{"use_siwc": json.RawMessage("true")}); errPatch != nil {
+		t.Fatalf("applyOAuthFieldPatch(non-codex use_siwc) error = %v", errPatch)
 	}
 	if got := pluginSetup.Attributes["auth_kind"]; got != "setup_token" {
 		t.Fatalf("non-Codex plugin setup_token lost on use_siwc patch: got %q, want setup_token", got)
@@ -211,12 +207,48 @@ func TestSyncOAuthMetadataFieldsSyncsAuthKindAndUseSIWC(t *testing.T) {
 	}
 }
 
+func TestOAuthFieldPatchPreservesIndependentDispatchFailures(t *testing.T) {
+	until := time.Now().UTC().Add(time.Hour)
+	for _, tc := range []struct {
+		name           string
+		quota          coreauth.QuotaState
+		executionError *coreauth.Error
+		wantStatus     int
+	}{
+		{name: "active quota", quota: coreauth.QuotaState{Exceeded: true, Scope: "credential", NextRecoverAt: until}, wantStatus: http.StatusTooManyRequests},
+		{name: "upstream failure", executionError: &coreauth.Error{Code: "upstream_error", HTTPStatus: http.StatusBadGateway}, wantStatus: http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refreshErr := &coreauth.Error{Code: "refresh_temporarily_unavailable", Message: "refresh failed"}
+			a := &coreauth.Auth{
+				ID: t.Name(), Provider: "kimi", Status: coreauth.StatusError, Unavailable: true, RuntimeRefreshBlocked: true,
+				Attributes: map[string]string{"auth_kind": coreauth.AuthKindOAuth}, Metadata: map[string]any{"type": "kimi"},
+				LastError: refreshErr, LastRefreshError: refreshErr, NextRefreshAfter: until, NextRetryAfter: until, Quota: tc.quota,
+			}
+			if tc.executionError != nil {
+				a.LastError = tc.executionError
+			}
+			if _, errPatch := applyOAuthFieldPatch(a, map[string]json.RawMessage{"auth_kind": json.RawMessage("\"apikey\"")}); errPatch != nil {
+				t.Fatal(errPatch)
+			}
+			if a.AuthKind() != coreauth.AuthKindAPIKey || a.RuntimeRefreshBlocked || a.LastRefreshError != nil || !a.NextRefreshAfter.IsZero() {
+				t.Fatal("API key retained the OAuth refresh failure")
+			}
+			if !a.Unavailable || a.Status != coreauth.StatusError || !a.NextRetryAfter.Equal(until) ||
+				a.LastError == nil || a.LastError.HTTPStatus != tc.wantStatus || a.Quota != tc.quota {
+				t.Fatal("switching kind cleared the independent dispatch failure")
+			}
+		})
+	}
+}
+
 func TestGetAPIKeyUsageExcludesFileBackedPluginAPIKeys(t *testing.T) {
 	const pluginSecret = "sk-home-plugin-file-secret"
 	rt, errRuntime := home.NewRuntime(&appconfig.Config{AuthDir: t.TempDir()})
 	if errRuntime != nil {
 		t.Fatalf("home.NewRuntime() error = %v", errRuntime)
 	}
+	t.Cleanup(rt.Stop)
 	manager := rt.CoreManager()
 	for _, tc := range []struct {
 		id, fileName string
@@ -227,6 +259,8 @@ func TestGetAPIKeyUsageExcludesFileBackedPluginAPIKeys(t *testing.T) {
 		{"file-only", "acme.json", map[string]string{}},
 		{"plugin-only", "", map[string]string{coreauth.AttributePluginAuth: "true"}},
 		{"plugin-owned", "", map[string]string{"plugin_owned": "true"}},
+		{"legacy-plugin-config", "", map[string]string{coreauth.AttributePluginAuth: "true", "source": "config:legacy"}},
+		{"owned-plugin-config", "", map[string]string{"plugin_owned": "true", "source": "config:legacy"}},
 	} {
 		tc.attrs["auth_kind"], tc.attrs["api_key"], tc.attrs["compat_name"] = coreauth.AuthKindAPIKey, pluginSecret, "acme"
 		a := &coreauth.Auth{
@@ -234,7 +268,7 @@ func TestGetAPIKeyUsageExcludesFileBackedPluginAPIKeys(t *testing.T) {
 			Attributes: tc.attrs, Metadata: map[string]any{"type": "acme"},
 		}
 		if key := cluster.CredentialConfigKey(a); key != "" {
-			t.Fatalf("%s matched config key %q", tc.id, key)
+			t.Errorf("%s matched config key %q", tc.id, key)
 		}
 		if _, errReg := manager.Register(coreauth.WithSkipPersist(t.Context()), a); errReg != nil {
 			t.Fatalf("Register(%s) error = %v", tc.id, errReg)
@@ -265,9 +299,9 @@ func TestGetAPIKeyUsageExcludesFileBackedPluginAPIKeys(t *testing.T) {
 		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
 	}
 	if body := rec.Body.String(); strings.Contains(body, pluginSecret) {
-		t.Fatalf("GET /observability/usage/api-keys leaked file-backed plugin API key: %s", body)
+		t.Fatal("GET /observability/usage/api-keys leaked a plugin API key")
 	} else if !strings.Contains(body, "https://api.x.ai/v1|sk-config-home-visible") {
-		t.Fatalf("GET /observability/usage/api-keys missing config API key entry: %s", body)
+		t.Fatal("GET /observability/usage/api-keys missing config API key entry")
 	}
 }
 
@@ -357,16 +391,14 @@ func TestHomeCodexAttrOnlyAPIKeySurvivesUseSIWCToggleRoundTrip(t *testing.T) {
 		Attributes: map[string]string{"auth_kind": coreauth.AuthKindAPIKey},
 		Metadata:   map[string]any{"type": "codex", "access_token": "static-token"},
 	}
-	codexAuth.Metadata["use_siwc"] = true
-	if errSync := syncOAuthMetadataFields(codexAuth, map[string]struct{}{"use_siwc": {}}); errSync != nil {
-		t.Fatalf("syncOAuthMetadataFields(use_siwc=true): %v", errSync)
+	if _, errPatch := applyOAuthFieldPatch(codexAuth, map[string]json.RawMessage{"use_siwc": json.RawMessage("true")}); errPatch != nil {
+		t.Fatalf("applyOAuthFieldPatch(use_siwc=true): %v", errPatch)
 	}
 	if codexAuth.AuthKind() != coreauth.AuthKindOAuth || codexAuth.Attributes["auth_kind"] != coreauth.AuthKindOAuth {
 		t.Fatalf("after enabling use_siwc = (kind=%q attr=%q), want (oauth, oauth)", codexAuth.AuthKind(), codexAuth.Attributes["auth_kind"])
 	}
-	codexAuth.Metadata["use_siwc"] = false
-	if errSync := syncOAuthMetadataFields(codexAuth, map[string]struct{}{"use_siwc": {}}); errSync != nil {
-		t.Fatalf("syncOAuthMetadataFields(use_siwc=false): %v", errSync)
+	if _, errPatch := applyOAuthFieldPatch(codexAuth, map[string]json.RawMessage{"use_siwc": json.RawMessage("false")}); errPatch != nil {
+		t.Fatalf("applyOAuthFieldPatch(use_siwc=false): %v", errPatch)
 	}
 	if codexAuth.AuthKind() != coreauth.AuthKindAPIKey || codexAuth.Attributes["auth_kind"] != coreauth.AuthKindAPIKey {
 		t.Fatalf("after disabling use_siwc = (kind=%q attr=%q), want (apikey, apikey)", codexAuth.AuthKind(), codexAuth.Attributes["auth_kind"])
@@ -377,11 +409,14 @@ func TestHomeCodexAttrOnlyAPIKeySurvivesUseSIWCToggleRoundTrip(t *testing.T) {
 		ID:         "codex-clear-siwc.json",
 		Provider:   "codex",
 		Attributes: map[string]string{"auth_kind": coreauth.AuthKindAPIKey},
-		Metadata:   map[string]any{"type": "codex", "access_token": "tok", "use_siwc": true},
+		Metadata:   map[string]any{"type": "codex", "access_token": "tok", "auth_kind": "apikey"},
 	}
-	syncOAuthAuthKindAttributeWithTouched(clearedCodex, true)
-	clearedCodex.Metadata["use_siwc"] = false
-	syncOAuthAuthKindAttributeWithTouched(clearedCodex, false)
+	if _, errPatch := applyOAuthFieldPatch(clearedCodex, map[string]json.RawMessage{"auth_kind": json.RawMessage("null"), "use_siwc": json.RawMessage("true")}); errPatch != nil {
+		t.Fatal(errPatch)
+	}
+	if _, errPatch := applyOAuthFieldPatch(clearedCodex, map[string]json.RawMessage{"use_siwc": json.RawMessage("false")}); errPatch != nil {
+		t.Fatal(errPatch)
+	}
 	if clearedCodex.AuthKind() != coreauth.AuthKindOAuth {
 		t.Fatalf("cleared auth_kind resurrected apikey after SIWC off: kind=%q meta=%v", clearedCodex.AuthKind(), clearedCodex.Metadata)
 	}
@@ -393,7 +428,9 @@ func TestHomeCodexAttrOnlyAPIKeySurvivesUseSIWCToggleRoundTrip(t *testing.T) {
 		Attributes: map[string]string{"auth_kind": coreauth.AuthKindAPIKey},
 		Metadata:   map[string]any{"type": "codex", "access_token": "tok", "use_siwc": false},
 	}
-	syncOAuthAuthKindAttributeWithTouched(noopOffCodex, false)
+	if _, errPatch := applyOAuthFieldPatch(noopOffCodex, map[string]json.RawMessage{"use_siwc": json.RawMessage("false")}); errPatch != nil {
+		t.Fatal(errPatch)
+	}
 	if noopOffCodex.AuthKind() != coreauth.AuthKindAPIKey || noopOffCodex.Attributes["auth_kind"] != coreauth.AuthKindAPIKey {
 		t.Fatalf("use_siwc=false wiped attr-only apikey: kind=%q attr=%q", noopOffCodex.AuthKind(), noopOffCodex.Attributes["auth_kind"])
 	}
@@ -424,7 +461,7 @@ func TestHomeCodexAttrOnlyAPIKeySurvivesUseSIWCToggleRoundTrip(t *testing.T) {
 	// Initial synthesis with use_siwc=true + plugin Attributes[auth_kind]=oauth over file auth_kind=apikey:
 	// turning SIWC off later must restore plugin oauth.
 	synthesized, errSynth := synthesizer.SynthesizeAuthFile(&synthesizer.SynthesisContext{
-		Config: &config.Config{},
+		Config: &appconfig.Config{},
 		Now:    time.Now().UTC(),
 		PluginAuthParser: stubSinglePluginParser(func() *coreauth.Auth {
 			return &coreauth.Auth{

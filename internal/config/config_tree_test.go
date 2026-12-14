@@ -1,7 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
@@ -22,6 +25,7 @@ func TestSDKExecutionOptionsWithoutHomeFields(t *testing.T) {
 		{reflect.TypeOf(Config{}), "Payload"},
 		{reflect.TypeOf(CodexKey{}), "ConnectionPool"},
 		{reflect.TypeOf(CodexKey{}), "DisableCodexCloaking"},
+		{reflect.TypeOf(CodexKey{}), "HTTPToWebsockets"},
 		{reflect.TypeOf(ClaudeKey{}), "Cloak"},
 		{reflect.TypeOf(ClaudeKey{}), "ExperimentalCCHSigning"},
 		{reflect.TypeOf(ClaudeKey{}), "RebuildMidSystemMessage"},
@@ -285,5 +289,34 @@ client:
 	}
 	if _, exists := reloaded.RawConfig["client"]; exists {
 		t.Fatal("replacement retained an old configuration subtree")
+	}
+}
+
+func TestCredentialSDKWeightConfig(t *testing.T) {
+	for _, tc := range []struct {
+		weight string
+		valid  bool
+	}{
+		{"0", true}, {"-1", true}, {strconv.Itoa(cpaconfig.MaxCredentialWeight), true},
+		{strconv.Itoa(cpaconfig.MaxCredentialWeight + 1), false}, {"1.5", false}, {`"7"`, false}, {"null", false},
+	} {
+		for _, template := range []string{
+			"config-version: 8\napi-keys:\n  codex:\n    - keys: [{api-key: fixture, weight: %s}]\n",
+			"codex-api-key: [{api-key: fixture, weight: %s}]\n",
+			"openai-compatibility: [{name: gateway, base-url: https://example.invalid, api-key-entries: [{api-key: fixture, weight: %s}]}]\n",
+		} {
+			data := []byte(fmt.Sprintf(template, tc.weight))
+			_, errCPA := cpaconfig.ParseConfigBytes(data)
+			var cfg Config
+			errHome := yaml.Unmarshal(data, &cfg)
+			if (errCPA == nil) != tc.valid || (errHome == nil) != tc.valid {
+				t.Errorf("%sCPA error %v, Home error %v, expected valid=%v", data, errCPA, errHome, tc.valid)
+			}
+			if strings.HasPrefix(template, "config-version") {
+				if err := ValidateV8Config(data); (err == nil) != tc.valid {
+					t.Errorf("V8 management weight=%s validity mismatch: %v", tc.weight, err)
+				}
+			}
+		}
 	}
 }

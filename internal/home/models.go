@@ -285,6 +285,10 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 	}
 	cfg := r.Config()
 	unregisterLegacyModelClient(a)
+	if !cfg.OAuthProviderEnabled(provider) {
+		registry.GetGlobalRegistry().UnregisterClient(a.ID)
+		return
+	}
 	authKind, excluded := r.modelRegistrationAuthSettings(cfg, provider, a)
 	allowConfigModels := a.AllowsConfigLookup()
 	var configModels []*ModelInfo
@@ -492,6 +496,9 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 				registry.GetGlobalRegistry().UnregisterClient(a.ID)
 				return
 			}
+		}
+		if authKind != coreauth.AuthKindAPIKey && !compatDetected {
+			models = registry.SDKDefaultOAuthModels(provider)
 		}
 	}
 
