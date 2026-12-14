@@ -78,19 +78,3 @@ func SyncOAuthExcludedModelsAttributes(auth *coreauth.Auth) error {
 	ApplyAuthExcludedModelsMeta(auth, excluded, resolveSynthesizedFileAuthKind(auth))
 	return errExcluded
 }
-
-// addConfigHeadersToAttrs adds header configuration to auth attributes.
-// Headers are prefixed with "header:" in the attributes map.
-func addConfigHeadersToAttrs(headers map[string]string, attrs map[string]string) {
-	if len(headers) == 0 || attrs == nil {
-		return
-	}
-	for hk, hv := range headers {
-		key := strings.TrimSpace(hk)
-		val := strings.TrimSpace(hv)
-		if key == "" || val == "" {
-			continue
-		}
-		attrs["header:"+key] = val
-	}
-}

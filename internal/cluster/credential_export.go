@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/modelconfig"
@@ -920,7 +921,14 @@ func applyCredentialConfigOptions[T any](auth *coreauth.Auth, value T) (T, error
 	} else if options != nil {
 		// Compatibility for records written before raw credential trees existed.
 		var errRestore error
-		source, errRestore = appconfig.CredentialConfigFromOptions(value, options)
+		family := auth.Provider
+		switch any(&value).(type) {
+		case *appconfig.OpenAICompatibility:
+			family = "openai-compatibility"
+		case *appconfig.OpenAICompatibilityAPIKey:
+			family = "openai-compatibility-key"
+		}
+		source, errRestore = credentials.ConfigFromStoredOptions(family, value, options)
 		if errRestore != nil {
 			return value, fmt.Errorf("restore legacy options for credential %q: %w", auth.ID, errRestore)
 		}
@@ -944,6 +952,9 @@ func applyCredentialConfigOptions[T any](auth *coreauth.Auth, value T) (T, error
 		} else {
 			delete(source, key)
 		}
+	}
+	if appconfig.CredentialUsesDefaultBaseURL(auth.Metadata) {
+		delete(source, "base-url")
 	}
 	if holder, ok := any(&value).(interface{ SetConfigTree(map[string]any) }); ok {
 		holder.SetConfigTree(source)

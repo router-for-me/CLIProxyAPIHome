@@ -7,6 +7,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	cpaauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	sdkpluginhost "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginhost"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -584,7 +585,7 @@ func applyExcludedModels(models []*ModelInfo, excluded []string) []*ModelInfo {
 		return models
 	}
 
-	patterns := config.NormalizeExcludedModels(excluded)
+	patterns := sdkconfig.NormalizeExcludedModels(excluded)
 	if len(patterns) == 0 {
 		return models
 	}

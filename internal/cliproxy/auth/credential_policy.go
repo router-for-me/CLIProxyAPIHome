@@ -44,7 +44,7 @@ func (a *Auth) policyCredential() *sdk.Auth {
 		return nil
 	}
 	if !a.RuntimeProjection && strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
-		projectAntigravityTokens(view)
+		sdk.ProjectAntigravityTokens(view)
 	}
 	if a.Renewal != (sdk.RenewalSnapshot{}) {
 		a.Renewal.Restore(view)

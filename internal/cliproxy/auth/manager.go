@@ -1541,6 +1541,7 @@ type dispatchCandidate struct {
 }
 
 type dispatchAvailabilitySummary struct {
+	reasons         sdk.CredentialBlockingSummary
 	now             time.Time
 	total           int
 	cooldownCount   int
@@ -1570,11 +1571,8 @@ func classifyDispatchAvailability(auth *Auth, blockedModel string, blocked bool,
 
 	// Account quotas and retry windows also block models that have no failure
 	// state of their own. Preserve their deadline so CPA can wait and retry.
-	if reason == blockReasonCooldown && auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
-		return false, reason, next
-	}
 	if (reason == blockReasonCooldown || reason == blockReasonOther) && !RefreshBlocksDispatch(auth) &&
-		hasActiveCredentialRetry(auth.CredentialCooldowns, now) {
+		sdk.CredentialRetryWindowActive(sdkQuota(auth.Quota), auth.CredentialCooldowns, now) {
 		return false, blockReasonCooldown, next
 	}
 
@@ -1593,19 +1591,19 @@ func classifyDispatchAvailability(auth *Auth, blockedModel string, blocked bool,
 // Published-route providers only check source state (including any legacy
 // unqualified source key) so rebinding an alias never inherits another source's cooldown.
 // Returning the checked model lets diagnostics identify the state that blocks dispatch.
-func dispatchModelBlockStatus(auth *Auth, resolvedModel, routeModel string, now time.Time) (string, bool, blockReason, time.Time) {
+func dispatchModelBlockStatus(auth *Auth, resolvedModel, routeModel string, now time.Time, reasons ...*sdk.CredentialBlockingSummary) (string, bool, blockReason, time.Time) {
 	keys := credentialModelKeys(auth, resolvedModel, routeModel)
 	blockedModel := keys.Current
-	blocked, reason, next := isAuthBlockedForModel(auth, blockedModel, now)
+	blocked, reason, next := isAuthBlockedForModel(auth, blockedModel, now, reasons...)
 	if !blocked && keys.RouteFallback != "" {
 		blockedModel = keys.RouteFallback
-		blocked, reason, next = isAuthBlockedForModel(auth, blockedModel, now)
+		blocked, reason, next = isAuthBlockedForModel(auth, blockedModel, now, reasons...)
 	}
 	return blockedModel, blocked, reason, next
 }
 
-func dispatchAvailabilityForModel(auth *Auth, resolvedModel, routeModel string, now time.Time) (bool, blockReason, time.Time) {
-	blockedModel, blocked, reason, next := dispatchModelBlockStatus(auth, resolvedModel, routeModel, now)
+func dispatchAvailabilityForModel(auth *Auth, resolvedModel, routeModel string, now time.Time, reasons ...*sdk.CredentialBlockingSummary) (bool, blockReason, time.Time) {
+	blockedModel, blocked, reason, next := dispatchModelBlockStatus(auth, resolvedModel, routeModel, now, reasons...)
 	return classifyDispatchAvailability(auth, blockedModel, blocked, reason, next, now)
 }
 
@@ -1661,22 +1659,19 @@ func (m *Manager) effectiveAvailabilityAuth(auth *Auth, now time.Time) *Auth {
 	return effective
 }
 
-func dispatchUnavailableError(routeModel, provider string, total int, cooldownCount int, earliest time.Time, now time.Time) error {
-	if total == 0 {
-		return &Error{Code: "auth_not_found", Message: "no auth available"}
+func (s dispatchAvailabilitySummary) unavailableError(routeModel, provider string) error {
+	if s.total == 0 {
+		return &Error{Code: "auth_not_found", Message: "no auth available", CredentialBlockingSummary: s.reasons}
 	}
-	if cooldownCount == total && !earliest.IsZero() {
-		providerForError := provider
-		if providerForError == "mixed" {
-			providerForError = ""
+	if s.cooldownCount == s.total && !s.earliest.IsZero() {
+		if provider == "mixed" {
+			provider = ""
 		}
-		resetIn := earliest.Sub(now)
-		if resetIn < 0 {
-			resetIn = 0
-		}
-		return newModelCooldownError(routeModel, providerForError, resetIn)
+		err := newModelCooldownError(routeModel, provider, s.earliest.Sub(s.now))
+		err.CredentialBlockingSummary = s.reasons
+		return err
 	}
-	return &Error{Code: "auth_unavailable", Message: "no auth available"}
+	return &Error{Code: "auth_unavailable", Message: "no auth available", CredentialBlockingSummary: s.reasons}
 }
 
 // useSchedulerFastPath reports whether use scheduler fast path.
@@ -1923,7 +1918,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 					return nil, sessionAuthUnavailableError(bound)
 				}
 			}
-			errUnavailable := dispatchUnavailableError(routeModel, providerForSelector, totalCandidates, cooldownCount, earliest, now)
+			errUnavailable := (dispatchAvailabilitySummary{total: totalCandidates, cooldownCount: cooldownCount, earliest: earliest, now: now}).unavailableError(routeModel, providerForSelector)
 			return nil, m.finalizeDispatchUnavailableError(errUnavailable, normalizedProviders, routeModel, opts, excludedAuthIDs, tried, nil, defaultRequestRetry)
 		}
 
@@ -2108,7 +2103,7 @@ func (m *Manager) scanDispatchAvailability(providers []string, routeModel string
 			continue
 		}
 		authForAvailability := m.effectiveAvailabilityAuth(candidate, summary.now)
-		available, reason, next := dispatchAvailabilityForModel(authForAvailability, resolved.Key, routeModel, summary.now)
+		available, reason, next := dispatchAvailabilityForModel(authForAvailability, resolved.Key, routeModel, summary.now, &summary.reasons)
 		if !available && reason != blockReasonCooldown {
 			continue
 		}
@@ -2166,7 +2161,7 @@ func (m *Manager) finalizeDispatchUnavailableError(errDispatch error, providers 
 		if normalizedProviders := normalizeProviderKeys(providers); len(normalizedProviders) == 1 {
 			provider = normalizedProviders[0]
 		}
-		errDispatch = dispatchUnavailableError(routeModel, provider, summary.total, summary.cooldownCount, summary.earliest, summary.now)
+		errDispatch = summary.unavailableError(routeModel, provider)
 		hasSummary = true
 	}
 
@@ -2184,17 +2179,19 @@ func (m *Manager) finalizeDispatchUnavailableError(errDispatch error, providers 
 			if normalizedProviders := normalizeProviderKeys(providers); len(normalizedProviders) == 1 {
 				provider = normalizedProviders[0]
 			}
-			errDispatch = dispatchUnavailableError(routeModel, provider, summary.total, summary.cooldownCount, summary.earliest, summary.now)
+			errDispatch = summary.unavailableError(routeModel, provider)
 		}
 	}
 
-	var cooldownErr *modelCooldownError
-	if !errors.As(errDispatch, &cooldownErr) || cooldownErr == nil {
-		return errDispatch
-	}
-	if summary.hasRequestRetry {
-		cooldownErr.requestRetry = summary.requestRetry
-		cooldownErr.hasRequestRetry = true
+	switch exhausted := errDispatch.(type) {
+	case *Error:
+		exhausted.CredentialBlockingSummary = summary.reasons
+	case *modelCooldownError:
+		exhausted.CredentialBlockingSummary = summary.reasons
+		if summary.hasRequestRetry {
+			exhausted.requestRetry = summary.requestRetry
+			exhausted.hasRequestRetry = true
+		}
 	}
 	return errDispatch
 }

@@ -7,6 +7,7 @@ import (
 
 	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 )
 
 // ApplyOAuthFileMetadata projects the SDK file fields without replacing
@@ -82,6 +83,16 @@ func (a *Auth) CredentialFields() grants.CredentialFields {
 	return grants.ReadCredentialFields(a.policyCredential())
 }
 
+// AntigravityUserAgent keeps model discovery and quota collection on the
+// same SDK client identity, including credentials with legacy metadata.
+func (a *Auth) AntigravityUserAgent(cfgs ...*config.Config) string {
+	var platform string
+	if len(cfgs) != 0 && cfgs[0] != nil {
+		platform = cfgs[0].Antigravity.UserAgentPlatform
+	}
+	return sdk.ResolveAntigravityUserAgent(a.AntigravityCredential(), platform)
+}
+
 // AntigravityCredential supplies the SDK with the same token fields used by
 // Home's refresh policy, without exposing scheduling state to catalog probes.
 func (a *Auth) AntigravityCredential() *sdk.Auth {
@@ -90,91 +101,7 @@ func (a *Auth) AntigravityCredential() *sdk.Auth {
 	}
 	view := &sdk.Auth{ID: a.ID, Provider: a.Provider, Attributes: a.Attributes, Metadata: a.Metadata}
 	if !a.RuntimeProjection {
-		projectAntigravityTokens(view)
+		sdk.ProjectAntigravityTokens(view)
 	}
 	return view
-}
-
-// Refresh, signature binding and older CPA executors expect top-level strings.
-// Keep these aliases on the SDK view and leave the source record untouched.
-func projectAntigravityTokens(view *sdk.Auth) {
-	metadata := view.Metadata
-	if len(metadata) == 0 {
-		return
-	}
-	access, _ := metadata["access_token"].(string)
-	refresh, _ := metadata["refresh_token"].(string)
-	access, refresh = strings.TrimSpace(access), strings.TrimSpace(refresh)
-	if access != "" && refresh != "" {
-		return
-	}
-
-	// The catalog SDK can fall back to a static API key. Resolve explicit
-	// access tokens first so the fallback stays in its own field.
-	apiKey := view.AuthKind() == sdk.AuthKindAPIKey
-	var resolvedAccess, resolvedRefresh, legacyKey string
-	var bundles []any
-	if apiKey {
-		bundles = append(bundles, metadata, metadata["token"])
-	} else {
-		resolvedAccess = sdk.AntigravityAccessToken(view)
-		resolvedRefresh = sdk.AntigravityRefreshGrant(view)
-		if token, ok := metadata["token"].(map[string]string); ok {
-			bundles = append(bundles, token)
-		}
-	}
-	if legacy := metadata["Token"]; legacy != nil {
-		bundles = append(bundles, legacy)
-	}
-
-	needKey := apiKey && sdk.AntigravityAccessToken(view) == ""
-	for _, raw := range bundles {
-		if resolvedAccess != "" && (apiKey || resolvedRefresh != "") {
-			break
-		}
-		bundle := antigravityTokenBundle(raw)
-		if bundle == nil {
-			continue
-		}
-		if resolvedAccess == "" {
-			resolvedAccess = sdk.AntigravityAccessToken(bundle)
-		}
-		if !apiKey && resolvedRefresh == "" {
-			resolvedRefresh = sdk.AntigravityRefreshGrant(bundle)
-		}
-		if needKey && legacyKey == "" && resolvedAccess == "" {
-			bundle.Metadata[sdk.AttributeAuthKind] = sdk.AuthKindAPIKey
-			legacyKey = sdk.AntigravityAccessToken(bundle)
-		}
-	}
-	if resolvedAccess == access && (apiKey || resolvedRefresh == refresh) && legacyKey == "" {
-		return
-	}
-	view.Metadata = maps.Clone(metadata)
-	if resolvedAccess != "" {
-		view.Metadata["access_token"] = resolvedAccess
-	} else if legacyKey != "" {
-		view.Metadata[sdk.AttributeAPIKey] = legacyKey
-	}
-	if resolvedRefresh != "" {
-		view.Metadata["refresh_token"] = resolvedRefresh
-	}
-}
-
-// The nested token form lets the SDK read aliases without treating fields
-// inside the bundle as credential-level settings.
-func antigravityTokenBundle(raw any) *sdk.Auth {
-	var fields map[string]any
-	switch token := raw.(type) {
-	case map[string]any:
-		fields = token
-	case map[string]string:
-		fields = make(map[string]any, len(token))
-		for key, value := range token {
-			fields[key] = value
-		}
-	default:
-		return nil
-	}
-	return &sdk.Auth{Metadata: map[string]any{"token": fields}}
 }

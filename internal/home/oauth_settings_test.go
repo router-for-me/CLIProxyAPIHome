@@ -3,6 +3,7 @@ package home
 import (
 	"testing"
 
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdkpluginhost "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginhost"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -71,7 +72,7 @@ func TestOAuthSettingsAntigravityDiscoveredCatalog(t *testing.T) {
 	cfg.ForceModelPrefix = true
 	runtime := &Runtime{cfg: cfg}
 	auth := &coreauth.Auth{ID: "oauth-fetched-settings", Provider: "antigravity", Prefix: "team"}
-	hints := antigravityModelCapabilityHints{ModelIDs: map[string]struct{}{normalizeAntigravityFetchedModelID(model): {}}}
+	hints := antigravityModelCapabilityHints{AntigravityModelCapabilityHints: sdkgrant.AntigravityModelCapabilityHints{ModelIDs: map[string]struct{}{sdkgrant.NormalizeAntigravityModelID(model): {}}}}
 	models, candidates := runtime.antigravityModelsAndCandidatesForHintsWithConfig(auth, hints, cfg)
 	if len(models) != 1 || models[0].ID != "team/public" || models[0].ContextLength != 524288 || len(candidates) != 1 || candidates[0].ContextLength != 524288 {
 		t.Fatal("discovered catalog bypassed OAuth settings before alias/prefix mapping")

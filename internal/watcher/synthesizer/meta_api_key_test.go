@@ -5,7 +5,51 @@ import (
 	"time"
 
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
+	"gopkg.in/yaml.v3"
 )
+
+func TestFilteredMetaCredentialsRetainSourceAndIdentity(t *testing.T) {
+	const first = "0c62aa72-c700-48db-82ff-46068ce1d700"
+	const second = "af865d2c-a5ee-47d9-a4bc-42015acde23d"
+	var cfg appconfig.Config
+	if err := yaml.Unmarshal([]byte(`config-version: 8
+api-keys:
+  meta:
+    - name: skipped
+      keys: [{api-key: "dca:oauth-only"}]
+    - name: first
+      keys: [{api-key: key-one, id: `+first+`}]
+    - name: second
+      keys: [{api-key: key-two, id: `+second+`}]
+`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, normalize := range []bool{false, true} {
+		if normalize {
+			if err := cfg.NormalizeCredentials(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		auths, err := NewConfigSynthesizer().Synthesize(&SynthesisContext{Config: &cfg, Now: time.Unix(100, 0)})
+		if err != nil || len(auths) != 2 {
+			t.Fatalf("synthesis returned %d credentials, error = %v", len(auths), err)
+		}
+		for i, want := range []struct{ id, group, key string }{{first, "first", "key-one"}, {second, "second", "key-two"}} {
+			a := auths[i]
+			scope, _ := a.Metadata[appconfig.HomeCredentialGroupMetadataKey].(map[string]any)
+			group, _ := scope["group"].(map[string]any)
+			if a.ID != want.id || a.Index != want.id || group["name"] != want.group || a.Attributes["api_key"] != want.key {
+				t.Fatalf("filtered row changed the identity or group of credential %d", i)
+			}
+		}
+		if auths[0].Attributes["source"] == auths[1].Attributes["source"] {
+			t.Fatal("distinct inputs received the same source without an explicit ID generator")
+		}
+		if !normalize && len(cfg.MetaKey) != 3 {
+			t.Fatal("synthesis modified the caller's config")
+		}
+	}
+}
 
 func TestConfigSynthesizerBuildsMetaAPIKeyAuth(t *testing.T) {
 	now := time.Unix(100, 0).UTC()

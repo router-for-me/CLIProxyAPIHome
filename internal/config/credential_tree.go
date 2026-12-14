@@ -2,11 +2,9 @@ package config
 
 import (
 	"fmt"
+	"strings"
 
-	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
-	cpaconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
-	"gopkg.in/yaml.v3"
 )
 
 // HomeCredentialConfigMetadataKey is private persistence data, never a CPA payload.
@@ -30,6 +28,21 @@ func (c *CredentialConfig) SetConfigTree(tree map[string]any) { c.RawConfig = tr
 
 func (c CredentialConfig) V8GroupScope() map[string]any { return c.GroupScope }
 
+// CredentialUsesDefaultBaseURL distinguishes omitted endpoints from explicit
+// overrides, even when both originally resolved to the same URL. Older grouped
+// rows also retain this information in their source group. Flat legacy rows
+// without a source marker must keep their persisted endpoint.
+func CredentialUsesDefaultBaseURL(metadata map[string]any) bool {
+	tree, _ := metadata[HomeCredentialConfigMetadataKey].(map[string]any)
+	if value, present := tree["base-url"]; present {
+		return value == ""
+	}
+	scope, _ := metadata[HomeCredentialGroupMetadataKey].(map[string]any)
+	group, _ := scope["group"].(map[string]any)
+	base, _ := group["base-url"].(string)
+	return group != nil && strings.TrimSpace(base) == ""
+}
+
 // CredentialExecutionOptions resolves the SDK schema and effective settings for
 // both Home admission and CPA execution. Compatibility names can overlap built-in providers.
 func CredentialExecutionOptions(provider string, attrs map[string]string, metadata map[string]any) (string, map[string]any, error) {
@@ -46,61 +59,6 @@ func CredentialExecutionOptions(provider string, attrs map[string]string, metada
 		return "", nil, fmt.Errorf("project credential execution options: %w", err)
 	}
 	return provider, options, nil
-}
-
-// SDK credential types define the CPA wire contract; Home does not mirror it.
-func newSDKCredential(entry any) (any, error) {
-	var sdk any
-	switch entry.(type) {
-	case GeminiKey, *GeminiKey:
-		sdk = &cpaconfig.GeminiKey{}
-	case VertexCompatKey, *VertexCompatKey:
-		sdk = &cpaconfig.VertexCompatKey{}
-	case CodexKey, *CodexKey:
-		sdk = &cpaconfig.CodexKey{}
-	case ClaudeKey, *ClaudeKey:
-		sdk = &cpaconfig.ClaudeKey{}
-	case OpenAICompatibility, *OpenAICompatibility:
-		sdk = &cpaconfig.OpenAICompatibility{}
-	case OpenAICompatibilityAPIKey, *OpenAICompatibilityAPIKey:
-		sdk = &cpaconfig.OpenAICompatibilityAPIKey{}
-	default:
-		return nil, fmt.Errorf("unsupported credential configuration %T", entry)
-	}
-	return sdk, nil
-}
-
-// CredentialConfigFromOptions upgrades older records that only retained the CPA
-// JSON projection. New records always export their original credential tree.
-// Seed the SDK view with recoverable auth fields before applying retained options.
-func CredentialConfigFromOptions(entry, options any) (map[string]any, error) {
-	sdk, errSDK := newSDKCredential(entry)
-	if errSDK != nil {
-		return nil, errSDK
-	}
-	base, errBase := json.Marshal(entry)
-	if errBase != nil {
-		return nil, fmt.Errorf("encode legacy credential fields: %w", errBase)
-	}
-	if errDecode := json.Unmarshal(base, sdk); errDecode != nil {
-		return nil, fmt.Errorf("decode legacy credential fields: %w", errDecode)
-	}
-	data, errMarshal := json.Marshal(options)
-	if errMarshal != nil {
-		return nil, errMarshal
-	}
-	if errDecode := json.Unmarshal(data, sdk); errDecode != nil {
-		return nil, errDecode
-	}
-	encoded, errEncode := yaml.Marshal(sdk)
-	if errEncode != nil {
-		return nil, errEncode
-	}
-	var tree map[string]any
-	if errDecode := yaml.Unmarshal(encoded, &tree); errDecode != nil {
-		return nil, errDecode
-	}
-	return tree, nil
 }
 
 func (c GeminiKey) MarshalYAML() (any, error) {

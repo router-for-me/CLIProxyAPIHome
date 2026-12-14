@@ -111,12 +111,14 @@ type modelScheduler struct {
 
 // scheduledAuth stores the runtime scheduling state for a single auth inside a model shard.
 type scheduledAuth struct {
+	blockingReasons         sdk.CredentialBlockingSummary
 	id                      string // Immutable; safe to read from a published ready view.
 	meta                    *scheduledAuthMeta
 	auth                    *Auth
 	schedulerEligible       bool
 	state                   scheduledState
 	nextRetryAt             time.Time
+	retryRoundRegistered    bool
 	retryRoundEligible      bool
 	retryRoundCooldown      bool
 	retryRoundNext          time.Time
@@ -133,6 +135,7 @@ func (entry *scheduledAuth) RequestRetryOverride() (int, bool) {
 // dispatchAvailabilityAggregate stores request-independent retry-round state
 // for a provider/model shard.
 type dispatchAvailabilityAggregate struct {
+	reasons                    sdk.CredentialBlockingSummary
 	total                      int
 	cooldownCount              int
 	earliest                   time.Time
@@ -142,7 +145,13 @@ type dispatchAvailabilityAggregate struct {
 }
 
 func (a *dispatchAvailabilityAggregate) add(entry *scheduledAuth) {
-	if a == nil || entry == nil || !entry.retryRoundEligible {
+	if a == nil || entry == nil {
+		return
+	}
+	if entry.retryRoundRegistered {
+		a.reasons.Merge(entry.blockingReasons)
+	}
+	if !entry.retryRoundEligible {
 		return
 	}
 	a.total++
@@ -164,9 +173,10 @@ func (a *dispatchAvailabilityAggregate) add(entry *scheduledAuth) {
 }
 
 func (a *dispatchAvailabilityAggregate) merge(other dispatchAvailabilityAggregate) {
-	if a == nil || other.total == 0 {
+	if a == nil {
 		return
 	}
+	a.reasons.Merge(other.reasons)
 	a.total += other.total
 	a.cooldownCount += other.cooldownCount
 	a.inheritedRequestRetryCount += other.inheritedRequestRetryCount
@@ -181,6 +191,7 @@ func (a *dispatchAvailabilityAggregate) merge(other dispatchAvailabilityAggregat
 
 func (a dispatchAvailabilityAggregate) summary(now time.Time, defaultRequestRetry int) dispatchAvailabilitySummary {
 	summary := dispatchAvailabilitySummary{
+		reasons:       a.reasons,
 		now:           now,
 		total:         a.total,
 		cooldownCount: a.cooldownCount,
@@ -704,38 +715,19 @@ func (s *authScheduler) summarizeDispatchAvailability(providers []string, model 
 
 // mixedUnavailableErrorLocked synthesizes the mixed-provider cooldown or unavailable error.
 func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model string, predicate func(*scheduledAuth) bool) error {
-	// Build the candidate view before applying availability rules.
-	now := time.Now()
-	total := 0
-	cooldownCount := 0
-	earliest := time.Time{}
+	summary := dispatchAvailabilitySummary{now: time.Now()}
 	for _, providerKey := range providers {
 		providerState := s.providers[providerKey]
 		if providerState == nil {
 			continue
 		}
-		shard := providerState.ensureModelLocked(model, now)
+		shard := providerState.ensureModelLocked(model, summary.now)
 		if shard == nil {
 			continue
 		}
-		localTotal, localCooldownCount, localEarliest := shard.availabilitySummaryLocked(predicate)
-		total += localTotal
-		cooldownCount += localCooldownCount
-		if !localEarliest.IsZero() && (earliest.IsZero() || localEarliest.Before(earliest)) {
-			earliest = localEarliest
-		}
+		shard.addAvailabilityLocked(&summary, predicate)
 	}
-	if total == 0 {
-		return &Error{Code: "auth_not_found", Message: "no auth available"}
-	}
-	if cooldownCount == total && !earliest.IsZero() {
-		resetIn := earliest.Sub(now)
-		if resetIn < 0 {
-			resetIn = 0
-		}
-		return newModelCooldownError(model, "", resetIn)
-	}
-	return &Error{Code: "auth_unavailable", Message: "no auth available"}
+	return summary.unavailableError(model, "mixed")
 }
 
 // normalizeProviderKeys lowercases, trims, and de-duplicates provider keys while preserving order.
@@ -1011,9 +1003,11 @@ func (m *modelScheduler) refreshEntryStateLocked(entry *scheduledAuth, now time.
 	if entry == nil {
 		return
 	}
+	entry.blockingReasons = sdk.CredentialBlockingSummary{}
 	entry.state = scheduledStateBlocked
 	entry.nextRetryAt = time.Time{}
 	entry.schedulerEligible = false
+	entry.retryRoundRegistered = false
 	entry.retryRoundEligible = false
 	entry.retryRoundCooldown = false
 	entry.retryRoundNext = time.Time{}
@@ -1028,7 +1022,7 @@ func (m *modelScheduler) refreshEntryStateLocked(entry *scheduledAuth, now time.
 	entry.alphaSearchAllowed = credentialPolicyAllows(CredentialPolicyCodexAlphaSearchV1, entry.auth)
 	entry.schedulerEligible = entry.meta != nil && entry.meta.supportsModel(m.modelKey)
 	runtimeModelKey := m.runtimeModelKeyForAuth(entry.auth)
-	blockedModel, blocked, reason, next := dispatchModelBlockStatus(entry.auth, runtimeModelKey, m.modelKey, now)
+	blockedModel, blocked, reason, next := dispatchModelBlockStatus(entry.auth, runtimeModelKey, m.modelKey, now, &entry.blockingReasons)
 	switch {
 	case !blocked:
 		entry.state = scheduledStateReady
@@ -1041,7 +1035,8 @@ func (m *modelScheduler) refreshEntryStateLocked(entry *scheduledAuth, now time.
 		entry.state = scheduledStateBlocked
 		entry.nextRetryAt = next
 	}
-	if entry.meta == nil || !entry.meta.hasRegisteredModel(m.modelKey) {
+	entry.retryRoundRegistered = entry.meta != nil && entry.meta.hasRegisteredModel(m.modelKey)
+	if !entry.retryRoundRegistered {
 		return
 	}
 
@@ -1068,8 +1063,10 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 		m.entries[meta.auth.ID] = entry
 	}
 	previousState := entry.state
+	previousBlockingReasons := entry.blockingReasons
 	previousNextRetryAt := entry.nextRetryAt
 	previousSchedulerEligible := entry.schedulerEligible
+	previousRetryRoundRegistered := entry.retryRoundRegistered
 	previousRetryRoundEligible := entry.retryRoundEligible
 	previousRetryRoundCooldown := entry.retryRoundCooldown
 	previousRetryRoundNext := entry.retryRoundNext
@@ -1092,8 +1089,10 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 
 	if ok &&
 		previousState == entry.state &&
+		previousBlockingReasons == entry.blockingReasons &&
 		previousNextRetryAt.Equal(entry.nextRetryAt) &&
 		previousSchedulerEligible == entry.schedulerEligible &&
+		previousRetryRoundRegistered == entry.retryRoundRegistered &&
 		previousRetryRoundEligible == entry.retryRoundEligible &&
 		previousRetryRoundCooldown == entry.retryRoundCooldown &&
 		previousRetryRoundNext.Equal(entry.retryRoundNext) &&
@@ -1321,54 +1320,30 @@ func (p *mixedReadyPool) pick(strategy schedulerStrategy, predicate func(*schedu
 
 // unavailableErrorLocked returns the correct unavailable or cooldown error for the shard.
 func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicate func(*scheduledAuth) bool) error {
-	now := time.Now()
-	total, cooldownCount, earliest := m.availabilitySummaryLocked(predicate)
-	if total == 0 {
-		return &Error{Code: "auth_not_found", Message: "no auth available"}
-	}
-	if cooldownCount == total && !earliest.IsZero() {
-		providerForError := provider
-		if providerForError == "mixed" {
-			providerForError = ""
-		}
-		resetIn := earliest.Sub(now)
-		if resetIn < 0 {
-			resetIn = 0
-		}
-		return newModelCooldownError(model, providerForError, resetIn)
-	}
-	return &Error{Code: "auth_unavailable", Message: "no auth available"}
+	summary := dispatchAvailabilitySummary{now: time.Now()}
+	m.addAvailabilityLocked(&summary, predicate)
+	return summary.unavailableError(model, provider)
 }
 
-// availabilitySummaryLocked summarizes total candidates, cooldown count, and earliest retry time.
-func (m *modelScheduler) availabilitySummaryLocked(predicate func(*scheduledAuth) bool) (int, int, time.Time) {
-	// Keep validation before state changes so failures leave existing data intact.
+// addAvailabilityLocked counts only the candidates admitted by this request.
+func (m *modelScheduler) addAvailabilityLocked(summary *dispatchAvailabilitySummary, predicate func(*scheduledAuth) bool) {
 	if m == nil {
-		return 0, 0, time.Time{}
+		return
 	}
-	total := 0
-	cooldownCount := 0
-	earliest := time.Time{}
 	for _, entry := range m.entries {
-		if predicate != nil && !predicate(entry) {
+		if entry == nil || !entry.schedulerEligible || (predicate != nil && !predicate(entry)) {
 			continue
 		}
-		if entry == nil || !entry.schedulerEligible {
-			continue
-		}
-		total++
-		if entry.auth == nil {
-			continue
-		}
+		summary.total++
+		summary.reasons.Merge(entry.blockingReasons)
 		if entry.state != scheduledStateCooldown {
 			continue
 		}
-		cooldownCount++
-		if !entry.nextRetryAt.IsZero() && (earliest.IsZero() || entry.nextRetryAt.Before(earliest)) {
-			earliest = entry.nextRetryAt
+		summary.cooldownCount++
+		if !entry.nextRetryAt.IsZero() && (summary.earliest.IsZero() || entry.nextRetryAt.Before(summary.earliest)) {
+			summary.earliest = entry.nextRetryAt
 		}
 	}
-	return total, cooldownCount, earliest
 }
 
 // rebuildIndexesLocked reconstructs ready and blocked views from the current entry map.

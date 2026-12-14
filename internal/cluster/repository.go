@@ -17,6 +17,7 @@ import (
 	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/node"
@@ -99,6 +100,16 @@ func AuthToRecord(auth *coreauth.Auth) (*AuthRecord, error) {
 		return nil, fmt.Errorf("auth id %q and index %q must match", auth.ID, auth.Index)
 	}
 
+	// Config reconciliation and OAuth writes share the SDK's weight limits.
+	if errWeight := sdk.ValidateAuthWeight(&sdk.Auth{Attributes: auth.Attributes, Metadata: auth.Metadata}); errWeight != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCredentialValidation, errWeight)
+	}
+	if options, ok := auth.Metadata["credential_options"].(map[string]any); ok {
+		if errWeight := sdk.ValidateAuthWeight(&sdk.Auth{Metadata: options}); errWeight != nil {
+			return nil, fmt.Errorf("%w: %w", ErrCredentialValidation, errWeight)
+		}
+	}
+
 	rawJSON, errMarshal := json.Marshal(auth)
 	if errMarshal != nil {
 		return nil, errMarshal
@@ -160,6 +171,16 @@ func RecordToAuth(record *AuthRecord) (*coreauth.Auth, error) {
 	}
 	coreauth.ReconcileLegacyFileAuthKind(auth)
 	if auth.Metadata[appconfig.HomeCredentialConfigMetadataKey] != nil || strings.HasPrefix(auth.Attributes["source"], "config:") {
+		if appconfig.CredentialUsesDefaultBaseURL(auth.Metadata) {
+			if base := sdkconfig.DefaultCredentialBaseURL(auth.Provider); base == "" {
+				delete(auth.Attributes, "base_url")
+			} else {
+				if auth.Attributes == nil {
+					auth.Attributes = make(map[string]string)
+				}
+				auth.Attributes["base_url"] = base
+			}
+		}
 		// Admission runs before dispatch, so it must see the same SDK options
 		// even when the row was synthesized by an older Home.
 		provider, options, errOptions := appconfig.CredentialExecutionOptions(auth.Provider, auth.Attributes, auth.Metadata)

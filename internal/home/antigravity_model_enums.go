@@ -12,6 +12,8 @@ import (
 
 	moegojson "github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	log "github.com/sirupsen/logrus"
@@ -22,7 +24,7 @@ func init() {
 }
 
 const (
-	antigravityModelEnumScopeAttribute   = "antigravity_model_enum_scope"
+	antigravityModelEnumScopeAttribute   = sdk.AntigravityModelEnumHomeScopeAttribute
 	antigravityModelEnumKeyPrefix        = "antigravity:model-enums:v1:"
 	antigravityModelEnumSequenceKey      = "antigravity:model-enum-probe-sequence:v1"
 	antigravityModelEnumTTL              = 7 * 24 * time.Hour
@@ -37,21 +39,22 @@ func antigravityModelEnumScopeForMode(auth *coreauth.Auth, mode string) string {
 	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") || auth.ID == "" || auth.RuntimeProjection {
 		return ""
 	}
-	grantFP := antigravityAuthGrantFingerprint(auth)
+	credential := auth.AntigravityCredential()
+	grantFP := sdk.AntigravityAuthGrantFingerprint(credential)
 	if grantFP == "" {
 		return ""
 	}
 	// The durable identity version changes on a same-ID restoration; a domain-separated
 	// refresh grant fingerprint isolates credential replacements without fencing out
 	// ordinary access-token rotations.
-	identity := fmt.Sprintf("%q/%d/%q/%q/%q/%q", auth.ID, max(auth.CredentialIdentityVersion, 1), auth.CreatedAt.UTC().Format(time.RFC3339Nano), antigravityProjectID(auth), effectiveAntigravityV1InternalEndpoint(auth), grantFP)
+	identity := fmt.Sprintf("%q/%d/%q/%q/%q/%q", auth.ID, max(auth.CredentialIdentityVersion, 1), auth.CreatedAt.UTC().Format(time.RFC3339Nano), antigravityProjectID(auth), effectiveAntigravityV1InternalEndpoint(credential), grantFP)
 	// Business entries are policy-dependent, unlike the legacy consumer scope.
 	if isAntigravityBusinessAuth(auth) {
-		base, explicit := resolveAntigravityAICodeProbeBaseURL(auth)
-		identity += fmt.Sprintf("/business/%q/%q/%t/%q", extractAntigravityAuthMode(auth), base, explicit, resolveAntigravityAICodeQuotaProject(auth))
+		base, explicit := resolveAntigravityAICodeProbeBaseURL(credential)
+		identity += fmt.Sprintf("/business/%q/%q/%t/%q", sdk.AntigravityAuthMode(credential), base, explicit, sdk.ResolveAntigravityAICodeQuotaProject(credential))
 	}
 	if mode == config.AntigravityAICodeEndpointModeV1Alpha || mode == config.AntigravityAICodeEndpointModeAuto {
-		identity += "/catalog-route/" + antigravitySnapshotRouteFingerprintForMode(auth, mode)
+		identity += "/catalog-route/" + sdk.AntigravitySnapshotRouteFingerprintForMode(credential, mode)
 	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
 }
@@ -76,16 +79,10 @@ type antigravityModelEnumPublication struct {
 	adaptiveThinkingModels                     []string
 	thoughtCirculationModels                   []string
 	deferredToolLoadingModels                  []string
-	tieredModelIDs                             antigravityTieredModelIDs
+	tieredModelIDs                             *sdkgrant.AntigravityTieredModelConfig
 	midConversationDeveloperInstructionsModels []string
 	modelThinkingLevels                        map[string]string
-	aicodeExperiences                          map[string]string
-	aicodeSurfaceConfig                        *antigravityAICodeSurfaceConfig
-	aicodeUserTier                             string
-	aicodeUserTierEndpoint                     string
-	aicodeExperimentFlags                      map[string]bool
-	aicodeFlagsLoaded                          bool
-	routeFingerprint                           string
+	aicode                                     sdk.AntigravityAICodeCatalogMetadata
 	catalogEndpoint                            string
 }
 
@@ -129,9 +126,9 @@ func (r *Runtime) publishAntigravityModelEnums(ctx context.Context, authID, cach
 		return antigravityModelCapabilityHints{}, false
 	}
 	reconciledCurrentLocked := func(current antigravityCapabilityCacheEntry) antigravityModelCapabilityHints {
-		if strings.TrimSpace(entry.hints.grantFingerprint) != "" &&
-			strings.TrimSpace(current.hints.grantFingerprint) != "" &&
-			strings.TrimSpace(current.hints.grantFingerprint) != strings.TrimSpace(entry.hints.grantFingerprint) {
+		if strings.TrimSpace(entry.hints.GrantFingerprint) != "" &&
+			strings.TrimSpace(current.hints.GrantFingerprint) != "" &&
+			strings.TrimSpace(current.hints.GrantFingerprint) != strings.TrimSpace(entry.hints.GrantFingerprint) {
 			return antigravityModelCapabilityHints{}
 		}
 		return sanitizedAntigravityCapabilityHints(current)
@@ -161,12 +158,12 @@ func (r *Runtime) publishAntigravityModelEnums(ctx context.Context, authID, cach
 		}
 		entryRouteFP := strings.TrimSpace(current.snapshotRouteFingerprint)
 		if entryRouteFP == "" {
-			entryRouteFP = strings.TrimSpace(pending.routeFingerprint)
+			entryRouteFP = strings.TrimSpace(pending.aicode.RouteFingerprint)
 		}
 		winningRouteFP := strings.TrimSpace(res.winningMeta.RouteFingerprint)
 		sameRoute := res.hasWinningSnapshot && entryRouteFP != "" && winningRouteFP == entryRouteFP
 		if sameRoute {
-			if res.winningMeta.isEmpty() {
+			if res.winningMeta.IsEmpty() {
 				if res.winningMeta.catalogDenied {
 					current.hints = antigravityEmptyCatalog(current.hints)
 					current.expiresAt = time.Time{}
@@ -374,15 +371,7 @@ func buildAntigravityModelEnumSnapshotPayload(scope string, snapshot *antigravit
 	if models == nil {
 		models = make(map[string]string)
 	}
-	aicode := normalizeAntigravityAICodeCatalogMetadata(&antigravityAICodeCatalogMetadata{
-		Experiences:      snapshot.aicodeExperiences,
-		SurfaceConfig:    snapshot.aicodeSurfaceConfig,
-		UserTier:         snapshot.aicodeUserTier,
-		UserTierEndpoint: snapshot.aicodeUserTierEndpoint,
-		ExperimentFlags:  snapshot.aicodeExperimentFlags,
-		FlagsLoaded:      snapshot.aicodeFlagsLoaded,
-		RouteFingerprint: snapshot.routeFingerprint,
-	})
+	aicode := normalizeAntigravityAICodeCatalogMetadata(snapshot.aicode)
 	doc := ojson.NewDocString("{}")
 	if errSet := doc.Set("scope", scope); errSet != nil {
 		return nil, false
@@ -427,7 +416,7 @@ func buildAntigravityModelEnumSnapshotPayload(scope string, snapshot *antigravit
 			}
 		}
 	}
-	if !snapshot.tieredModelIDs.isEmpty() {
+	if !snapshot.tieredModelIDs.IsEmpty() {
 		if errSet := doc.Set("tieredModelIds", snapshot.tieredModelIDs); errSet != nil {
 			return nil, false
 		}
@@ -447,7 +436,7 @@ func buildAntigravityModelEnumSnapshotPayload(scope string, snapshot *antigravit
 			return nil, false
 		}
 	}
-	if !aicode.SurfaceConfig.isEmpty() {
+	if !aicode.SurfaceConfig.IsEmpty() {
 		if errSet := doc.Set("aicodeSurfaceConfig", aicode.SurfaceConfig); errSet != nil {
 			return nil, false
 		}
@@ -477,7 +466,8 @@ func buildAntigravityModelEnumSnapshotPayload(scope string, snapshot *antigravit
 			return nil, false
 		}
 	}
-	if fp := snapshot.catalogEndpoint; isAntigravityEndpointFingerprint(fp) {
+	// Only canonical SDK fingerprints may be stored in the shared snapshot.
+	if fp := snapshot.catalogEndpoint; fp != "" && sdk.AntigravityAICodeEndpointFingerprint(fp) == fp {
 		if errSet := doc.Set("catalogEndpoint", fp); errSet != nil {
 			return nil, false
 		}
@@ -630,7 +620,7 @@ func parseAntigravityKVModelCapabilityExtensions(snapshot ojson.Result) (map[str
 	if midRes := snapshot.Get("midConversationDeveloperInstructionsModelIds"); midRes.IsArray() {
 		for _, item := range midRes.Array() {
 			if item.Type == ojson.String {
-				if norm := normalizeAntigravityFetchedModelID(item.Str); norm != "" {
+				if norm := sdkgrant.NormalizeAntigravityModelID(item.Str); norm != "" {
 					if midConv == nil {
 						midConv = make(map[string]struct{})
 					}
@@ -643,8 +633,8 @@ func parseAntigravityKVModelCapabilityExtensions(snapshot ojson.Result) (map[str
 	if lvlRes := snapshot.Get("modelThinkingLevels"); lvlRes.IsObject() {
 		lvlRes.ForEach(func(k, v ojson.Result) bool {
 			if v.Type == ojson.String {
-				normKey := normalizeAntigravityFetchedModelID(k.Str)
-				normVal := normalizeAntigravityThinkingLevel(v.Str)
+				normKey := sdkgrant.NormalizeAntigravityModelID(k.Str)
+				normVal := sdkgrant.NormalizeAntigravityThinkingLevel(v.Str)
 				if normKey != "" && normVal != "" {
 					if thinkingLevels == nil {
 						thinkingLevels = make(map[string]string)
@@ -664,7 +654,7 @@ func sortedAntigravityModelIDSlice(set map[string]struct{}) []string {
 	}
 	out := make([]string, 0, len(set))
 	for id := range set {
-		if norm := normalizeAntigravityFetchedModelID(id); norm != "" {
+		if norm := sdkgrant.NormalizeAntigravityModelID(id); norm != "" {
 			out = append(out, norm)
 		}
 	}
@@ -698,7 +688,7 @@ func parseAntigravityAICodeMetadataFromOJSON(snapshot ojson.Result) antigravityA
 		if epRes := snapshot.Get("aicodeUserTierEndpoint"); epRes.Type == ojson.String {
 			trimmedEP := strings.TrimRight(strings.TrimSpace(epRes.Str), "/")
 			if trimmedEP != "" && len(trimmedEP) <= antigravityModelEnumMaxURLBytes {
-				userTierEndpoint = antigravityAICodeEndpointFingerprint(trimmedEP)
+				userTierEndpoint = sdk.AntigravityAICodeEndpointFingerprint(trimmedEP)
 			}
 		}
 	}
@@ -724,19 +714,24 @@ func parseAntigravityAICodeMetadataFromOJSON(snapshot ojson.Result) antigravityA
 			routeFP = strings.Clone(trimmedFP)
 		}
 	}
-	var surfaceConfig *antigravityAICodeSurfaceConfig
-	if sc, okSC := parseAntigravityAICodeSurfaceConfig(snapshot.Get("aicodeSurfaceConfig")); okSC {
-		surfaceConfig = sc
+	var surfaceConfig *sdkgrant.AICodeSurfaceConfig
+	if node := snapshot.Get("aicodeSurfaceConfig"); node.IsObject() {
+		// KV stores this subtree under a different key from fetchConfig.
+		if cfg, ok := sdkgrant.ParseAICodeConfig([]byte(`{"agySurfaceConfig":` + node.Raw + `}`)); ok {
+			surfaceConfig = cfg.SurfaceConfig
+		}
 	}
 	return antigravityAICodeCatalogMetadata{
-		Experiences:      experiences,
-		SurfaceConfig:    surfaceConfig,
-		UserTier:         userTier,
-		UserTierEndpoint: userTierEndpoint,
-		ExperimentFlags:  flags,
-		FlagsLoaded:      snapshot.Get("aicodeFlagsLoaded").Type == ojson.True,
-		RouteFingerprint: routeFP,
-		catalogDenied:    snapshot.Get("catalogDenied").Type == ojson.True,
+		AntigravityAICodeCatalogMetadata: sdk.AntigravityAICodeCatalogMetadata{
+			Experiences:      experiences,
+			SurfaceConfig:    surfaceConfig,
+			UserTier:         userTier,
+			UserTierEndpoint: userTierEndpoint,
+			ExperimentFlags:  flags,
+			FlagsLoaded:      snapshot.Get("aicodeFlagsLoaded").Type == ojson.True,
+			RouteFingerprint: routeFP,
+		},
+		catalogDenied: snapshot.Get("catalogDenied").Type == ojson.True,
 	}
 }
 
@@ -771,7 +766,7 @@ func (r *Runtime) lookupAntigravityKVAICodeMetadata(ctx context.Context, auth *c
 }
 
 func (r *Runtime) refreshAntigravityCachedAICodeFromKV(cacheKey, activeGrantFP, expectedRouteFP, expectedSnapshotRouteFP string, expectedRevision uint64, kvVersion int64, meta antigravityAICodeCatalogMetadata) {
-	if cacheKey == "" || meta.isEmpty() {
+	if cacheKey == "" || meta.IsEmpty() {
 		return
 	}
 	antigravityCapabilityMu.Lock()
@@ -786,8 +781,8 @@ func (r *Runtime) refreshAntigravityCachedAICodeFromKV(cacheKey, activeGrantFP, 
 	if current.aicodeMetadataRevoked && kvVersion <= current.revokedKVVersion {
 		return
 	}
-	if strings.TrimSpace(current.hints.grantFingerprint) != activeGrantFP ||
-		strings.TrimSpace(current.hints.routeFingerprint) != expectedRouteFP ||
+	if strings.TrimSpace(current.hints.GrantFingerprint) != activeGrantFP ||
+		strings.TrimSpace(current.hints.RouteFingerprint) != expectedRouteFP ||
 		(current.snapshotRouteFingerprint != "" && current.snapshotRouteFingerprint != expectedSnapshotRouteFP) {
 		return
 	}
@@ -833,8 +828,8 @@ func (r *Runtime) revokeAntigravityCachedAICodeFromKV(ctx context.Context, auth 
 		if !exists || current.pendingAICodeKVStrip != nil || current.pendingEnum != nil {
 			return
 		}
-		if strings.TrimSpace(current.hints.grantFingerprint) != activeGrantFP ||
-			strings.TrimSpace(current.hints.routeFingerprint) != expectedRouteFP ||
+		if strings.TrimSpace(current.hints.GrantFingerprint) != activeGrantFP ||
+			strings.TrimSpace(current.hints.RouteFingerprint) != expectedRouteFP ||
 			(current.snapshotRouteFingerprint != "" && current.snapshotRouteFingerprint != expectedSnapshotRouteFP) {
 			return
 		}
@@ -903,7 +898,7 @@ func (r *Runtime) LookupAntigravityAICodeFlags(ctx context.Context, auth *coreau
 		ctx = context.Background()
 	}
 	probeAuth := auth
-	if (probeAuth.RuntimeProjection || antigravityAuthGrantFingerprint(probeAuth) == "") && strings.TrimSpace(probeAuth.ID) != "" {
+	if (probeAuth.RuntimeProjection || sdk.AntigravityAuthGrantFingerprint(probeAuth.AntigravityCredential()) == "") && strings.TrimSpace(probeAuth.ID) != "" {
 		if r.clusterAdapter != nil && r.clusterAdapter.Enabled() {
 			if full, errFull := r.clusterAdapter.GetFullAuth(ctx, probeAuth.ID); errFull == nil && full != nil {
 				probeAuth = full
@@ -917,7 +912,8 @@ func (r *Runtime) LookupAntigravityAICodeFlags(ctx context.Context, auth *coreau
 	if probeAuth == nil || probeAuth.Disabled || probeAuth.Status == coreauth.StatusDisabled {
 		return nil, false
 	}
-	activeGrantFP := antigravityAuthGrantFingerprint(probeAuth)
+	credential := probeAuth.AntigravityCredential()
+	activeGrantFP := sdk.AntigravityAuthGrantFingerprint(credential)
 	if activeGrantFP == "" {
 		return nil, false
 	}
@@ -927,11 +923,12 @@ func (r *Runtime) LookupAntigravityAICodeFlags(ctx context.Context, auth *coreau
 	if antigravityCatalogKnownDenied(probeAuth, cfg, aicodeMode) {
 		return nil, false
 	}
-	expectedSnapshotRouteFP := antigravitySnapshotRouteFingerprintForMode(probeAuth, aicodeMode)
+	expectedSnapshotRouteFP := sdk.AntigravitySnapshotRouteFingerprintForMode(credential, aicodeMode)
 	proxyURL := r.antigravityModelFetchProxyURLWithConfig(probeAuth, cfg)
-	userAgent := resolveAntigravityModelUserAgent(probeAuth)
-	expectedRouteFP := antigravityCapabilityRouteFingerprintWithAICode(probeAuth, proxyURL, userAgent, aicodeMode)
-	cacheKey := r.antigravityCapabilityKeyForRoute(probeAuth, effectiveAntigravityV1InternalEndpoint(probeAuth), proxyURL, userAgent, aicodeMode)
+	userAgent := probeAuth.AntigravityUserAgent(cfg)
+	expectedRouteFP := antigravityCapabilityRouteFingerprintWithAICode(credential, proxyURL, userAgent, aicodeMode)
+	endpoint := effectiveAntigravityV1InternalEndpoint(credential)
+	cacheKey := r.antigravityCapabilityKeyForRoute(probeAuth, endpoint, proxyURL, userAgent, aicodeMode)
 
 	// 1. Check in-memory capability cache.
 	enumScope := antigravityModelEnumScopeForMode(probeAuth, aicodeMode)
@@ -951,8 +948,8 @@ func (r *Runtime) LookupAntigravityAICodeFlags(ctx context.Context, auth *coreau
 			(entry.pendingAICodeKVStrip.routeFingerprint == "" || entry.pendingAICodeKVStrip.routeFingerprint == expectedSnapshotRouteFP) {
 			return nil, false
 		}
-		grantRouteMatch := strings.TrimSpace(entry.hints.grantFingerprint) == activeGrantFP &&
-			strings.TrimSpace(entry.hints.routeFingerprint) == expectedRouteFP &&
+		grantRouteMatch := strings.TrimSpace(entry.hints.GrantFingerprint) == activeGrantFP &&
+			strings.TrimSpace(entry.hints.RouteFingerprint) == expectedRouteFP &&
 			(entry.snapshotRouteFingerprint == "" || entry.snapshotRouteFingerprint == expectedSnapshotRouteFP)
 		if grantRouteMatch {
 			if entry.aicodeMetadataRevoked {
@@ -997,10 +994,9 @@ func (r *Runtime) LookupAntigravityAICodeFlags(ctx context.Context, auth *coreau
 				return nil, false
 			}
 			if kvActive {
-				endpoint := effectiveAntigravityV1InternalEndpoint(probeAuth)
 				if meta.catalogDenied && kvVersion > 0 {
 					r.applyAntigravityKVCatalogDenial(ctx, probeAuth, endpoint, cacheKey, expectedRouteFP, expectedSnapshotRouteFP, enumScope, activeGrantFP, aicodeMode, kvVersion)
-				} else if meta.isEmpty() {
+				} else if meta.IsEmpty() {
 					r.revokeAntigravityCachedAICodeFromKV(ctx, probeAuth, cacheKey, endpoint, activeGrantFP, expectedRouteFP, expectedSnapshotRouteFP, kvVersion)
 				}
 				return nil, false
@@ -1020,11 +1016,10 @@ func (r *Runtime) LookupAntigravityAICodeFlags(ctx context.Context, auth *coreau
 	}
 
 	// 3. Fallback to persisted capability hints on the credential metadata when KV has no matching snapshot.
-	endpoint := effectiveAntigravityV1InternalEndpoint(probeAuth)
 	if persisted, okPersisted := parsePersistedAntigravityCapabilityHints(probeAuth.Metadata, antigravityProjectID(probeAuth), endpoint); okPersisted {
 		if persisted.AICodeFlagsLoaded &&
-			strings.TrimSpace(persisted.grantFingerprint) == activeGrantFP &&
-			strings.TrimSpace(persisted.routeFingerprint) == expectedRouteFP {
+			strings.TrimSpace(persisted.GrantFingerprint) == activeGrantFP &&
+			strings.TrimSpace(persisted.RouteFingerprint) == expectedRouteFP {
 			return maps.Clone(persisted.AICodeExperimentFlags), true
 		}
 	}

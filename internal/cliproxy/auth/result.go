@@ -360,15 +360,6 @@ func (m *Manager) reconcileCoveredCooldownAfterResult(ctx context.Context, authI
 	m.ReconcileRegistryModelStates(ctx, authID)
 }
 
-func hasActiveCredentialRetry(layers []sdk.CooldownStateRecord, at time.Time) bool {
-	for _, layer := range layers {
-		if layer.Model == "" && layer.CredentialRetryAfter.After(at) {
-			return true
-		}
-	}
-	return false
-}
-
 // adoptPersistedCredentialLocked replaces persisted credential fields while
 // retaining state that only exists in the local runtime. The caller must hold m.mu.
 func (m *Manager) adoptPersistedCredentialLocked(local, persisted *Auth) {

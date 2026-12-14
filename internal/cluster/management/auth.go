@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -347,31 +348,16 @@ func (h *Handler) synthesizeAPIKeyBody(key string, body []byte) ([]*coreauth.Aut
 	if errNormalizeIDs := cfg.NormalizeProviderCredentialIDs(); errNormalizeIDs != nil {
 		return nil, errNormalizeIDs
 	}
-	cfg.SanitizeGeminiKeys()
-	cfg.SanitizeInteractionsKeys()
-	cfg.SanitizeVertexCompatKeys()
-	cfg.SanitizeCodexKeys()
-	cfg.SanitizeXAIKeys()
-	cfg.SanitizeMetaKeys()
-	cfg.SanitizeClaudeKeys()
-	cfg.SanitizeOpenAICompatibility()
-	return synthesizeConfigAuths(cfg), nil
-}
-
-// synthesizeConfigAuths handles a synthesize config auths.
-func synthesizeConfigAuths(cfg *appconfig.Config) []*coreauth.Auth {
-	// Normalize source data before building the derived payload.
+	if errKeys := cfg.NormalizeCredentials(); errKeys != nil {
+		return nil, errKeys
+	}
 	now := time.Now().UTC()
 	sctx := &synthesizer.SynthesisContext{
 		Config:      cfg,
 		Now:         now,
 		IDGenerator: synthesizer.NewStableIDGenerator(),
 	}
-	auths, errSynthesize := synthesizer.NewConfigSynthesizer().Synthesize(sctx)
-	if errSynthesize != nil {
-		return nil
-	}
-	return auths
+	return synthesizer.NewConfigSynthesizer().Synthesize(sctx)
 }
 
 // replaceAPIKeyAuths handles a replace api key auths.
@@ -666,7 +652,7 @@ func apiKeyExcludedModels(auth *coreauth.Auth) []string {
 	if raw == "" {
 		return nil
 	}
-	return appconfig.NormalizeExcludedModels(strings.Split(raw, ","))
+	return sdkconfig.NormalizeExcludedModels(strings.Split(raw, ","))
 }
 
 // credentialAPIKeyModels extracts config-like model aliases from stored model metadata.

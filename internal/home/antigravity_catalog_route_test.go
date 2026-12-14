@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 )
@@ -75,7 +78,7 @@ func TestAntigravityExplicitCatalogOnlyFallsBackWhenProtocolUnsupported(t *testi
 			const mode = config.AntigravityAICodeEndpointModeV1Alpha
 			cfg := &config.Config{Antigravity: config.AntigravityConfig{AICodeEndpointMode: mode}}
 			rt := &Runtime{cfg: cfg}
-			hints, status, suppress := rt.probeAntigravityModelCatalog(t.Context(), auth, cfg, mode, effectiveAntigravityV1InternalBaseURLs(auth), "", "fixture-access", "fixture", "", "", "")
+			hints, status, suppress := rt.probeAntigravityModelCatalog(t.Context(), auth, cfg, mode, sdk.AntigravityEffectiveModelProbeBaseURLs(auth.AntigravityCredential()), "", "fixture-access", "fixture", "", "", "")
 			if !sawAlpha.Load() || status != tc.wantStatus || (legacyCalls.Load() == 1) != tc.legacy || legacyCalls.Load() > 1 {
 				t.Fatalf("unexpected protocol result: status=%v alpha=%v legacy=%d", status, sawAlpha.Load(), legacyCalls.Load())
 			}
@@ -90,7 +93,7 @@ func TestAntigravityExplicitCatalogOnlyFallsBackWhenProtocolUnsupported(t *testi
 				if tc.legacy {
 					endpoint, id = legacy.URL, "gemini-3-pro"
 				}
-				if _, ok := hints.ModelIDs[id]; !ok || len(hints.ModelIDs) != 1 || hints.catalogEndpoint != antigravityAICodeEndpointFingerprint(endpoint) {
+				if _, ok := hints.ModelIDs[id]; !ok || len(hints.ModelIDs) != 1 || hints.AICodeCatalogEndpoint != sdk.AntigravityAICodeEndpointFingerprint(endpoint) {
 					t.Fatalf("value was not bound to the selected catalog: %+v", hints)
 				}
 			}
@@ -167,8 +170,8 @@ func TestAntigravityCatalogDenialReplacesScopedSnapshot(t *testing.T) {
 		t.Fatalf("dispatch scope differs from publication scope: %v", errSanitize)
 	}
 	root := ojson.ParseBytes(adapter.raw)
-	if root.Get("scope").Str != scope || root.Get("catalogEndpoint").Str != antigravityAICodeEndpointFingerprint(alpha.URL) ||
-		root.Get("routeFingerprint").Str != antigravitySnapshotRouteFingerprintForMode(downstream, mode) {
+	if root.Get("scope").Str != scope || root.Get("catalogEndpoint").Str != sdk.AntigravityAICodeEndpointFingerprint(alpha.URL) ||
+		root.Get("routeFingerprint").Str != sdk.AntigravitySnapshotRouteFingerprintForMode(downstream.AntigravityCredential(), mode) {
 		t.Fatalf("snapshot was not bound to the dispatched route: %s", root.Raw)
 	}
 	noScope := auth.Clone()
@@ -209,6 +212,34 @@ func TestAntigravityCatalogDenialReplacesScopedSnapshot(t *testing.T) {
 	}
 }
 
+func TestAntigravitySnapshotOnlyPersistsCanonicalEndpointFingerprints(t *testing.T) {
+	const endpoint = "https://aicode.googleapis.com"
+	fp := sdk.AntigravityAICodeEndpointFingerprint(endpoint)
+	for _, tc := range []struct {
+		name, value, want string
+	}{
+		{"canonical", fp, fp},
+		{"raw endpoint", endpoint, ""},
+		{"userinfo", "https://user:password@aicode.googleapis.com", ""},
+		{"truncated", fp[:len(fp)-1], ""},
+		{"extra slash", fp + "/", ""},
+		{"empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, ok := buildAntigravityModelEnumSnapshotPayload("scope", &antigravityModelEnumPublication{
+				version: 1, catalogEndpoint: tc.value,
+			})
+			if !ok {
+				t.Fatal("snapshot encoding failed")
+			}
+			got := ojson.GetBytes(payload, "catalogEndpoint")
+			if got.Exists() != (tc.want != "") || got.Str != tc.want {
+				t.Error("unexpected catalog endpoint in snapshot")
+			}
+		})
+	}
+}
+
 func TestAntigravityExperienceMappingPrefersExactThenName(t *testing.T) {
 	cfg, ok := parseAntigravityAICodeConfig([]byte(`{
         "availableExperiences":[
@@ -233,5 +264,129 @@ func TestAntigravityExperienceMappingPrefersExactThenName(t *testing.T) {
 	}
 	if _, enabled := hints.ModelIDs["gemini-named"]; !enabled {
 		t.Error("invalid exact ID prevented the valid name from being used")
+	}
+}
+
+func TestAntigravityExperienceAliasDenials(t *testing.T) {
+	const enabled = `{"name":"exp-base","model":{"modelId":"gemini-base"},"surfaceConfig":{"clientModelEnumName":"MODEL_BASE"}}`
+	const legacy = `{"name":"exp-base","model":{"model_name":"models/gemini-base"},"surfaceConfig":{"clientModelEnumName":"MODEL_BASE"}}`
+	for _, tc := range []struct {
+		name        string
+		entries     string
+		unavailable bool
+		wantBase    bool
+	}{
+		{"disabled legacy name", `{"name":"exp-old","model":{"model_name":"models/gemini-base","enabled":false},"clientModelEnumName":"MODEL_OLD"},` + enabled, false, true},
+		{"legacy name only", legacy, false, true},
+		{"exact denial", legacy + `,{"name":"exp-old","disabled":true,"model":{"model_id":"gemini-base"}}`, false, false},
+		{"disabled experience name", enabled + `,{"name":"exp-base","model":{"modelId":"gemini-old","disabled":true}}`, false, false},
+		{"unavailable in baseline", enabled, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{
+				"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-live","exp-base","exp-old"],"defaultExperience":"exp-base"}},
+				"availableExperiences":[{"name":"exp-live","model":{"modelId":"gemini-live"},"surfaceConfig":{"clientModelEnumName":"MODEL_LIVE"}},` + tc.entries + `]
+			}`
+			cfg, ok := parseAntigravityAICodeConfig([]byte(body))
+			if !ok || sdkgrant.ValidateAICodeConfigCatalog(cfg) != nil {
+				t.Fatal("live experience must pass catalog validation")
+			}
+			var base antigravityModelCapabilityHints
+			if tc.unavailable {
+				base.denyCatalogModel("gemini-base")
+			}
+			out := mergeAntigravityAICodeConfigIntoHints(base, cfg, nil, true)
+			if _, okBase := out.ModelIDs["gemini-base"]; okBase != tc.wantBase || (out.ModelEnums["gemini-base"] == "MODEL_BASE") != tc.wantBase {
+				t.Errorf("model authorization = %v, enums = %v", okBase, out.ModelEnums)
+			}
+			wantName := ""
+			if tc.wantBase {
+				wantName = "exp-base"
+			}
+			for _, key := range []string{"gemini-base", "models/gemini-base", "model_base"} {
+				if got := out.AICodeExperiences[key]; got != wantName {
+					t.Errorf("mapping for %q = %q", key, got)
+				}
+			}
+			if out.AICodeExperiences["model_old"] != "" || out.ModelEnums["gemini-live"] != "MODEL_LIVE" || out.AICodeSurfaceConfig.IsEmpty() {
+				t.Fatalf("unexpected catalog: %+v", out)
+			}
+			group := out.AICodeSurfaceConfig.AgentExperiences
+			if group == nil || !slices.Contains(group.ExperienceNames, "exp-live") ||
+				slices.Contains(group.ExperienceNames, "exp-base") != tc.wantBase || group.DefaultExperience != wantName {
+				t.Fatalf("agent experiences = %+v", group)
+			}
+			if tc.name == "disabled legacy name" && slices.Contains(group.ExperienceNames, "exp-old") {
+				t.Fatal("disabled legacy name retained in agent experiences")
+			}
+		})
+	}
+}
+
+func TestAntigravityCatalogPreservesSDKExperienceAliases(t *testing.T) {
+	cfg, ok := sdkgrant.ParseAICodeConfig([]byte(antigravityRouteTestAlphaConfig))
+	if !ok {
+		t.Fatal("invalid config fixture")
+	}
+	// A newer SDK may provide additional aliases that Home does not know about.
+	cfg.ModelToExperience["sdk-alias"] = "exp-flash"
+	projectAntigravityCatalogAliases(cfg)
+	out := mergeAntigravityAICodeConfigIntoHints(antigravityModelCapabilityHints{}, cfg, nil, true)
+	if out.AICodeExperiences["sdk-alias"] != "exp-flash" || out.AICodeExperiences["models/gemini-3-flash"] != "exp-flash" {
+		t.Errorf("SDK and Home aliases did not survive merge: %v", out.AICodeExperiences)
+	}
+}
+
+func TestAntigravityCatalogRouteFiltersDeniedExperiences(t *testing.T) {
+	installAntigravityCatalogRouteTestTokenEndpoint(t)
+	legacy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"models":{"gemini-live":{"model":"MODEL_LIVE"},"gemini-off":{"enabled":false}}}`)
+	}))
+	t.Cleanup(legacy.Close)
+	alpha := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == antigravityAICodeFetchLicensesPath {
+			_, _ = fmt.Fprint(w, `{"licenses":[{"userTier":"g1-pro-tier"}]}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{
+			"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-live","exp-business","exp-off"]}},
+			"availableExperiences":[
+				{"name":"exp-live","model":{"modelId":"gemini-live"},"surfaceConfig":{"clientModelEnumName":"MODEL_LIVE"}},
+				{"name":"exp-business","model":{"modelId":"gemini-pro-orchestrator"},"surfaceConfig":{"clientModelEnumName":"MODEL_ORCHESTRATOR"}},
+				{"name":"exp-off","model":{"modelId":"gemini-off"},"surfaceConfig":{"clientModelEnumName":"MODEL_OFF"}}
+			]
+		}`)
+	}))
+	t.Cleanup(alpha.Close)
+	t.Setenv("AICODE_ENDPOINT_URL", alpha.URL)
+	t.Setenv("USE_AICODE", "")
+	for _, tc := range []struct {
+		name, mode, authMode string
+		wantNames            []string
+	}{
+		{"consumer", config.AntigravityAICodeEndpointModeV1Alpha, "", []string{"exp-live", "exp-off"}},
+		{"business", config.AntigravityAICodeEndpointModeV1Alpha, "business_licensed_enterprise", []string{"exp-live", "exp-business", "exp-off"}},
+		{"auto with v1internal denials", config.AntigravityAICodeEndpointModeAuto, "", []string{"exp-live"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAntigravityCapabilityCache()
+			t.Cleanup(resetAntigravityCapabilityCache)
+			auth := antigravityCatalogRouteTestAuth(legacy.URL)
+			auth.Metadata["auth_mode"] = tc.authMode
+			cfg := &config.Config{Antigravity: config.AntigravityConfig{AICodeEndpointMode: tc.mode}}
+			rt := &Runtime{cfg: cfg}
+			out, status, _ := rt.probeAntigravityModelCatalog(t.Context(), auth, cfg, tc.mode, sdk.AntigravityEffectiveModelProbeBaseURLs(auth.AntigravityCredential()), "", "fixture-access", "fixture", "", "", "")
+			if status != antigravityProbeStatusSuccess || out.AICodeSurfaceConfig.IsEmpty() || out.AICodeSurfaceConfig.AgentExperiences == nil {
+				t.Fatalf("missing agent experiences, probe status = %v", status)
+			}
+			if names := out.AICodeSurfaceConfig.AgentExperiences.ExperienceNames; !slices.Equal(names, tc.wantNames) {
+				t.Errorf("agent experiences = %v, want %v", names, tc.wantNames)
+			}
+			for key, name := range out.AICodeExperiences {
+				if !slices.Contains(tc.wantNames, name) {
+					t.Errorf("denied experience %q retained for %q", name, key)
+				}
+			}
+		})
 	}
 }

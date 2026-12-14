@@ -434,6 +434,12 @@ func run() int {
 			}
 			return currentConfig.ProxyURL
 		},
+		AntigravityUserAgentPlatformProvider: func() string {
+			if currentConfig := rt.Config(); currentConfig != nil {
+				return currentConfig.Antigravity.UserAgentPlatform
+			}
+			return ""
+		},
 		AntigravityAICodeEndpointModeProvider: func() string {
 			currentConfig := rt.Config()
 			if currentConfig == nil {

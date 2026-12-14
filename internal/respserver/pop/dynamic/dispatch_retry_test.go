@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -236,4 +237,19 @@ func (dispatchRetryAfterTestError) ErrorMessage() string { return "all credentia
 func (e dispatchRetryAfterTestError) RetryAfter() *time.Duration {
 	value := e.retryAfter
 	return &value
+}
+
+func TestBuildDispatchErrorJSONOnlyIncludesMixedBlockingReasons(t *testing.T) {
+	err := &coreauth.Error{Code: "auth_unavailable", Message: "no auth available",
+		CredentialBlockingSummary: sdk.CredentialBlockingSummary{TemporaryOverload: 2, QuotaCooldown: 1}}
+	payload := buildDispatchErrorJSON(nil, err)
+	if ojson.Get(payload, "error.type").String() != "auth_unavailable" ||
+		ojson.Get(payload, "error.blocking_reasons.temporary_overload").Int() != 2 ||
+		ojson.Get(payload, "error.blocking_reasons.quota_cooldown").Int() != 1 {
+		t.Fatalf("missing structured reasons: %s", payload)
+	}
+	err.QuotaCooldown = 0
+	if ojson.Get(buildDispatchErrorJSON(nil, err), "error.blocking_reasons").Exists() {
+		t.Fatal("single cause should keep the original response")
+	}
 }

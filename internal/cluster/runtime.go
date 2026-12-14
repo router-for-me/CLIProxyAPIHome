@@ -11,6 +11,7 @@ import (
 
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
+	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/node"
 	"gorm.io/gorm"
@@ -788,6 +789,10 @@ func authIndexFromRecord(record *AuthRecord, auth *coreauth.Auth) AuthIndex {
 		item.Quota = auth.Quota
 		item.ModelStates = auth.ModelStates
 		item.Attributes = cloneStringMap(auth.Attributes)
+		// The SDK may have changed or removed an implicit endpoint since the last write.
+		if base, present := item.Attributes["base_url"]; present || appconfig.CredentialUsesDefaultBaseURL(auth.Metadata) {
+			item.BaseURL = base
+		}
 		if item.Attributes[sdk.AttributeAuthKind] != "" && sdk.IsCodexUseSIWC(&view) {
 			item.Attributes[sdk.AttributeAuthKind] = sdk.AuthKindOAuth
 		}
@@ -868,17 +873,6 @@ func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 	}
 	if raw, ok := auth.Metadata[antigravityCapabilityHintsMetadataKey]; ok && raw != nil {
 		metadata[antigravityCapabilityHintsMetadataKey] = cloneMetadataValue(raw)
-	}
-	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
-		if value, exists := auth.Metadata["aicode_scope_granted"]; exists {
-			granted, _ := value.(bool)
-			metadata["aicode_scope_granted"] = granted
-		}
-		for _, key := range []string{"project_id", "projectId", "project", "base_url", "user_agent", "auth_mode", "authMode"} {
-			if s, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(s) != "" {
-				metadata[key] = strings.TrimSpace(s)
-			}
-		}
 	}
 	if strings.EqualFold(strings.TrimSpace(auth.Provider), "copilot") {
 		for _, key := range []string{"base_url", "account_id"} {

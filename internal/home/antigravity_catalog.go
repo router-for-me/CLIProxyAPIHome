@@ -6,68 +6,77 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
 
-type antigravityTieredModelIDs struct {
-	FlashLite []string `json:"flashLite,omitempty"`
-	Flash     []string `json:"flash,omitempty"`
-	Pro       []string `json:"pro,omitempty"`
-}
-
-func (t antigravityTieredModelIDs) isEmpty() bool {
-	return len(t.FlashLite) == 0 && len(t.Flash) == 0 && len(t.Pro) == 0
-}
-
-func (t antigravityTieredModelIDs) clone() antigravityTieredModelIDs {
-	return antigravityTieredModelIDs{slices.Clone(t.FlashLite), slices.Clone(t.Flash), slices.Clone(t.Pro)}
-}
-
-func parseAntigravityTieredModelIDs(root ojson.Result) (antigravityTieredModelIDs, bool) {
-	node := antigravityCatalogField(root, "tieredModelIds", "tiered_model_ids")
-	if !node.Exists() || node.Type == ojson.Null {
-		return antigravityTieredModelIDs{}, true
+// The SDK parses the catalog. Home also accepts legacy capability names and
+// must distinguish an unusable response from an explicitly empty catalog.
+func parseAntigravityModelCapabilityHints(body []byte) (antigravityModelCapabilityHints, bool) {
+	catalog, ok := sdkgrant.ParseAntigravityModelCapabilityHints(body)
+	if !ok {
+		return antigravityModelCapabilityHints{}, false
 	}
-	if !node.IsObject() {
-		return antigravityTieredModelIDs{}, false
-	}
-	parse := func(list ojson.Result) ([]string, bool) {
-		if !list.Exists() || list.Type == ojson.Null {
-			return nil, true
-		}
-		if !list.IsArray() {
-			return nil, false
-		}
-		items := list.Array()
-		if len(items) > antigravityMaxCatalogModels {
-			return nil, false
-		}
-		seen := make(map[string]struct{}, len(items))
-		var ids []string
-		for _, item := range items {
-			if item.Type != ojson.String {
-				return nil, false
+	hints := antigravityModelCapabilityHints{AntigravityModelCapabilityHints: catalog}
+	if hints.ModelIDs != nil {
+		maps.DeleteFunc(hints.UnavailableModelIDs, func(id string, _ struct{}) bool {
+			return !validAntigravityCatalogID(id)
+		})
+		hasEntries := false
+		ojson.GetBytes(body, "models").ForEach(func(key, model ojson.Result) bool {
+			hasEntries = true
+			id := sdkgrant.NormalizeAntigravityModelID(key.Str)
+			if _, listed := hints.CatalogModels[id]; !listed || !model.IsObject() {
+				return true
 			}
-			id := normalizeAntigravityFetchedModelID(item.Str)
-			if _, exists := seen[id]; !exists && validAntigravityCatalogID(id) {
-				seen[id] = struct{}{}
-				ids = append(ids, id)
+			if visibility := model.Get("visibility"); visibility.Exists() && visibility.Type != ojson.Null && visibility.Type != ojson.String {
+				hints.denyCatalogModel(id)
+				return true
+			}
+			addLegacy := func(camel, snake string, set *map[string]struct{}) {
+				if model.Get(snake).Type != ojson.True || model.Get(camel).Type != ojson.Null {
+					return
+				}
+				if *set == nil {
+					*set = make(map[string]struct{})
+				}
+				(*set)[id] = struct{}{}
+			}
+			addLegacy("supportsAdaptiveThinking", "supports_adaptive_thinking", &hints.AdaptiveThinkingModelIDs)
+			addLegacy("supportsThoughtCirculation", "supports_thought_circulation", &hints.ThoughtCirculationModelIDs)
+			addLegacy("supportsDeferredToolLoading", "supports_deferred_tool_loading", &hints.DeferredToolLoadingModelIDs)
+			return true
+		})
+		if hasEntries && len(hints.CatalogModels) == 0 && len(hints.UnavailableModelIDs) == 0 {
+			return antigravityModelCapabilityHints{}, false
+		}
+		// ModelIDs also includes untyped entries in standalone CPA. Only
+		// catalog objects can authorize a model in Home's shared snapshot.
+		for id := range hints.ModelIDs {
+			if _, listed := hints.CatalogModels[id]; !listed {
+				delete(hints.ModelIDs, id)
+				delete(hints.AdaptiveThinkingModelIDs, id)
+				delete(hints.ThoughtCirculationModelIDs, id)
+				delete(hints.DeferredToolLoadingModelIDs, id)
+				delete(hints.MidConversationDeveloperInstructionsModelIDs, id)
+				delete(hints.ModelThinkingLevels, id)
 			}
 		}
-		return ids, true
+		maps.DeleteFunc(hints.ModelEnums, func(id, _ string) bool {
+			_, listed := hints.ModelIDs[sdkgrant.NormalizeAntigravityModelID(id)]
+			return !listed
+		})
 	}
-	lite, okLite := parse(antigravityCatalogField(node, "flashLite", "flash_lite"))
-	flash, okFlash := parse(node.Get("flash"))
-	pro, okPro := parse(node.Get("pro"))
-	return antigravityTieredModelIDs{lite, flash, pro}, okLite && okFlash && okPro
-}
-
-func antigravityCatalogField(node ojson.Result, camel, snake string) ojson.Result {
-	if field := node.Get(camel); field.Exists() && field.Type != ojson.Null {
-		return field
+	if tiers := hints.TieredModelIDs; tiers != nil {
+		invalid := func(id string) bool { return !validAntigravityCatalogID(id) }
+		tiers.FlashLite = slices.DeleteFunc(tiers.FlashLite, invalid)
+		tiers.Flash = slices.DeleteFunc(tiers.Flash, invalid)
+		tiers.Pro = slices.DeleteFunc(tiers.Pro, invalid)
 	}
-	return node.Get(snake)
+	hints.filterDeniedCatalogModels()
+	return hints, true
 }
 
 func validAntigravityCatalogID(id string) bool {
@@ -76,32 +85,8 @@ func validAntigravityCatalogID(id string) bool {
 	}) < 0
 }
 
-func unavailableAntigravityCatalogModel(node ojson.Result) bool {
-	for _, key := range []string{"disabled", "isInternal", "is_internal", "internal", "internalOnly", "internal_only"} {
-		if v := node.Get(key); v.Exists() && v.Type != ojson.Null && v.Type != ojson.False {
-			return true
-		}
-	}
-	for _, key := range []string{"authorized", "available", "public", "isPublic", "is_public"} {
-		if v := node.Get(key); v.Exists() && v.Type != ojson.Null && v.Type != ojson.True {
-			return true
-		}
-	}
-	if v := node.Get("visibility"); v.Exists() && v.Type != ojson.Null {
-		switch strings.ToUpper(strings.TrimSpace(v.Str)) {
-		case "PUBLIC", "AUTHORIZED":
-			return false
-		case "":
-			return v.Type != ojson.String
-		default:
-			return true
-		}
-	}
-	return false
-}
-
 func isAntigravityBusinessAuth(auth *coreauth.Auth) bool {
-	switch extractAntigravityAuthMode(auth) {
+	switch sdk.AntigravityAuthMode(auth.AntigravityCredential()) {
 	case "business_agent_platform_paygo", "business_licensed_enterprise":
 		return true
 	default:
@@ -129,23 +114,23 @@ func (h *antigravityModelCapabilityHints) denyCatalogModel(id string) {
 	if !validAntigravityCatalogID(id) {
 		return
 	}
-	if h.unavailableModelIDs == nil {
-		h.unavailableModelIDs = make(map[string]struct{})
+	if h.UnavailableModelIDs == nil {
+		h.UnavailableModelIDs = make(map[string]struct{})
 	}
-	h.unavailableModelIDs[id] = struct{}{}
+	h.UnavailableModelIDs[id] = struct{}{}
 }
 
 func (h *antigravityModelCapabilityHints) filterDeniedCatalogModels() {
-	if len(h.unavailableModelIDs) == 0 {
+	if len(h.UnavailableModelIDs) == 0 {
 		return
 	}
 	blocked := func(id string) bool {
-		_, denied := h.unavailableModelIDs[normalizeAntigravityFetchedModelID(id)]
+		_, denied := h.UnavailableModelIDs[sdkgrant.NormalizeAntigravityModelID(id)]
 		return denied
 	}
-	for id := range h.unavailableModelIDs {
+	for id := range h.UnavailableModelIDs {
 		delete(h.ModelIDs, id)
-		delete(h.catalogModels, id)
+		delete(h.CatalogModels, id)
 		delete(h.WebSearchModelIDs, id)
 		delete(h.AdaptiveThinkingModelIDs, id)
 		delete(h.ThoughtCirculationModelIDs, id)
@@ -153,18 +138,19 @@ func (h *antigravityModelCapabilityHints) filterDeniedCatalogModels() {
 		delete(h.MidConversationDeveloperInstructionsModelIDs, id)
 		delete(h.ModelThinkingLevels, id)
 		delete(h.AICodeExperiences, id)
+		delete(h.AICodeExperiences, "models/"+id)
 	}
-	maps.DeleteFunc(h.modelEnums, func(id, _ string) bool { return blocked(id) })
-	maps.DeleteFunc(h.thinkingWebSearch, func(id string, _ bool) bool { return blocked(id) })
-	for group, levels := range h.thinkingGroups {
+	maps.DeleteFunc(h.ModelEnums, func(id, _ string) bool { return blocked(id) })
+	maps.DeleteFunc(h.ThinkingWebSearch, func(id string, _ bool) bool { return blocked(id) })
+	for group, levels := range h.ThinkingGroups {
 		maps.DeleteFunc(levels, func(level string, _ int) bool { return blocked(group + "-" + level) })
 		if len(levels) == 0 || blocked(group) {
-			delete(h.thinkingGroups, group)
+			delete(h.ThinkingGroups, group)
 		}
 	}
 	var deniedAliases []string
 	for id, target := range h.DeprecatedModelReroutes {
-		resolvedID, _, _ := h.resolveDeprecatedModel(id)
+		resolvedID, _, _ := h.ResolveDeprecatedModel(id)
 		if blocked(id) || blocked(target) || blocked(resolvedID) {
 			deniedAliases = append(deniedAliases, id)
 		}
@@ -173,93 +159,37 @@ func (h *antigravityModelCapabilityHints) filterDeniedCatalogModels() {
 		delete(h.DeprecatedModelReroutes, id)
 		delete(h.DeprecatedModelEnums, id)
 	}
-	h.TieredModelIDs.FlashLite = slices.DeleteFunc(h.TieredModelIDs.FlashLite, blocked)
-	h.TieredModelIDs.Flash = slices.DeleteFunc(h.TieredModelIDs.Flash, blocked)
-	h.TieredModelIDs.Pro = slices.DeleteFunc(h.TieredModelIDs.Pro, blocked)
-}
-
-func antigravityCatalogText(value string) string {
-	value = strings.TrimSpace(value)
-	if len(value) > 4096 {
-		return ""
+	if tiers := h.TieredModelIDs; tiers != nil {
+		tiers.FlashLite = slices.DeleteFunc(tiers.FlashLite, blocked)
+		tiers.Flash = slices.DeleteFunc(tiers.Flash, blocked)
+		tiers.Pro = slices.DeleteFunc(tiers.Pro, blocked)
 	}
-	return strings.Clone(value)
-}
-
-func antigravityCatalogLimit(node ojson.Result) int {
-	limit, okLimit := parseAntigravityExactJSONInt64(node)
-	if !okLimit || limit <= 0 || limit > 1<<31-1 {
-		return 0
-	}
-	return int(limit)
-}
-
-func antigravityCatalogMIMETypes(mimes []string) []string {
-	var out []string
-	for _, mime := range mimes {
-		kind, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(mime)), "/")
-		switch kind {
-		case "image", "audio", "video", "text":
-		case "application":
-			if !strings.EqualFold(strings.TrimSpace(mime), "application/pdf") {
-				continue
-			}
-			kind = "document"
-		default:
-			continue
-		}
-		if !slices.Contains(out, kind) {
-			out = append(out, kind)
-		}
-	}
-	slices.Sort(out)
-	return out
-}
-
-func (h *antigravityModelCapabilityHints) addCatalogModel(id string, model ModelInfo) {
-	// Keep legacy listing behavior for entries that carry no model description or limits.
-	if !isAntigravityBusinessModel(id) && model.DisplayName == "" && model.Description == "" && model.ContextLength == 0 &&
-		model.MaxCompletionTokens == 0 && len(model.SupportedInputModalities) == 0 && len(model.SupportedOutputModalities) == 0 && model.Thinking == nil {
-		return
-	}
-	if prior := h.catalogModels[id]; prior != nil {
-		if prior.DisplayName != "" {
-			model.DisplayName = prior.DisplayName
-		}
-		if prior.Description != "" {
-			model.Description = prior.Description
-		}
-		if prior.ContextLength > 0 {
-			model.ContextLength = prior.ContextLength
-		}
-		if prior.MaxCompletionTokens > 0 {
-			model.MaxCompletionTokens = prior.MaxCompletionTokens
-		}
-		if len(prior.SupportedInputModalities) > 0 {
-			model.SupportedInputModalities = prior.SupportedInputModalities
-		}
-		if len(prior.SupportedOutputModalities) > 0 {
-			model.SupportedOutputModalities = prior.SupportedOutputModalities
-		}
-		if prior.Thinking != nil {
-			model.Thinking = prior.Thinking
-		}
-	}
-	if h.catalogModels == nil {
-		h.catalogModels = make(map[string]*ModelInfo)
-	}
-	h.catalogModels[id] = &model
 }
 
 func (h antigravityModelCapabilityHints) publicCatalogModels(business bool) []*ModelInfo {
 	var models []*ModelInfo
-	for _, id := range slices.Sorted(maps.Keys(h.catalogModels)) {
+	for _, id := range slices.Sorted(maps.Keys(h.CatalogModels)) {
 		if _, allowed := h.ModelIDs[id]; !allowed || (!business && isAntigravityBusinessModel(id)) {
 			continue
 		}
-		model := cloneAntigravityModelInfo(h.catalogModels[id])
-		model.ID, model.Name = id, id
-		model.Object, model.OwnedBy, model.Type = "model", "antigravity", "antigravity"
+		entry := h.CatalogModels[id]
+		// Keep legacy listing behavior for entries without a public descriptor.
+		if !isAntigravityBusinessModel(id) && entry.DisplayName == "" && entry.Description == "" && entry.InputTokenLimit == 0 &&
+			entry.OutputTokenLimit == 0 && len(entry.InputModalities) == 0 && len(entry.OutputModalities) == 0 && len(entry.ThinkingLevels) == 0 {
+			continue
+		}
+		model := &ModelInfo{
+			ID: id, Name: id, Object: "model", OwnedBy: "antigravity", Type: "antigravity",
+			DisplayName: entry.DisplayName, Description: entry.Description,
+			ContextLength: entry.InputTokenLimit, MaxCompletionTokens: entry.OutputTokenLimit,
+			SupportedInputModalities:  slices.Clone(entry.InputModalities),
+			SupportedOutputModalities: slices.Clone(entry.OutputModalities),
+		}
+		slices.Sort(model.SupportedInputModalities)
+		slices.Sort(model.SupportedOutputModalities)
+		if len(entry.ThinkingLevels) > 0 {
+			model.Thinking = &registry.ThinkingSupport{Levels: slices.Clone(entry.ThinkingLevels)}
+		}
 		if model.DisplayName == "" {
 			model.DisplayName = id
 		}
@@ -268,84 +198,12 @@ func (h antigravityModelCapabilityHints) publicCatalogModels(business bool) []*M
 	return models
 }
 
-func (m antigravityAICodeConfigModel) catalogModel() ModelInfo {
-	out := ModelInfo{DisplayName: m.DisplayName, Description: m.Description, ContextLength: max(0, m.InputTokenLimit), MaxCompletionTokens: max(0, m.OutputTokenLimit)}
-	inputs := slices.Clone(m.AgySupportedMimeTypes)
-	var outputs []string
-	for _, feature := range m.SupportedFeatures {
-		switch feature {
-		case "IMAGE_INPUT":
-			inputs = append(inputs, "image/*")
-		case "AUDIO_INPUT":
-			inputs = append(inputs, "audio/*")
-		case "VIDEO_INPUT":
-			inputs = append(inputs, "video/*")
-		case "DOCUMENT_INPUT":
-			inputs = append(inputs, "application/pdf")
-		case "IMAGE_OUTPUT":
-			outputs = append(outputs, "image/*")
-		case "AUDIO_OUTPUT":
-			outputs = append(outputs, "audio/*")
-		}
-	}
-	out.SupportedInputModalities = antigravityCatalogMIMETypes(inputs)
-	out.SupportedOutputModalities = antigravityCatalogMIMETypes(outputs)
-	var levels []string
-	for _, raw := range m.SupportedThinkingLevels {
-		if level := normalizeAntigravityThinkingLevel(raw); level != "" && !slices.Contains(levels, level) {
-			levels = append(levels, level)
-		}
-	}
-	if len(levels) > 0 {
-		out.Thinking = &registry.ThinkingSupport{Levels: levels}
-	}
-	return out
-}
-
-func (h *antigravityModelCapabilityHints) addV1InternalCatalogModel(id string, node ojson.Result) {
-	var mimes []string
-	antigravityCatalogField(node, "supportedMimeTypes", "supported_mime_types").ForEach(func(k, v ojson.Result) bool {
-		if v.Type == ojson.True {
-			mimes = append(mimes, k.Str)
-		}
-		return true
-	})
-	h.addCatalogModel(id, ModelInfo{
-		DisplayName:              antigravityCatalogText(antigravityCatalogField(node, "displayName", "display_name").Str),
-		Description:              antigravityCatalogText(node.Get("description").Str),
-		ContextLength:            antigravityCatalogLimit(antigravityCatalogField(node, "maxTokens", "max_tokens")),
-		MaxCompletionTokens:      antigravityCatalogLimit(antigravityCatalogField(node, "maxOutputTokens", "max_output_tokens")),
-		SupportedInputModalities: antigravityCatalogMIMETypes(mimes),
-	})
-}
-
 func validAntigravityCatalogKey(raw string) string {
-	id := normalizeAntigravityFetchedModelID(raw)
+	id := sdkgrant.NormalizeAntigravityModelID(raw)
 	if !validAntigravityCatalogID(id) {
 		return ""
 	}
 	return id
-}
-
-func (m antigravityAICodeConfigModel) exactCatalogID() string {
-	if m.modelIDFromName {
-		return ""
-	}
-	return validAntigravityCatalogKey(m.ModelID)
-}
-
-func (m antigravityAICodeConfigModel) catalogID() string {
-	if exact := m.exactCatalogID(); exact != "" {
-		return exact
-	}
-	return validAntigravityCatalogKey(strings.TrimPrefix(strings.TrimSpace(m.Name), "models/"))
-}
-
-func (exp antigravityAICodeExperience) catalogID() string {
-	if exp.Model == nil {
-		return ""
-	}
-	return exp.Model.catalogID()
 }
 
 func antigravityCatalogModelExcluded(id string, excluded []string) bool {
@@ -357,84 +215,128 @@ func antigravityCatalogModelExcluded(id string, excluded []string) bool {
 	return false
 }
 
-func (cfg *antigravityAICodeConfigResponse) deniedModelIDs() map[string]struct{} {
-	enabledExact := make(map[string]struct{})
-	for _, m := range cfg.AvailableModels {
-		if id := m.exactCatalogID(); !m.Disabled && id != "" {
-			enabledExact[id] = struct{}{}
+// projectAntigravityCatalogAliases preserves Home's distinction between a model
+// published under its own ID and one advertised through a legacy name alias.
+// The SDK already decodes both spellings into ModelID, so only the original
+// response can tell which entries may override a shared alias.
+func projectAntigravityCatalogAliases(cfg *sdkgrant.AICodeConfigResponse) {
+	root := ojson.ParseBytes(cfg.RawBody)
+	field := func(node ojson.Result, camel, snake string) ojson.Result {
+		if v := node.Get(camel); v.Type != ojson.Null {
+			return v
 		}
+		return node.Get(snake)
 	}
-	for _, exp := range cfg.AvailableExperiences {
-		if !exp.Disabled && exp.Model != nil && !exp.Model.Disabled {
-			if id := exp.Model.exactCatalogID(); id != "" {
-				enabledExact[id] = struct{}{}
+	enabled := make(map[string]bool)
+	aliases := make(map[*sdkgrant.AICodeConfigModel]bool)
+	var disabledAliases []*sdkgrant.AICodeConfigModel
+	denied := make(map[string]bool)
+	prepare := func(m *sdkgrant.AICodeConfigModel, raw ojson.Result, disabled bool) {
+		if visibility := raw.Get("visibility"); visibility.Type != ojson.Null && visibility.Type != ojson.String {
+			m.Unavailable = true
+		}
+		if !isValidAntigravityAICodeClientModelEnumName(m.ClientModelEnumName) {
+			m.ClientModelEnumName = ""
+		}
+		id := validAntigravityCatalogKey(m.ModelID)
+		if id == "" || (strings.TrimSpace(field(raw, "modelId", "model_id").Str) == "" && field(raw, "modelName", "model_name").Str != "") {
+			aliases[m] = true
+			id = validAntigravityCatalogKey(strings.TrimPrefix(strings.TrimSpace(m.Name), "models/"))
+			if id == "" {
+				m.Name = strings.TrimSpace(field(raw, "modelName", "model_name").Str)
+				id = validAntigravityCatalogKey(strings.TrimPrefix(m.Name, "models/"))
 			}
 		}
-	}
-	var denied antigravityModelCapabilityHints
-	deny := func(m antigravityAICodeConfigModel) {
-		if id := m.exactCatalogID(); id != "" {
-			denied.denyCatalogModel(id)
-		} else if id := m.catalogID(); id != "" {
-			if _, independent := enabledExact[id]; !independent {
-				denied.denyCatalogModel(id)
+		m.ModelID = id
+		if id == "" {
+			m.Name = ""
+			return
+		}
+		if disabled || m.Disabled || m.Unavailable {
+			if aliases[m] {
+				disabledAliases = append(disabledAliases, m)
+			} else {
+				denied[id] = true
 			}
+		} else if !aliases[m] {
+			enabled[id] = true
 		}
 	}
-	for _, m := range cfg.AvailableModels {
-		if m.Disabled {
-			deny(m)
+	rawModels := field(root, "availableModels", "available_models").Array()
+	for i := range cfg.AvailableModels {
+		var raw ojson.Result
+		if i < len(rawModels) {
+			raw = rawModels[i]
+		}
+		prepare(&cfg.AvailableModels[i], raw, false)
+	}
+	rawExperiences := field(root, "availableExperiences", "available_experiences").Array()
+	for i := range cfg.AvailableExperiences {
+		exp := &cfg.AvailableExperiences[i]
+		var raw ojson.Result
+		if i < len(rawExperiences) {
+			raw = rawExperiences[i].Get("model")
+		}
+		prepare(&exp.Model, raw, exp.Disabled)
+		if !isValidAntigravityAICodeClientModelEnumName(exp.ClientModelEnumName) {
+			// The SDK indexes trimmed enums, but Home only publishes exact proto names.
+			if key := sdkgrant.NormalizeAntigravityModelID(exp.ClientModelEnumName); cfg.ModelToExperience[key] == exp.Name {
+				delete(cfg.ModelToExperience, key)
+			}
+			exp.ClientModelEnumName = ""
 		}
 	}
+	// Disabled aliases must not revoke an independently enabled exact ID.
+	for _, m := range disabledAliases {
+		if enabled[m.ModelID] {
+			m.ModelID, m.Name = "", ""
+		} else {
+			denied[m.ModelID] = true
+		}
+	}
+	disabledNames := make(map[string]bool)
 	for _, exp := range cfg.AvailableExperiences {
-		if exp.Model != nil && (exp.Disabled || exp.Model.Disabled) {
-			deny(*exp.Model)
-		}
-	}
-	return denied.unavailableModelIDs
-}
-
-// antigravityExperienceMappings ranks each key across all experiences, not just
-// within one entry. A disabled variant never gets to claim a shared alias.
-func antigravityExperienceMappings(exps []antigravityAICodeExperience, denied map[string]struct{}) (map[string]string, map[string]struct{}) {
-	disabledNames := make(map[string]struct{})
-	for _, exp := range exps {
-		if _, blocked := denied[exp.catalogID()]; exp.Disabled || blocked || (exp.Model != nil && exp.Model.Disabled) {
+		if exp.Disabled || exp.Model.Disabled || exp.Model.Unavailable || denied[exp.Model.ModelID] {
 			if name := strings.TrimSpace(exp.Name); name != "" {
-				disabledNames[name] = struct{}{}
+				disabledNames[name] = true
 			}
 		}
 	}
-	mappings := make(map[string]string)
+	// Keep SDK-provided aliases, including base models and enum keys. Home
+	// additionally publishes resource names and prioritizes explicit IDs.
+	maps.DeleteFunc(cfg.ModelToExperience, func(key, name string) bool {
+		id := strings.TrimPrefix(key, "models/")
+		return !validAntigravityCatalogID(id) || denied[id] || disabledNames[name]
+	})
 	priorities := make(map[string]int)
-	for _, exp := range exps {
+	for i := range cfg.AvailableExperiences {
+		exp := &cfg.AvailableExperiences[i]
 		name := strings.TrimSpace(exp.Name)
-		if _, disabled := disabledNames[name]; disabled || name == "" {
+		if disabledNames[name] {
+			if !exp.Disabled && !exp.Model.Disabled && !exp.Model.Unavailable && !denied[exp.Model.ModelID] {
+				exp.Model = sdkgrant.AICodeConfigModel{}
+			}
+			exp.Disabled = true
+			continue
+		}
+		if name == "" {
 			continue
 		}
 		add := func(key string, priority int) {
-			_, blocked := denied[strings.TrimPrefix(key, "models/")]
-			if key != "" && !blocked && priority > priorities[key] {
-				mappings[key], priorities[key] = name, priority
+			if key != "" && !denied[strings.TrimPrefix(key, "models/")] && priority > priorities[key] {
+				cfg.ModelToExperience[key], priorities[key] = name, priority
 			}
 		}
-		if m := exp.Model; m != nil {
-			if id := m.exactCatalogID(); id != "" {
-				add(id, 3)
-				add("models/"+id, 3)
-			}
-			rawName := strings.TrimSpace(m.Name)
-			if id := validAntigravityCatalogKey(strings.TrimPrefix(rawName, "models/")); id != "" {
-				add(id, 2)
-				if strings.HasPrefix(rawName, "models/") {
-					add("models/"+id, 2)
-				}
-			}
-			add(validAntigravityCatalogKey(m.BaseModelID), 1)
+		if id := exp.Model.ModelID; id != "" && !aliases[&exp.Model] {
+			add(id, 2)
+			add("models/"+id, 2)
 		}
-		if isValidAntigravityAICodeClientModelEnumName(exp.ClientModelEnumName) {
-			add(validAntigravityCatalogKey(exp.ClientModelEnumName), 1)
+		rawName := strings.TrimSpace(exp.Model.Name)
+		if id := validAntigravityCatalogKey(strings.TrimPrefix(rawName, "models/")); id != "" {
+			add(id, 1)
+			if strings.HasPrefix(rawName, "models/") {
+				add("models/"+id, 1)
+			}
 		}
 	}
-	return mappings, disabledNames
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"gopkg.in/yaml.v3"
 )
 
@@ -91,7 +92,9 @@ func TestSanitizeInteractionsKeysPreservesDistinctRoutingIdentity(t *testing.T) 
 		{Headers: map[string]string{"Authorization": "Bearer ignored"}},
 	}}
 
-	cfg.SanitizeInteractionsKeys()
+	if err := cfg.NormalizeCredentials(); err != nil {
+		t.Fatal(err)
+	}
 
 	if len(cfg.InteractionsKey) != 5 {
 		t.Fatalf("sanitized interactions count = %d, want 5: %#v", len(cfg.InteractionsKey), cfg.InteractionsKey)
@@ -103,7 +106,7 @@ func TestSanitizeInteractionsKeysPreservesDistinctRoutingIdentity(t *testing.T) 
 	if keyless.APIKey != "" || keyless.BaseURL != "https://header-auth.example.test" {
 		t.Fatalf("header-authenticated entry = %#v", keyless)
 	}
-	if got, wantHeaders := FormatSortedHeaders(cfg.InteractionsKey[0].Headers), "X-One\x001\x00X-Two\x002\x00"; got != wantHeaders {
+	if got, wantHeaders := sdkconfig.FormatSortedHeaders(cfg.InteractionsKey[0].Headers), "X-One\x001\x00X-Two\x002\x00"; got != wantHeaders {
 		t.Fatalf("FormatSortedHeaders() = %q, want %q", got, wantHeaders)
 	}
 }

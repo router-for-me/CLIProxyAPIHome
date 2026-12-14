@@ -9,12 +9,14 @@ func TestSanitizeXAIKeysClearsCodexAlphaSearchCapability(t *testing.T) {
 		AlphaSearch: true,
 	}}}
 
-	cfg.SanitizeXAIKeys()
+	if err := cfg.NormalizeCredentials(); err != nil {
+		t.Fatal(err)
+	}
 
 	if len(cfg.XAIKey) != 1 {
 		t.Fatalf("XAI key count = %d, want 1", len(cfg.XAIKey))
 	}
 	if cfg.XAIKey[0].AlphaSearch {
-		t.Fatal("SanitizeXAIKeys() retained the Codex-only alpha-search capability")
+		t.Fatal("NormalizeCredentials() retained the Codex-only alpha-search capability")
 	}
 }

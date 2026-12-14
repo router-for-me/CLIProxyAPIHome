@@ -615,13 +615,14 @@ func buildDispatchErrorJSON(runtime *home.Runtime, errDispatch error) string {
 		}
 		return out
 	}
+	var out string
 	var retryAfterErr interface {
 		ErrorCode() string
 		ErrorMessage() string
 		RetryAfter() *time.Duration
 	}
 	if errors.As(errDispatch, &retryAfterErr) && retryAfterErr != nil {
-		out := "{}"
+		out = "{}"
 		out, _ = sjson.Set(out, "error.type", retryAfterErr.ErrorCode())
 		out, _ = sjson.Set(out, "error.message", retryAfterErr.ErrorMessage())
 		out, _ = sjson.Set(out, "error.retryable", true)
@@ -640,9 +641,18 @@ func buildDispatchErrorJSON(runtime *home.Runtime, errDispatch error) string {
 				out, _ = sjson.Set(out, "error.request_retry", retryLimit)
 			}
 		}
-		return out
+	} else {
+		out = buildErrorJSON(errDispatch.Error())
 	}
-	return buildErrorJSON(errDispatch.Error())
+	var blocked interface {
+		MixedReasons() *sdk.CredentialBlockingSummary
+	}
+	if errors.As(errDispatch, &blocked) {
+		if reasons := blocked.MixedReasons(); reasons != nil {
+			out, _ = sjson.Set(out, "error.blocking_reasons", reasons)
+		}
+	}
+	return out
 }
 
 func concurrencyErrorMessage(errorType string) string {

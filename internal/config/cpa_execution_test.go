@@ -146,8 +146,9 @@ vertex-api-key:
 `), &cfg); errDecode != nil {
 		t.Fatal(errDecode)
 	}
-	cfg.SanitizeGeminiKeys()
-	cfg.SanitizeVertexCompatKeys()
+	if err := cfg.NormalizeCredentials(); err != nil {
+		t.Fatal(err)
+	}
 	if len(cfg.GeminiKey) != 2 || len(cfg.VertexCompatAPIKey) != 3 {
 		t.Fatal("deduplication discarded distinct credential execution options")
 	}

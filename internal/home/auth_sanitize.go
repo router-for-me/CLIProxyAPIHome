@@ -86,38 +86,15 @@ func SanitizeAuthForDownstream(auth *coreauth.Auth, cfg *config.Config) (*coreau
 	credentials.StripRenewalSecrets(out.Metadata, out.Attributes)
 	if out.Attributes != nil {
 		delete(out.Attributes, "__home_refresh_lease")
-		if antigravity {
-			if rawQP, exists := out.Attributes["quota_project"]; exists {
-				if normalizedQP := normalizeAntigravityQuotaProjectID(rawQP); normalizedQP != "" {
-					out.Attributes["quota_project"] = normalizedQP
-				} else {
-					delete(out.Attributes, "quota_project")
-				}
-			}
-		}
 	}
-
-	if out.Metadata != nil {
-		if antigravity {
-			if rawQP, exists := out.Metadata["quota_project"]; exists {
-				if strQP, okStr := rawQP.(string); okStr {
-					if normalizedQP := normalizeAntigravityQuotaProjectID(strQP); normalizedQP != "" {
-						out.Metadata["quota_project"] = normalizedQP
-					} else {
-						delete(out.Metadata, "quota_project")
-					}
-				}
-			}
-			for _, key := range []string{"project_id", "quotaProject", "projectId", "project"} {
-				if rawPID, okStr := out.Metadata[key].(string); okStr {
-					if normalizeAntigravityQuotaProjectID(rawPID) == "" {
-						delete(out.Metadata, key)
-					}
-				}
-			}
-			view := sdk.Auth{Metadata: out.Metadata}
+	if antigravity {
+		view := sdk.Auth{Attributes: out.Attributes, Metadata: out.Metadata}
+		sdk.SanitizeAntigravityProjects(&view)
+		if out.Metadata != nil {
 			view.BindAntigravitySignatureGrant(antigravitySigGrant, "")
 		}
+	}
+	if out.Metadata != nil {
 		if strings.EqualFold(out.Provider, "copilot") {
 			delete(out.Metadata, "copilot_catalog")
 			delete(out.Metadata, "supported_endpoints")

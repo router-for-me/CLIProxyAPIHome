@@ -5,8 +5,8 @@ import (
 	"slices"
 	"strings"
 
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
 
@@ -72,7 +72,7 @@ func (r *Runtime) LocalExecutorRoutes(ctx context.Context, requestedModel string
 		return nil, nil, nil
 	}
 
-	excluded := config.NormalizeExcludedModels(cfg.OAuthExcludedModels["acp"])
+	excluded := sdkconfig.NormalizeExcludedModels(cfg.OAuthExcludedModels["acp"])
 	routes := make(map[string]LocalExecutorRoute)
 	for _, plugin := range plugins {
 		if !plugin.available(ctx) {

@@ -2,6 +2,7 @@ package synthesizer
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -21,6 +22,7 @@ func addV8CredentialOptions(provider string, entry any, attrs map[string]string,
 	if errDecode := yaml.Unmarshal(data, &source); errDecode != nil {
 		return fmt.Errorf("decode original credential configuration: %w", errDecode)
 	}
+	base, _ := source["base-url"].(string)
 	for _, field := range appconfig.HomeCredentialFields {
 		delete(source, field)
 	}
@@ -38,6 +40,10 @@ func addV8CredentialOptions(provider string, entry any, attrs map[string]string,
 		}
 		group["api-key-entries"] = []any{source}
 	default:
+		// Retain omission without storing a second copy of a configured endpoint.
+		if strings.TrimSpace(base) == "" {
+			source["base-url"] = ""
+		}
 		metadata[appconfig.HomeCredentialConfigMetadataKey] = source
 	}
 	provider, options, errOptions := appconfig.CredentialExecutionOptions(provider, attrs, metadata)

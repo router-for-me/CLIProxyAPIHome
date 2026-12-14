@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 )
 
 func TestAntigravityCatalogMergeKeepsAuthorizedDescriptors(t *testing.T) {
@@ -22,12 +23,13 @@ func TestAntigravityCatalogMergeKeepsAuthorizedDescriptors(t *testing.T) {
 		t.Fatal("invalid v1internal fixture")
 	}
 	cfg, ok := parseAntigravityAICodeConfig([]byte(`{"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp-flash"]}},"availableExperiences":[{"name":"exp-flash","model":{"modelId":"gemini-3-flash","description":"Other description"},"surfaceConfig":{"clientModelEnumName":"MODEL_GEMINI_3_FLASH"}},{"name":"exp-disabled","model":{"modelId":"gemini-disabled","description":"Do not publish"}}],"availableModels":[{"modelId":"gemini-disabled","disabled":true},{"modelId":"gemini-fixture","description":"Fresh v1alpha description","outputTokenLimit":8192}]}`))
-	if !ok || validateAntigravityAICodeConfigCatalog(cfg) != nil {
+	if !ok || sdkgrant.ValidateAICodeConfigCatalog(cfg) != nil {
 		t.Fatal("invalid v1alpha fixture")
 	}
 	hints := mergeAntigravityAICodeConfigIntoHints(base, cfg, nil, false)
 	for _, id := range []string{"gemini-disabled", "gemini-internal", "gemini-unlisted"} {
-		if _, exists := hints.ModelIDs[id]; exists || hints.catalogModels[id] != nil || hints.modelEnums[id] != "" {
+		_, listed := hints.CatalogModels[id]
+		if _, exists := hints.ModelIDs[id]; exists || listed || hints.ModelEnums[id] != "" {
 			t.Errorf("unavailable model %q was retained", id)
 		}
 	}
@@ -53,9 +55,9 @@ func TestAntigravityCatalogMergeKeepsAuthorizedDescriptors(t *testing.T) {
 }
 
 func TestAntigravityEmptyAICodeCatalogDoesNotReplaceExistingModels(t *testing.T) {
-	base := antigravityModelCapabilityHints{ModelIDs: map[string]struct{}{"gemini-3-flash": {}}}
+	base := antigravityModelCapabilityHints{AntigravityModelCapabilityHints: sdkgrant.AntigravityModelCapabilityHints{ModelIDs: map[string]struct{}{"gemini-3-flash": {}}}}
 	cfg, ok := parseAntigravityAICodeConfig([]byte(`{"availableModels":[],"availableExperiences":[]}`))
-	if !ok || validateAntigravityAICodeConfigCatalog(cfg) == nil {
+	if !ok || sdkgrant.ValidateAICodeConfigCatalog(cfg) == nil {
 		t.Fatal("empty config passed catalog authorization gates")
 	}
 	merged := mergeAntigravityAICodeConfigIntoHints(base, cfg, nil, true)

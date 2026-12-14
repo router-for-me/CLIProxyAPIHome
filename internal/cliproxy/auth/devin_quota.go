@@ -10,20 +10,7 @@ import (
 
 // DevinSessionToken resolves the credential used in the quota probe's request body.
 func DevinSessionToken(a *Auth) string {
-	if a == nil {
-		return ""
-	}
-	for _, k := range []string{"api_key", "session_token", "access_token", "accessToken"} {
-		if s, ok := a.Metadata[k].(string); ok && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
-		}
-	}
-	for _, k := range []string{"api_key", "session_token", "token"} {
-		if s := strings.TrimSpace(a.Attributes[k]); s != "" {
-			return s
-		}
-	}
-	return ""
+	return sdk.DevinSessionToken(a.storedCredential())
 }
 
 // DevinQuotaRevalidationDue evaluates the CPA refresh schedule using the last
@@ -42,8 +29,11 @@ func DevinQuotaRevalidationDue(a *Auth, lastProbe, now time.Time) bool {
 }
 
 func (m *Manager) needsDevinQuotaRescope(a *Auth, now time.Time) bool {
-	return a != nil && strings.EqualFold(a.Provider, "devin") && !a.Disabled && a.Status != StatusDisabled && !RefreshBlocksDispatch(a) &&
-		a.Quota.Exceeded && a.Quota.Reason == "credential_quota" && a.Quota.NextRecoverAt.After(now) && m.credentialResultPolicy(false).DevinModelLevelCooling
+	if a == nil || !m.credentialResultPolicy(false).DevinModelLevelCooling || RefreshBlocksDispatch(a) {
+		return false
+	}
+	view := sdkSchedulingBase(a)
+	return sdk.HasDevinCredentialQuota(&view, now)
 }
 
 func rescopeDevinQuota(a *Auth, now time.Time) bool {

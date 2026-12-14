@@ -249,14 +249,9 @@ func RuntimeConfigFromRoot(root map[string]any) (*appconfig.Config, []byte, erro
 	if errTrustedProxies := appconfig.ValidateTrustedProxies(cfg.TrustedProxies); errTrustedProxies != nil {
 		return nil, nil, errTrustedProxies
 	}
-	cfg.SanitizeGeminiKeys()
-	cfg.SanitizeInteractionsKeys()
-	cfg.SanitizeVertexCompatKeys()
-	cfg.SanitizeCodexKeys()
-	cfg.SanitizeXAIKeys()
-	cfg.SanitizeMetaKeys()
-	cfg.SanitizeClaudeKeys()
-	cfg.SanitizeOpenAICompatibility()
+	if errKeys := cfg.NormalizeCredentials(); errKeys != nil {
+		return nil, nil, errKeys
+	}
 	cfg.SanitizeOAuthModelAlias()
 	if cfg.RemoteManagement.PanelGitHubRepository == "" {
 		cfg.RemoteManagement.PanelGitHubRepository = appconfig.DefaultPanelGitHubRepository

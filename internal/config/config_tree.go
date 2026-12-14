@@ -95,5 +95,6 @@ func (cfg *Config) ProviderGrantConfig() *sdkconfig.Config {
 		shared = *cfg.providerGrantConfig
 	}
 	shared.ProxyURL = cfg.ProxyURL
+	shared.Antigravity = cfg.Antigravity
 	return &shared
 }

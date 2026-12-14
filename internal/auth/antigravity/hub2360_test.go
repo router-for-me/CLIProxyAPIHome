@@ -3,6 +3,9 @@ package antigravity
 import (
 	"strings"
 	"testing"
+
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"time"
 )
 
@@ -22,22 +25,16 @@ func TestShouldOmitUserProjectHeaderTrailingDotAndAuthMode(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := ShouldOmitUserProjectHeader(tc.authMode, tc.url); got != tc.wantOmit {
-				t.Fatalf("ShouldOmitUserProjectHeader(%q, %q) = %v, want %v", tc.authMode, tc.url, got, tc.wantOmit)
+			if got := sdkgrant.ShouldOmitAntigravityUserProjectHeader(tc.authMode, tc.url); got != tc.wantOmit {
+				t.Fatalf("sdkgrant.ShouldOmitAntigravityUserProjectHeader(%q, %q) = %v, want %v", tc.authMode, tc.url, got, tc.wantOmit)
 			}
 		})
 	}
 
-	if got := ResolveAuthMode(
-		map[string]string{"auth_mode": "business_licensed_enterprise"},
-		map[string]any{"auth_mode": "business_agent_platform_paygo"},
-	); got != "business_licensed_enterprise" {
+	if got := sdk.AntigravityAuthMode(&sdk.Auth{Attributes: map[string]string{"auth_mode": "business_licensed_enterprise"}, Metadata: map[string]any{"auth_mode": "business_agent_platform_paygo"}}); got != "business_licensed_enterprise" {
 		t.Fatalf("ResolveAuthMode attribute precedence = %q, want business_licensed_enterprise", got)
 	}
-	if got := ResolveAuthMode(
-		nil,
-		map[string]any{"authMode": "business_agent_platform_paygo"},
-	); got != "business_agent_platform_paygo" {
+	if got := sdk.AntigravityAuthMode(&sdk.Auth{Attributes: nil, Metadata: map[string]any{"authMode": "business_agent_platform_paygo"}}); got != "business_agent_platform_paygo" {
 		t.Fatalf("ResolveAuthMode metadata camelCase alias = %q, want business_agent_platform_paygo", got)
 	}
 }
@@ -182,8 +179,8 @@ func TestHub2360HardBillingAndStrictDenialReasonUnion(t *testing.T) {
 			if !IsHardBillingDenialReason(candidate) {
 				t.Fatalf("IsHardBillingDenialReason(%q) = false, want true", candidate)
 			}
-			if !IsStrictAICodeDenialReason(candidate) {
-				t.Fatalf("IsStrictAICodeDenialReason(%q) = false, want true", candidate)
+			if !sdkgrant.IsStrictAICodeDenialReason(candidate) {
+				t.Fatalf("sdkgrant.IsStrictAICodeDenialReason(%q) = false, want true", candidate)
 			}
 		}
 	}
@@ -193,8 +190,8 @@ func TestHub2360HardBillingAndStrictDenialReasonUnion(t *testing.T) {
 			if IsHardBillingDenialReason(candidate) {
 				t.Fatalf("IsHardBillingDenialReason(%q) = true, want false", candidate)
 			}
-			if !IsStrictAICodeDenialReason(candidate) {
-				t.Fatalf("IsStrictAICodeDenialReason(%q) = false, want true", candidate)
+			if !sdkgrant.IsStrictAICodeDenialReason(candidate) {
+				t.Fatalf("sdkgrant.IsStrictAICodeDenialReason(%q) = false, want true", candidate)
 			}
 		}
 	}
@@ -215,8 +212,8 @@ func TestHub2360HardBillingAndStrictDenialReasonUnion(t *testing.T) {
 		if IsHardBillingDenialReason(reason) {
 			t.Fatalf("IsHardBillingDenialReason(%q) = true, want false", reason)
 		}
-		if IsStrictAICodeDenialReason(reason) {
-			t.Fatalf("IsStrictAICodeDenialReason(%q) = true, want false", reason)
+		if sdkgrant.IsStrictAICodeDenialReason(reason) {
+			t.Fatalf("sdkgrant.IsStrictAICodeDenialReason(%q) = true, want false", reason)
 		}
 	}
 }
