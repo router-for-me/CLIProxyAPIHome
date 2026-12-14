@@ -11,7 +11,6 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -21,7 +20,8 @@ import (
 	"time"
 
 	moegojson "github.com/MoeForge/moego/json"
-	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	agauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -29,13 +29,6 @@ import (
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/singleflight"
 )
-
-// AntigravityRequestUserAgent returns the Antigravity Hub User-Agent using
-// Home's Hub 2.39.0 floor (cl=1038497264) so OAuth and probe requests stay
-// aligned even when go.mod pins an older SDK release.
-func AntigravityRequestUserAgent(configured string) string {
-	return defaultAntigravityModelUserAgent(configured)
-}
 
 var (
 	// ErrAntigravityAICodeScopeInsufficient indicates the credential cannot mint
@@ -141,7 +134,6 @@ func nextAntigravityFailure(previous antigravityFailureState, now time.Time, ran
 
 var (
 	antigravityNowFunc                     = time.Now
-	antigravityModelUserAgent              = defaultAntigravityModelUserAgent
 	antigravityCapabilityMu                sync.RWMutex
 	antigravityCapabilityCache             = make(map[string]antigravityCapabilityCacheEntry)
 	antigravityAuthFailureCache            = make(map[string]antigravityFailureState)
@@ -418,39 +410,7 @@ func resetAntigravityAICodeProbeCaches() {
 }
 
 func extractAntigravityRefreshToken(auth *coreauth.Auth) string {
-	if auth == nil || auth.Metadata == nil || auth.AuthKind() == coreauth.AuthKindAPIKey {
-		return ""
-	}
-	for _, key := range []string{"refresh_token", "refreshToken"} {
-		if raw, ok := auth.Metadata[key].(string); ok {
-			if trimmed := strings.TrimSpace(raw); trimmed != "" {
-				return trimmed
-			}
-		}
-	}
-	for _, nestedKey := range []string{"token", "Token"} {
-		raw, ok := auth.Metadata[nestedKey]
-		if !ok || raw == nil {
-			continue
-		}
-		switch tokenMap := raw.(type) {
-		case map[string]any:
-			for _, key := range []string{"refresh_token", "refreshToken"} {
-				if v, okStr := tokenMap[key].(string); okStr {
-					if trimmed := strings.TrimSpace(v); trimmed != "" {
-						return trimmed
-					}
-				}
-			}
-		case map[string]string:
-			for _, key := range []string{"refresh_token", "refreshToken"} {
-				if trimmed := strings.TrimSpace(tokenMap[key]); trimmed != "" {
-					return trimmed
-				}
-			}
-		}
-	}
-	return ""
+	return sdk.AntigravityRefreshGrant(auth.AntigravityCredential())
 }
 
 func resolveAntigravityAICodeMode(cfg *config.Config) string {
@@ -756,14 +716,6 @@ func evictAntigravityAICodeTokenIfMatches(credKey, rejectedSHA256 string, now ti
 	return entry.accessToken, entry.expiresAt, true
 }
 
-func isStrictAntigravityAICodeSingleScope(scopeNode ojson.Result) bool {
-	if !scopeNode.Exists() || scopeNode.Type != ojson.String {
-		return false
-	}
-	scopes := strings.Fields(scopeNode.Str)
-	return len(scopes) == 1 && scopes[0] == agauth.AICodeScope
-}
-
 func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshToken, proxyURL string) (string, antigravityAICodeHTTPStatus, error) {
 	token, _, status, errAcquire := ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx, credKey, refreshToken, proxyURL, false, "")
 	return token, status, errAcquire
@@ -829,12 +781,7 @@ func ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx context.Context, cre
 			}
 			defer cleanup()
 
-			form := url.Values{}
-			form.Set("grant_type", "refresh_token")
-			form.Set("refresh_token", refreshToken)
-			form.Set("client_id", agauth.ClientID)
-			form.Set("client_secret", agauth.ClientSecret)
-			form.Set("scope", agauth.AICodeScope)
+			form := sdkgrant.AntigravityAICodeGrantForm(refreshToken)
 
 			tokenCtx, cancelToken := context.WithTimeout(ctx, antigravityAICodeTokenRequestTimeout)
 			defer cancelToken()
@@ -886,51 +833,14 @@ func ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx context.Context, cre
 				}
 				return aicodeTokenFlightResult{status: status}, fmt.Errorf("aicode token exchange in-band error: %s", rpcErr.summary())
 			}
-			if !ojson.ValidBytes(bodyBytes) {
-				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, fmt.Errorf("aicode token exchange returned invalid JSON")
-			}
-			parsed := ojson.ParseBytes(bodyBytes)
-			if !parsed.IsObject() {
-				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, fmt.Errorf("aicode token exchange returned non-object JSON")
-			}
-			// Read grant fields once so a second spelling of a JSON name cannot
-			// alter the token, scope, expiry, or error interpretation.
-			fields := make(map[string]ojson.Result, 4)
-			duplicate := false
-			parsed.ForEach(func(key, value ojson.Result) bool {
-				switch key.Str {
-				case "access_token", "expires_in", "scope", "error":
-					if _, duplicate = fields[key.Str]; duplicate {
-						return false
-					}
-					fields[key.Str] = value
-				}
-				return true
-			})
-			if duplicate {
-				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, ErrInvalidAntigravityAICodeToken
-			}
-			accessTokenNode := fields["access_token"]
-			accessToken := ""
-			if accessTokenNode.Exists() && accessTokenNode.Type == ojson.String {
-				accessToken = strings.TrimSpace(accessTokenNode.Str)
-			}
-			if errNode := fields["error"]; errNode.Exists() && errNode.Type != ojson.Null {
-				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, fmt.Errorf("aicode token exchange returned an in-band error payload")
-			}
-			lifetime := fields["expires_in"]
-			expiresIn, errParse := strconv.ParseInt(lifetime.Raw, 10, 64)
-			if accessToken == "" || lifetime.Type != ojson.Number || errParse != nil || expiresIn <= 0 {
-				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, ErrInvalidAntigravityAICodeToken
-			}
-			if !isStrictAntigravityAICodeSingleScope(fields["scope"]) {
+			accessToken, expiresAt, errGrant := sdkgrant.ParseAntigravityAICodeGrant(bodyBytes, requestedAt)
+			if errors.Is(errGrant, sdkgrant.ErrAntigravityAICodeScope) {
 				markAntigravityAICodeScopeInsufficient(credKey, antigravityNowFunc())
-				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusScopeInsufficient}, fmt.Errorf("aicode token exchange failed strict single-scope gate")
+				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusScopeInsufficient}, errGrant
 			}
-			if expiresIn > antigravityAICodeMaxTokenExpiresInSeconds {
-				expiresIn = antigravityAICodeMaxTokenExpiresInSeconds
+			if errGrant != nil {
+				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, ErrInvalidAntigravityAICodeToken
 			}
-			expiresAt := requestedAt.Add(time.Duration(expiresIn) * time.Second)
 			commitNow := antigravityNowFunc().Round(0)
 			if !expiresAt.After(commitNow) {
 				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, ErrInvalidAntigravityAICodeToken
@@ -1092,9 +1002,6 @@ func (r *Runtime) MintAntigravityAICodeTokenWithForceRefresh(ctx context.Context
 	if skipAntigravityAICodeProbeForTOS(auth, cfg) {
 		return AntigravityAICodeTokenResult{}, ErrAntigravityAICodePolicyDenied
 	}
-	if auth.AuthKind() == coreauth.AuthKindAPIKey {
-		return AntigravityAICodeTokenResult{}, ErrAntigravityAICodeScopeInsufficient
-	}
 	refreshToken := extractAntigravityRefreshToken(auth)
 	if refreshToken == "" || hasExplicitAntigravityAICodeScopeDenial(auth) {
 		return AntigravityAICodeTokenResult{}, ErrAntigravityAICodeScopeInsufficient
@@ -1181,7 +1088,7 @@ func resolveAntigravityModelUserAgent(auth *coreauth.Auth) string {
 			}
 		}
 	}
-	return antigravityModelUserAgent(configured)
+	return sdkgrant.AntigravityRequestUserAgent(configured)
 }
 
 func antigravityProjectID(auth *coreauth.Auth) string {
@@ -1718,8 +1625,11 @@ func (r *Runtime) resolveAntigravityProbeAuth(ctx context.Context, auth *coreaut
 			resolved = current
 		}
 	}
-	if !resolved.RuntimeProjection && (extractAccessToken(resolved) != "" || extractAntigravityRefreshToken(resolved) != "") {
-		return resolved
+	if !resolved.RuntimeProjection {
+		credential := resolved.AntigravityCredential()
+		if sdk.AntigravityAccessToken(credential) != "" || sdk.AntigravityRefreshGrant(credential) != "" {
+			return resolved
+		}
 	}
 	if r != nil && r.clusterAdapter != nil && r.clusterAdapter.Enabled() && strings.TrimSpace(auth.ID) != "" {
 		if full, errFull := r.clusterAdapter.GetFullAuth(ctx, auth.ID); errFull == nil && full != nil {
@@ -1864,12 +1774,6 @@ func (r *Runtime) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		return nil, nil, "", antigravityAICodeProbeStrictDenial, antigravityAICodeLicenseNotAttempted
 	}
 	if auth == nil {
-		return nil, nil, "", antigravityAICodeProbeSkipped, antigravityAICodeLicenseNotAttempted
-	}
-	if auth.AuthKind() == coreauth.AuthKindAPIKey {
-		if mode == config.AntigravityAICodeEndpointModeV1Alpha {
-			return nil, nil, "", antigravityAICodeProbeStrictDenial, antigravityAICodeLicenseNotAttempted
-		}
 		return nil, nil, "", antigravityAICodeProbeSkipped, antigravityAICodeLicenseNotAttempted
 	}
 	refreshToken := extractAntigravityRefreshToken(auth)
@@ -2111,9 +2015,10 @@ func (r *Runtime) fetchAntigravityModelCapabilityHintsWithStatus(ctx context.Con
 	if authID == "" {
 		authID = antigravityPendingGrantAuthID(auth)
 	}
-	activeGrantFP := antigravityAuthGrantFingerprint(probeAuth)
-	accessToken := extractAccessToken(probeAuth)
-	refreshToken := extractAntigravityRefreshToken(probeAuth)
+	credential := probeAuth.AntigravityCredential()
+	accessToken := sdk.AntigravityAccessToken(credential)
+	refreshToken := sdk.AntigravityRefreshGrant(credential)
+	activeGrantFP := sdk.AntigravityCredentialGrantFingerprint(refreshToken, accessToken)
 	enumScope := antigravityModelEnumScopeForMode(probeAuth, aicodeMode)
 	canProbe := accessToken != "" || (aicodeMode != config.AntigravityAICodeEndpointModeV1Internal && refreshToken != "")
 	if !canProbe || ctx.Err() != nil {
@@ -2692,25 +2597,6 @@ func synthesizeAntigravityDeprecatedModelInfos(models, staticModels []*ModelInfo
 	return models
 }
 
-func antigravityAuthKind(auth *coreauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.AuthKind() == coreauth.AuthKindAPIKey {
-		return coreauth.AuthKindAPIKey
-	}
-	authKind := ""
-	if auth.Attributes != nil {
-		authKind = strings.ToLower(strings.TrimSpace(auth.Attributes["auth_kind"]))
-	}
-	if authKind == "" {
-		if kind, _ := auth.AccountInfo(); strings.EqualFold(kind, "api_key") {
-			authKind = "apikey"
-		}
-	}
-	return authKind
-}
-
 func (r *Runtime) antigravityModelsForHints(auth *coreauth.Auth, hints antigravityModelCapabilityHints) []*ModelInfo {
 	r.cfgMu.RLock()
 	cfg := r.cfg
@@ -2723,7 +2609,7 @@ func (r *Runtime) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	authKind := antigravityAuthKind(auth)
+	authKind := auth.AuthKind()
 	excluded := r.oauthExcludedModels(cfg, "antigravity", authKind)
 	if auth != nil && auth.Attributes != nil {
 		if val, ok := auth.Attributes["excluded_models"]; ok && strings.TrimSpace(val) != "" {
@@ -2749,10 +2635,10 @@ func (r *Runtime) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 	}
 	baseModels = applyAntigravityFetchedModelCapabilities(baseModels, hints)
 	baseModels = appendDistinctModels(baseModels, r.pluginModelsForProvider("antigravity"))
-	models, _ := applyOAuthModelConfig(cfg, "antigravity", authKind, baseModels, excluded)
+	models, _ := applyOAuthModelConfig(cfg, "antigravity", authKind, baseModels, excluded, auth)
 	candidateModels = applyAntigravityFetchedModelCapabilities(candidateModels, hints)
 	candidateModels = appendDistinctModels(candidateModels, r.pluginModelsForProvider("antigravity"))
-	_, candidates := applyOAuthModelConfig(cfg, "antigravity", authKind, candidateModels, nil)
+	_, candidates := applyOAuthModelConfig(cfg, "antigravity", authKind, candidateModels, nil, auth)
 	var prefix string
 	if auth != nil {
 		prefix = auth.Prefix
@@ -2775,7 +2661,8 @@ func antigravityAuthModelSettingsEqual(a, b *coreauth.Auth) bool {
 		strings.TrimSpace(a.Prefix) == strings.TrimSpace(b.Prefix) &&
 		a.Disabled == b.Disabled &&
 		(a.Status == coreauth.StatusDisabled) == (b.Status == coreauth.StatusDisabled) &&
-		antigravityAuthKind(a) == antigravityAuthKind(b) &&
+		// Legacy tokenless projections use the same model settings as OAuth.
+		(a.AuthKind() == coreauth.AuthKindAPIKey) == (b.AuthKind() == coreauth.AuthKindAPIKey) &&
 		extractAntigravityAuthMode(a) == extractAntigravityAuthMode(b) &&
 		hasExplicitAntigravityAICodeScopeDenial(a) == hasExplicitAntigravityAICodeScopeDenial(b) &&
 		maps.Equal(a.Attributes, b.Attributes)
@@ -3174,9 +3061,10 @@ func (r *Runtime) queueAntigravityModelRefresh(ctx context.Context, auth *coreau
 		return
 	}
 	probeAuth := r.resolveAntigravityProbeAuth(ctx, auth)
-	token := extractAccessToken(probeAuth)
+	credential := probeAuth.AntigravityCredential()
+	token := sdk.AntigravityAccessToken(credential)
 	aicodeMode := resolveAntigravityAICodeMode(r.Config())
-	if token == "" && (aicodeMode == config.AntigravityAICodeEndpointModeV1Internal || extractAntigravityRefreshToken(probeAuth) == "") {
+	if token == "" && (aicodeMode == config.AntigravityAICodeEndpointModeV1Internal || sdk.AntigravityRefreshGrant(credential) == "") {
 		return
 	}
 	request := &antigravityModelRefreshRequest{
@@ -3551,14 +3439,15 @@ func (r *Runtime) refreshAntigravityModels(ctx context.Context) {
 		}
 		key := r.antigravityCapabilityKey(snapshot)
 		aicodeMode := resolveAntigravityAICodeMode(r.Config())
-		token := extractAccessToken(snapshot)
-		refreshToken := extractAntigravityRefreshToken(snapshot)
+		credential := snapshot.AntigravityCredential()
+		token := sdk.AntigravityAccessToken(credential)
+		refreshToken := sdk.AntigravityRefreshGrant(credential)
 		if token == "" && (aicodeMode == config.AntigravityAICodeEndpointModeV1Internal || refreshToken == "") {
 			continue
 		}
 		tokenOrGrant := token
 		if tokenOrGrant == "" {
-			tokenOrGrant = antigravityAuthGrantFingerprint(snapshot)
+			tokenOrGrant = sdk.AntigravityCredentialGrantFingerprint(refreshToken, token)
 		}
 		enumScope := antigravityModelEnumScopeForMode(snapshot, aicodeMode)
 		failureKey := antigravityModelProbeKey(key, enumScope, tokenOrGrant)

@@ -86,7 +86,7 @@ func applyCredentialConfigToRoot(root map[string]any, auths []*coreauth.Auth, re
 	openAICompat := make(map[string]*credentialOpenAICompatGroup)
 
 	for _, auth := range auths {
-		switch credentialConfigAuthKind(auth) {
+		switch CredentialConfigKey(auth) {
 		case "gemini-api-key", "interactions-api-key":
 			entry, errGemini := credentialGeminiKey(auth)
 			if errGemini != nil {
@@ -183,9 +183,9 @@ func applyCredentialConfigToRoot(root map[string]any, auths []*coreauth.Auth, re
 	return nil
 }
 
-// credentialConfigAuthKind returns the config key represented by an auth record.
-func credentialConfigAuthKind(auth *coreauth.Auth) string {
-	if auth == nil || auth.Attributes == nil {
+// CredentialConfigKey returns the config key represented by an auth record.
+func CredentialConfigKey(auth *coreauth.Auth) string {
+	if !auth.CanExposeConfigKey() || auth.Attributes == nil {
 		return ""
 	}
 	source := strings.TrimSpace(auth.Attributes["source"])
@@ -204,28 +204,12 @@ func credentialConfigAuthKind(auth *coreauth.Auth) string {
 		return "meta-api-key"
 	case auth.Provider == "claude" && strings.HasPrefix(source, "config:claude["):
 		return "claude-api-key"
-	case isOpenAICompatConfigAuth(auth):
+	case auth.Provider != "vertex" && (strings.TrimSpace(auth.Attributes["compat_name"]) != "" ||
+		strings.HasPrefix(source, "config:") && strings.TrimSpace(auth.Attributes["provider_key"]) != ""):
 		return "openai-compatibility"
 	default:
 		return ""
 	}
-}
-
-// isOpenAICompatConfigAuth reports whether auth represents an OpenAI-compatible config entry.
-func isOpenAICompatConfigAuth(auth *coreauth.Auth) bool {
-	if auth == nil || auth.Attributes == nil || auth.Provider == "vertex" {
-		return false
-	}
-	attrs := auth.Attributes
-	source := strings.TrimSpace(attrs["source"])
-	if strings.EqualFold(strings.TrimSpace(attrs[coreauth.AttributePluginAuth]), "true") ||
-		(strings.TrimSpace(attrs["path"]) != "" && !strings.HasPrefix(source, "config:")) {
-		return false
-	}
-	if strings.TrimSpace(attrs["compat_name"]) != "" {
-		return true
-	}
-	return strings.HasPrefix(source, "config:") && strings.TrimSpace(attrs["provider_key"]) != ""
 }
 
 // credentialGeminiKey builds a Gemini key config from an auth record.

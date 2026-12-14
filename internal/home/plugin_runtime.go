@@ -234,7 +234,7 @@ func (r *Runtime) tryRegisterPluginModelsForAuth(auth *homeauth.Auth, provider s
 		activeExcluded = excluded
 	}
 
-	models, candidates := applyOAuthModelConfig(cfg, providerKey, activeAuthKind, pluginModelsToHomeModels(result.Models), activeExcluded)
+	models, candidates := applyOAuthModelConfig(cfg, providerKey, activeAuthKind, pluginModelsToHomeModels(result.Models), activeExcluded, activeAuth)
 	forcePrefix := cfg != nil && cfg.ForceModelPrefix
 	channelOAuthPicker := !strings.EqualFold(strings.TrimSpace(activeAuthKind), homeauth.AuthKindAPIKey)
 	r.registerPluginResolvedModelsForAuthFenced(activeAuth, providerKey, expectedEpoch, applyModelPrefixes(models, activeAuth.Prefix, forcePrefix), candidates, channelOAuthPicker)

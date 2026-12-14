@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/node"
@@ -775,10 +776,21 @@ func authIndexFromRecord(record *AuthRecord, auth *coreauth.Auth) AuthIndex {
 		item.Unavailable = auth.Unavailable
 		item.ProxyURL = strings.TrimSpace(auth.ProxyURL)
 		item.RefreshBlocked = coreauth.RefreshBlocksDispatch(auth)
+		view := sdk.Auth{Provider: auth.Provider, Attributes: auth.Attributes, Metadata: auth.Metadata, NextRefreshAfter: auth.NextRefreshAfter}
+		auth.Renewal.Restore(&view)
+		item.NextRefreshAfter = view.NextRefreshAfter
+		item.SessionExpiry = view.SessionTokenExpiry()
 		item.NextRetryAfter = auth.NextRetryAfter
+		item.CredentialCooldowns = auth.CredentialCooldowns
+		item.CredentialObservedAt = auth.CredentialObservedAt
+		item.DevinQuotaObservedAt = auth.DevinQuotaObservedAt
+		item.QuotaResetAt = auth.QuotaResetAt
 		item.Quota = auth.Quota
 		item.ModelStates = auth.ModelStates
-		item.Attributes = authIndexAttributes(auth)
+		item.Attributes = cloneStringMap(auth.Attributes)
+		if item.Attributes[sdk.AttributeAuthKind] != "" && sdk.IsCodexUseSIWC(&view) {
+			item.Attributes[sdk.AttributeAuthKind] = sdk.AuthKindOAuth
+		}
 		item.ModelMetadata = modelMetadataFromAuth(auth)
 		item.DisableCooling = disableCooling
 		if item.Version == 0 {
@@ -786,24 +798,6 @@ func authIndexFromRecord(record *AuthRecord, auth *coreauth.Auth) AuthIndex {
 		}
 	}
 	return item
-}
-
-// authIndexAttributes returns cloned index attributes with effective auth_kind
-// projected for minimal runtime consumers (including Codex SIWC OAuth precedence).
-func authIndexAttributes(auth *coreauth.Auth) map[string]string {
-	if auth == nil {
-		return nil
-	}
-	attrs := cloneStringMap(auth.Attributes)
-	if kind := auth.AuthKind(); kind != "" {
-		if attrs == nil {
-			attrs = make(map[string]string, 1)
-		}
-		if strings.TrimSpace(attrs["auth_kind"]) == "" || coreauth.IsCodexUseSIWC(auth) {
-			attrs["auth_kind"] = kind
-		}
-	}
-	return attrs
 }
 
 // authFromIndex derives auth from index.
@@ -841,7 +835,13 @@ func authFromIndex(item AuthIndex) *coreauth.Auth {
 		ProxyURL:              item.ProxyURL,
 		RuntimeProjection:     true,
 		RuntimeRefreshBlocked: item.RefreshBlocked,
+		RuntimeSessionExpiry:  item.SessionExpiry,
+		NextRefreshAfter:      item.NextRefreshAfter,
 		NextRetryAfter:        item.NextRetryAfter,
+		CredentialCooldowns:   item.CredentialCooldowns,
+		CredentialObservedAt:  item.CredentialObservedAt,
+		DevinQuotaObservedAt:  item.DevinQuotaObservedAt,
+		QuotaResetAt:          item.QuotaResetAt,
 		Quota:                 item.Quota,
 		ModelStates:           cloneModelStateMap(item.ModelStates),
 		Attributes:            attrs,
@@ -852,13 +852,17 @@ func authFromIndex(item AuthIndex) *coreauth.Auth {
 	}
 }
 
-// modelMetadataFromAuth keeps only Home-owned metadata needed for minimal
-// runtime scheduling and model registration.
+// modelMetadataFromAuth adds Home's catalog and probe hints to the SDK scheduling view.
 func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 	if auth == nil {
 		return nil
 	}
-	metadata := make(map[string]any, 4)
+	metadata := auth.SchedulingMetadata()
+	// Plugin-specific kinds such as setup_token can depend on the file's
+	// explicit metadata even when the plugin supplies its own attribute.
+	if kind, _ := auth.Metadata[sdk.AttributeAuthKind].(string); strings.TrimSpace(kind) != "" && auth.Attributes[sdk.AttributeAuthKind] != "" {
+		metadata[sdk.AttributeAuthKind] = strings.TrimSpace(kind)
+	}
 	if raw, ok := auth.Metadata[homeConfigModelsMetadataKey]; ok && raw != nil {
 		metadata[homeConfigModelsMetadataKey] = raw
 	}
@@ -888,20 +892,6 @@ func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 		if grant := auth.CopilotGrantFingerprint(); grant != "" {
 			metadata[coreauth.CopilotGrantFingerprintKey] = grant
 		}
-	}
-	if requestRetry, ok := auth.RequestRetryOverride(); ok {
-		metadata["request_retry"] = requestRetry
-	}
-	if rules, exists := auth.Metadata["request_scoped_errors"]; exists && rules != nil {
-		metadata["request_scoped_errors"] = cloneMetadataValue(rules)
-	} else if rules, exists := auth.Metadata["request-scoped-errors"]; exists && rules != nil {
-		metadata["request_scoped_errors"] = cloneMetadataValue(rules)
-	}
-	if rawKind, ok := auth.Metadata["auth_kind"].(string); ok && strings.TrimSpace(rawKind) != "" {
-		metadata["auth_kind"] = strings.TrimSpace(rawKind)
-	}
-	if weight, exists := auth.Metadata["weight"]; exists {
-		metadata["weight"] = weight
 	}
 	if len(metadata) == 0 {
 		return nil

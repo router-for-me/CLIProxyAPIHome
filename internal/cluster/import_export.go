@@ -3,7 +3,7 @@ package cluster
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/util"
@@ -193,7 +195,7 @@ func ImportLocalState(ctx context.Context, opts ImportOptions) (ImportStats, err
 		}
 		for _, credentialID := range authOrder {
 			auth := pendingAuths[credentialID]
-			if auth == nil || isAnyProviderConfigAuth(auth) {
+			if auth == nil || CredentialConfigKey(auth) != "" {
 				continue
 			}
 			delete(auth.Attributes, "provider_credential_id_generated")
@@ -434,7 +436,7 @@ func serializedCredentialIDs(auths []*coreauth.Auth) map[string]struct{} {
 		if auth == nil || strings.TrimSpace(auth.ID) == "" {
 			continue
 		}
-		if credentialConfigAuthKind(auth) != "" {
+		if CredentialConfigKey(auth) != "" {
 			ids[auth.ID] = struct{}{}
 		}
 		if !isExportOAuthAuth(auth) {
@@ -623,12 +625,6 @@ func collectImportAuthFiles(cfg *appconfig.Config, authDir string, now time.Time
 		if errUUID != nil {
 			return errUUID
 		}
-		if changed {
-			if errWriteFile := os.WriteFile(fullPath, updatedPayload, 0o600); errWriteFile != nil {
-				return errWriteFile
-			}
-		}
-
 		currentFileUUID := fileUUID
 		sctx := &synthesizer.SynthesisContext{
 			Config:           cfg,
@@ -644,12 +640,17 @@ func collectImportAuthFiles(cfg *appconfig.Config, authDir string, now time.Time
 		}
 
 		auths, errSynthesize := synthesizer.SynthesizeAuthFile(sctx, fullPath, updatedPayload)
+		if errSynthesize != nil && (len(auths) == 0 || !errors.Is(errSynthesize, grants.ErrInvalidOAuthExclusions)) {
+			return fmt.Errorf("import auth file %s: %w", entry.Name(), errSynthesize)
+		}
 		if errSynthesize != nil {
-			if len(auths) == 0 {
-				return fmt.Errorf("import auth file %s: %w", entry.Name(), errSynthesize)
+			// Keep valid exclusions from older credentials. Other validation failures abort the import.
+			log.WithError(errSynthesize).Warnf("invalid credential metadata in auth file %s", entry.Name())
+		}
+		if changed {
+			if errWriteFile := os.WriteFile(fullPath, updatedPayload, 0o600); errWriteFile != nil {
+				return errWriteFile
 			}
-			// Imported files are existing credentials: keep them with only their valid exclusion rules.
-			log.WithError(errSynthesize).Warnf("ignoring invalid excluded models in auth file %s", entry.Name())
 		}
 		if len(auths) == 0 {
 			stats.Skipped++
@@ -727,8 +728,8 @@ func validateImportCredentialCollisions(ctx context.Context, repo *Repository, p
 }
 
 func sameImportedCredentialLineage(previous *coreauth.Auth, incoming *coreauth.Auth) bool {
-	previousKey := providerConfigKeyForAuth(previous)
-	incomingKey := providerConfigKeyForAuth(incoming)
+	previousKey := CredentialConfigKey(previous)
+	incomingKey := CredentialConfigKey(incoming)
 	if previousKey != "" || incomingKey != "" {
 		return previousKey != "" && previousKey == incomingKey && previous.Provider == incoming.Provider
 	}
@@ -736,19 +737,6 @@ func sameImportedCredentialLineage(previous *coreauth.Auth, incoming *coreauth.A
 		return false
 	}
 	return strings.TrimSpace(previous.Attributes["source"]) == strings.TrimSpace(incoming.Attributes["source"])
-}
-
-func isAnyProviderConfigAuth(auth *coreauth.Auth) bool {
-	return providerConfigKeyForAuth(auth) != ""
-}
-
-func providerConfigKeyForAuth(auth *coreauth.Auth) string {
-	for _, key := range providerCredentialConfigKeys {
-		if isProviderAuthForConfigKey(auth, key) {
-			return key
-		}
-	}
-	return ""
 }
 
 func providerAuthImportResults(ctx context.Context, repo *Repository, next []*coreauth.Auth) ([]UpsertResult, error) {

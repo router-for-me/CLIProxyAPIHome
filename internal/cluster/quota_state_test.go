@@ -535,8 +535,8 @@ func TestClusterMinimalAuthPreservesDisableCoolingForTransientResults(t *testing
 				t.Fatalf("GetByID(%s) missing auth after MarkResult", authID)
 			}
 			state := updated.ModelStates[model]
-			if state == nil || !state.Unavailable {
-				t.Fatalf("model state = %#v, want unavailable failure state", state)
+			if state == nil || state.Unavailable || state.LastError == nil {
+				t.Fatalf("model state = %#v, want a dispatchable diagnostic", state)
 			}
 			if !state.NextRetryAfter.IsZero() {
 				t.Fatalf("NextRetryAfter = %v, want zero with disable-cooling", state.NextRetryAfter)

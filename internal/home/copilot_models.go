@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -134,7 +133,7 @@ func (r *Runtime) registerCopilotModelsLocked(auth *coreauth.Auth) {
 	}
 	cfg := r.Config()
 	authKind, excluded := r.modelRegistrationAuthSettings(cfg, copilotauth.Provider, auth)
-	models, candidates := applyOAuthModelConfig(cfg, copilotauth.Provider, authKind, models, excluded)
+	models, candidates := applyOAuthModelConfig(cfg, copilotauth.Provider, authKind, models, excluded, auth)
 	r.registerResolvedModelsForAuth(auth, copilotauth.Provider, applyModelPrefixes(models, auth.Prefix, cfg != nil && cfg.ForceModelPrefix), candidates)
 }
 
@@ -169,7 +168,7 @@ func (r *Runtime) copilotDispatchModel(decision *coreauth.DispatchDecision, rout
 	}
 	// Check the current publication under the same lock as the account permissions.
 	modelRegistry := registry.GetGlobalRegistry()
-	published, _ := publishedModelsForRoute(auth.ID, route)
+	published, _ := modelRegistry.PublishedModelsForRoute(auth.ID, route)
 	if published == nil || published.SourceModelID != upstream || published.MetadataModelID != nativeID || published.ResponseModelAlias != decision.OriginalAlias {
 		return nil, nil
 	}
@@ -204,10 +203,6 @@ func (r *Runtime) copilotDispatchModel(decision *coreauth.DispatchDecision, rout
 	}
 	// Use the account's published routes after exclusions, aliases and prefixes.
 	aliases := modelRegistry.GetClientModelAliases(auth.ID, upstream)
-	aliases = slices.DeleteFunc(aliases, func(alias string) bool {
-		base := coreauth.CanonicalModelID(alias)
-		return base != alias && modelRegistry.ClientSupportsModel(auth.ID, base)
-	})
 	if len(aliases) != 0 {
 		execution.Fusion.Aliases = map[string][]string{tier: aliases}
 	}
@@ -226,7 +221,7 @@ func (r *Runtime) copilotDecisionsOnlyAccounts(route string) []string {
 		if snapshot.catalog == nil {
 			continue
 		}
-		info, _ := publishedModelsForRoute(id, route)
+		info, _ := registry.GetGlobalRegistry().PublishedModelsForRoute(id, route)
 		if info == nil || info.SourceModelID != copilotauth.ModelPrefix+info.MetadataModelID || !snapshot.catalog.AdvertisesDecisions(info.MetadataModelID) {
 			continue
 		}

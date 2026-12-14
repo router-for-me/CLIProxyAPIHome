@@ -77,12 +77,7 @@ var v8SharedStructPaths = []configPath{
 	{"oauth.providers.xai", "upstream.xai"},
 }
 
-var v8KeyFamilies = []configPath{
-	{"gemini-api-key", "gemini"}, {"interactions-api-key", "interactions"},
-	{"vertex-api-key", "vertex"}, {"codex-api-key", "codex"},
-	{"claude-api-key", "claude"}, {"xai-api-key", "xai"}, {"meta-api-key", "meta"},
-	{"openai-compatibility", "openai-compatibility"},
-}
+var v8KeyFamilies = cpaconfig.CredentialKeyFamilies()
 
 func buildV8Paths() []configPath {
 	prefixes := []configPath{
@@ -99,27 +94,6 @@ func buildV8Paths() []configPath {
 		{"transient-error-cooldown-seconds", "routing.cooldown.transient-error-cooldown-seconds"},
 		{"proxy-url", "requests.proxy-url"}, {"tls-handshake-timeout-seconds", "requests.tls-handshake-timeout-seconds"}, {"passthrough-headers", "requests.passthrough-headers"},
 		{"nonstream-keepalive-interval", "requests.nonstream-keepalive-interval"}, {"streaming", "requests.streaming"}, {"payload", "requests.payload"},
-		{"auth-dir", "oauth.auth-dir"}, {"auth-auto-refresh-workers", "oauth.auth-auto-refresh-workers"},
-		{"oauth-model-alias", "oauth.model-alias"}, {"oauth-excluded-models", "oauth.excluded-models"}, {"oauth-settings", "oauth.settings"},
-		{"oauth-request-scoped-errors", "oauth.request-scoped-errors"}, {"ws-auth", "oauth.providers.aistudio.ws-auth"},
-		{"codex.disable-codex-cloaking", "upstream.codex.disable-codex-cloaking"},
-		{"codex.stream-bootstrap-buffering", "upstream.codex.stream-bootstrap-buffering"},
-		{"codex.stream-bootstrap-timeout", "upstream.codex.stream-bootstrap-timeout"},
-		{"codex.orphan-delegation-compatibility", "upstream.codex.orphan-delegation-compatibility"},
-		{"codex.model-level-cooling", "upstream.codex.model-level-cooling"},
-		{"codex.response-steering", "upstream.codex.response-steering"},
-		{"codex.upstream-request-compression", "upstream.codex.upstream-request-compression"},
-		{"codex.upstream-request-compression-min-bytes", "upstream.codex.upstream-request-compression-min-bytes"},
-		{"codex.websocket-compression", "upstream.codex.websocket-compression"},
-		{"codex", "oauth.providers.codex"}, {"codex-header-defaults", "oauth.providers.codex.header-defaults"},
-		{"claude", "upstream.claude"}, {"claude-code", "upstream.claude"},
-		{"disable-claude-cloak-mode", "upstream.claude.disable-claude-cloak-mode"},
-		{"claude-header-defaults", "upstream.claude.header-defaults"},
-		{"antigravity", "oauth.providers.antigravity"},
-		{"antigravity-signature-cache-enabled", "oauth.providers.antigravity.signature-cache-enabled"},
-		{"antigravity-signature-bypass-strict", "oauth.providers.antigravity.signature-bypass-strict"},
-		{"quota-exceeded.antigravity-credits", "oauth.providers.antigravity.antigravity-credits"},
-		{"xai", "upstream.xai"}, {"devin", "oauth.providers.devin"},
 		{"disable-image-generation", "multimedia.disable-image-generation"}, {"gpt-image-2-base-model", "multimedia.gpt-image-2-base-model"},
 		{"video-result-auth-cache-ttl", "multimedia.video-result-auth-cache-ttl"},
 		{"debug", "observability.logs.debug"}, {"logging-to-file", "observability.logs.logging-to-file"},
@@ -127,6 +101,9 @@ func buildV8Paths() []configPath {
 		{"error-logs-max-files", "observability.logs.error-logs-max-files"},
 		{"usage-statistics-enabled", "observability.usage.usage-statistics-enabled"},
 		{"redis-usage-queue-retention-seconds", "observability.usage.redis-usage-queue-retention-seconds"}, {"pprof", "observability.pprof"},
+	}
+	for _, path := range cpaconfig.CredentialConfigPaths() {
+		prefixes = append(prefixes, configPath{path.Legacy, path.Path})
 	}
 	var out []configPath
 	seen := make(map[string]bool)
@@ -231,16 +208,6 @@ func (cfg *Config) UnmarshalYAML(node *yaml.Node) error {
 	if err != nil {
 		return err
 	}
-	for _, family := range v8KeyFamilies {
-		keys := yamlPath(root, family.old)
-		if family.old == "openai-compatibility" {
-			if errValidate := validateOpenAICompatibilityWeightNodes(keys); errValidate != nil {
-				return errValidate
-			}
-		} else if errValidate := validateWeightSequenceNode(keys, family.old); errValidate != nil {
-			return errValidate
-		}
-	}
 	decoded := legacyConfig(*cfg)
 	if err = root.Decode(&decoded); err != nil {
 		return err
@@ -255,10 +222,8 @@ func (cfg *Config) UnmarshalYAML(node *yaml.Node) error {
 	if errValidate := cfg.ValidateHomePolicies(); errValidate != nil {
 		return errValidate
 	}
+	// The SDK validates both the original YAML weight types and their bounds.
 	if errValidate := validateCPAExecution(root); errValidate != nil {
-		return errValidate
-	}
-	if errValidate := cfg.ValidateCredentialWeights(); errValidate != nil {
 		return errValidate
 	}
 	cfg.OAuthOnlyFields = nil
@@ -346,12 +311,12 @@ func flattenV8(node *yaml.Node) (*yaml.Node, error) {
 		}
 	}
 	for _, family := range v8KeyFamilies {
-		if groups := yamlPath(node, "api-keys."+family.current); groups != nil {
-			keys, err := expandV8Groups(groups, family.current)
+		if groups := yamlPath(node, "api-keys."+family.Name); groups != nil {
+			keys, err := cpaconfig.ExpandV8Groups(groups, family.Name)
 			if err != nil {
 				return nil, err
 			}
-			setYAMLPath(root, family.old, keys)
+			setYAMLPath(root, family.Legacy, keys)
 		}
 	}
 	pruneEmptyV8Containers(root)
@@ -368,141 +333,6 @@ func pruneEmptyV8Containers(root *yaml.Node) {
 			}
 		}
 	}
-}
-
-var sharedKeyFields = buildSharedKeyFields()
-
-func buildSharedKeyFields() map[string]bool {
-	shared := map[string]bool{
-		"priority": true, "prefix": true, "proxy-url": true, "headers": true,
-		"models": true, "excluded-models": true, "disable-cooling": true,
-		"request-retry": true, "request-scoped-errors": true,
-	}
-	// Per-key options (and openai-compatibility group fields) must not be promoted
-	// to native provider group defaults even when Home does not mirror them.
-	nonShared := map[string]bool{
-		"api-key": true, "id": true, "uuid": true, "name": true, "base-url": true, "weight": true,
-		"api-key-entries": true, "support-prompt-cache-key": true,
-		"cloak": true, "experimental-cch-signing": true, "rebuild-mid-system-message": true,
-		"native-tool-search": true, "fingerprint-profile": true,
-		"disable-codex-cloaking": true, "websockets": true, "alpha-search": true,
-	}
-	home := configFields(reflect.TypeOf(Config{}))
-	sdk := configFields(reflect.TypeOf(cpaconfig.Config{}))
-	for _, family := range v8KeyFamilies {
-		homeFields := configFields(home[family.old].Elem())
-		sdkFields := configFields(sdk[family.old].Elem())
-		for name := range sdkFields {
-			if _, owned := homeFields[name]; !owned && !nonShared[name] {
-				shared[name] = true
-			}
-		}
-	}
-	return shared
-}
-
-func expandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
-	if groups.Kind != yaml.SequenceNode {
-		return nil, fmt.Errorf("api-keys.%s must be a list", provider)
-	}
-	out := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-	for index, group := range groups.Content {
-		if group.Kind != yaml.MappingNode {
-			return nil, fmt.Errorf("api-keys.%s[%d] must be a mapping", provider, index)
-		}
-		keys := yamlPath(group, "keys")
-		if keys == nil || keys.Kind != yaml.SequenceNode {
-			return nil, fmt.Errorf("api-keys.%s[%d].keys must be a list", provider, index)
-		}
-		if err := validateWeightSequenceNode(keys, "api-keys."+provider+".keys"); err != nil {
-			return nil, err
-		}
-		if provider == "openai-compatibility" {
-			item := deepCopyYAMLNode(group)
-			deleteYAMLPath(item, "keys")
-			setYAMLPath(item, "api-key-entries", keys)
-			out.Content = append(out.Content, item)
-			continue
-		}
-		for i := 0; i < len(group.Content); i += 2 {
-			field := group.Content[i].Value
-			if field != "name" && field != "base-url" && field != "keys" && !sharedKeyFields[field] {
-				return nil, fmt.Errorf("api-keys.%s: unsupported group field %s", provider, field)
-			}
-		}
-		for _, key := range keys.Content {
-			if key.Kind != yaml.MappingNode {
-				return nil, fmt.Errorf("api-keys.%s key must be a mapping", provider)
-			}
-			if yamlPath(key, "base-url") != nil {
-				return nil, fmt.Errorf("api-keys.%s: base-url belongs to the group", provider)
-			}
-			item := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-			for i := 0; i < len(group.Content); i += 2 {
-				field := group.Content[i].Value
-				if field == "base-url" || sharedKeyFields[field] {
-					setYAMLPath(item, field, group.Content[i+1])
-				}
-			}
-			for i := 0; i < len(key.Content); i += 2 {
-				if key.Content[i+1].Tag != "!!null" {
-					field := key.Content[i].Value
-					if field == "connection-pool" {
-						setYAMLPath(item, field, mergeConnectionPoolNode(yamlPath(group, field), key.Content[i+1]))
-					} else {
-						setYAMLPath(item, field, key.Content[i+1])
-					}
-				}
-			}
-			out.Content = append(out.Content, item)
-		}
-	}
-	return out, nil
-}
-
-// mergeConnectionPoolNode preserves group defaults for omitted or null per-key fields.
-func mergeConnectionPoolNode(base, override *yaml.Node) *yaml.Node {
-	merged := deepCopyYAMLNode(base)
-	if merged == nil || merged.Kind != yaml.MappingNode || override == nil || override.Kind != yaml.MappingNode {
-		return deepCopyYAMLNode(override)
-	}
-	for i := 0; i < len(override.Content); i += 2 {
-		if override.Content[i+1].Tag != "!!null" {
-			setYAMLPath(merged, override.Content[i].Value, override.Content[i+1])
-		}
-	}
-	return merged
-}
-
-// groupLegacyKeys deliberately keeps one group per legacy entry: equal endpoints
-// do not imply equal routing, headers, models, or credential policies.
-func groupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
-	out := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-	for index, entry := range keys.Content {
-		group := deepCopyYAMLNode(entry)
-		if provider == "openai-compatibility" {
-			entries := yamlPath(group, "api-key-entries")
-			if entries == nil {
-				entries = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-			}
-			setYAMLPath(group, "keys", entries)
-			deleteYAMLPath(group, "api-key-entries")
-		} else {
-			group = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-			setYAMLPath(group, "name", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: fmt.Sprintf("%s-%d", provider, index+1)})
-			key := deepCopyYAMLNode(entry)
-			for i := 0; i < len(entry.Content); i += 2 {
-				field := entry.Content[i].Value
-				if field == "base-url" || sharedKeyFields[field] {
-					setYAMLPath(group, field, entry.Content[i+1])
-					deleteYAMLPath(key, field)
-				}
-			}
-			setYAMLPath(group, "keys", &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: []*yaml.Node{key}})
-		}
-		out.Content = append(out.Content, group)
-	}
-	return out
 }
 
 // NormalizeConfigLayout removes conflicting legacy fields. migrate also moves
@@ -560,18 +390,18 @@ func NormalizeConfigLayout(data []byte, migrate bool) ([]byte, bool, error) {
 		changed = true
 	}
 	for _, family := range v8KeyFamilies {
-		old := yamlPath(root, family.old)
+		old := yamlPath(root, family.Legacy)
 		if old == nil {
 			continue
 		}
-		path := "api-keys." + family.current
+		path := "api-keys." + family.Name
 		if yamlPath(root, path) == nil {
 			if !migrate {
 				continue
 			}
-			setYAMLPath(root, path, groupLegacyKeys(old, family.current))
+			setYAMLPath(root, path, cpaconfig.GroupLegacyKeys(old, family.Name))
 		}
-		deleteYAMLPath(root, family.old)
+		deleteYAMLPath(root, family.Legacy)
 		changed = true
 	}
 	if migrate {
@@ -742,7 +572,7 @@ func ValidateV8Config(data []byte) error {
 		for i := 0; i < len(groups.Content); i += 2 {
 			found := false
 			for _, family := range v8KeyFamilies {
-				if groups.Content[i].Value == family.current {
+				if groups.Content[i].Value == family.Name {
 					found = true
 					break
 				}

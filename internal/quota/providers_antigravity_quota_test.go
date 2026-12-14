@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -256,7 +257,7 @@ func TestProbeAntigravityUsesRequestUserAgent(t *testing.T) {
 		{
 			name: "default hub user agent",
 			auth: &coreauth.Auth{Provider: "antigravity", Metadata: map[string]any{"access_token": "ag-secret", "project_id": "project-123"}},
-			want: antigravityauth.RequestUserAgent(""),
+			want: sdkgrant.AntigravityRequestUserAgent(""),
 		},
 		{
 			name: "configured metadata user agent",
@@ -501,6 +502,54 @@ func TestCollectorAntigravityPersistsSubscriptionPlanAndPreservesOnPartialFailur
 	}
 	if third.CollectionStatus != "success" || third.Plan == nil || third.Plan.Name != "Pro" || third.Plan.Premium {
 		t.Fatalf("pro refresh snapshot = %+v, want success with Pro non-premium plan", third)
+	}
+}
+
+func TestAntigravityQuotaUsesCatalogGrant(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path == "/quota" {
+			t.Error("unexpected quota request for an API key")
+			http.Error(w, "unexpected quota request", http.StatusForbidden)
+			return
+		}
+		if r.PostFormValue("refresh_token") != "grant" {
+			t.Error("unexpected refresh grant")
+		}
+		_, _ = fmt.Fprintf(w, `{"access_token":"scoped","expires_in":3600,"scope":"%s"}`, antigravityAICodeScope)
+	}))
+	t.Cleanup(server.Close)
+	c := NewCollector(newCollectorTestRepository(t), Options{
+		AntigravityOAuthTokenURL:  server.URL,
+		AntigravityURLs:           []string{server.URL + "/quota"},
+		AntigravityAICodeCooldown: antigravityauth.NewAICodeCooldownRegistry(8),
+	})
+	t.Cleanup(c.Stop)
+	auth := &coreauth.Auth{ID: "quota-grant", Provider: "antigravity", Metadata: map[string]any{
+		"Token": map[string]any{"accessToken": []byte(" access "), "refreshToken": " grant "},
+	}}
+	if quotaAccessToken(auth) != "access" || antigravityAICodeCacheKey(auth) != antigravityauth.AICodeGrantKey(auth.ID, "grant", "") {
+		t.Error("quota and catalog resolved different credentials")
+	}
+	token, failure, missing := c.ensureAntigravityAICodeAccessToken(t.Context(), auth)
+	if token != "scoped" || failure != nil || missing || calls.Load() != 1 {
+		t.Fatal("did not exchange the nested grant")
+	}
+	auth.Metadata = map[string]any{"access_token": "rotated", "refresh_token": "grant"}
+	token, failure, missing = c.ensureAntigravityAICodeAccessToken(t.Context(), auth)
+	if token != "scoped" || failure != nil || missing || calls.Load() != 1 {
+		t.Fatal("same grant failed to reuse its cached token")
+	}
+	auth.Attributes = map[string]string{"auth_kind": coreauth.AuthKindAPIKey}
+	token, failure, missing = c.ensureAntigravityAICodeAccessToken(t.Context(), auth)
+	if token != "" || failure != nil || !missing || calls.Load() != 1 {
+		t.Fatal("API key reused or exchanged a stale OAuth grant")
+	}
+	auth.Attributes["api_key"] = "static"
+	delete(auth.Metadata, "access_token")
+	if _, errProbe := c.probeAntigravityV1Internal(t.Context(), auth, "test-project", "test-agent", false); errProbe == nil || calls.Load() != 1 {
+		t.Fatal("the quota request used an API key as a bearer token")
 	}
 }
 
@@ -3685,14 +3734,15 @@ func TestCollectorAntigravityStrictSingleScopeAndExact1hCooldown(t *testing.T) {
 	const legacyCodeAssistBody = `{"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}`
 
 	cases := []struct {
-		name string
-		body string
+		name      string
+		body      string
+		malformed bool
 	}{
 		{name: "missing_scope", body: `{"access_token":"aicode-tok","expires_in":3600}`},
 		{name: "multi_scope", body: `{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cloud-platform"}`},
 		{name: "wrong_scope", body: `{"access_token":"aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}`},
-		{name: "zero_expires_in", body: `{"access_token":"aicode-tok","expires_in":0,"scope":"https://www.googleapis.com/auth/aicode"}`},
-		{name: "empty_access_token", body: `{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`},
+		{name: "zero_expires_in", malformed: true, body: `{"access_token":"aicode-tok","expires_in":0,"scope":"https://www.googleapis.com/auth/aicode"}`},
+		{name: "empty_access_token", malformed: true, body: `{"access_token":"","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3740,6 +3790,12 @@ func TestCollectorAntigravityStrictSingleScopeAndExact1hCooldown(t *testing.T) {
 			collector.storeAntigravityAICodeToken(cacheKey, "stale-tok", now.Add(time.Minute), now)
 
 			res, fail := collector.probeAntigravity(context.Background(), auth)
+			if tc.malformed {
+				if fail == nil || !fail.retryable || fail.code != "UPSTREAM_RESPONSE_INVALID" || tokenCalls.Load() != 1 || legacyQuotaCalls.Load() != 0 || collector.isAntigravityAICodeInScopeCooldown(cacheKey, now) {
+					t.Fatal("malformed grant should return a retryable probe error without setting a scope cooldown")
+				}
+				return
+			}
 			if fail != nil || len(res.windows) != 2 {
 				t.Fatalf("probeAntigravity() = (%+v, %+v), want clean v1internal fallback", res, fail)
 			}
@@ -4512,16 +4568,12 @@ func TestAntigravityReviewFindingsQuotaRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("Finding 11 & 12: trailing DNS dot X-Goog-User-Project and Hub 2.39.0 CL 1038497264 default UA", func(t *testing.T) {
+	t.Run("trailing DNS dot X-Goog-User-Project", func(t *testing.T) {
 		if !shouldOmitAntigravityUserProjectHeader("", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
 			t.Fatal("consumer must omit X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
 		}
 		if shouldOmitAntigravityUserProjectHeader("business_licensed_enterprise", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
 			t.Fatal("enterprise must keep X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
-		}
-		ua := antigravityauth.RequestUserAgent("")
-		if !strings.Contains(ua, "antigravity/hub/2.39.0") || !strings.Contains(ua, "cl=1038497264") {
-			t.Fatalf("default UA = %q, want Hub 2.39.0 + cl=1038497264", ua)
 		}
 	})
 }

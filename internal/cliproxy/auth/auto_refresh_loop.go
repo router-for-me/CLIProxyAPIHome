@@ -3,10 +3,11 @@ package auth
 import (
 	"container/heap"
 	"context"
-	"strings"
 	"sync"
 	"time"
 
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -462,98 +463,26 @@ func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Du
 	if m.shouldSkipAntigravityTOSRefresh(auth) {
 		return time.Time{}, false
 	}
-	return nextRefreshCheckAt(now, auth, interval)
+	check := credentialRefreshCheck(auth, now, interval, m.RefreshPolicy(), true)
+	return check.Next, !check.Next.IsZero()
 }
 
-// nextRefreshCheckAt returns a next refresh check at.
 func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	// Resolve credential context before calling upstream OAuth services.
-	if authRefreshDisabled(auth) {
-		return time.Time{}, false
-	}
+	check := credentialRefreshCheck(auth, now, interval, sdk.RefreshPolicy{}, true)
+	return check.Next, !check.Next.IsZero()
+}
 
-	accountType, _ := auth.AccountInfo()
-	if accountType == "api_key" {
-		return time.Time{}, false
+func credentialRefreshCheck(a *Auth, now time.Time, interval time.Duration, policy sdk.RefreshPolicy, background bool) sdk.CredentialRefreshCheck {
+	if authRefreshDisabled(a) {
+		return sdk.CredentialRefreshCheck{}
 	}
-
-	if !auth.NextRefreshAfter.IsZero() && now.Before(auth.NextRefreshAfter) {
-		return auth.NextRefreshAfter, true
-	}
-
-	if evaluator, ok := auth.Runtime.(RefreshEvaluator); ok && evaluator != nil {
-		if interval <= 0 {
-			interval = refreshCheckInterval
-		}
-		return now.Add(interval), true
-	}
-
-	builtInRefresh := authSupportsBuiltInRefresh(auth)
-	if builtInRefresh && accessTokenForFingerprint(auth) == "" {
-		return now, true
-	}
-
-	lastRefresh := auth.LastRefreshedAt
-	if lastRefresh.IsZero() {
-		if ts, ok := authLastRefreshTimestamp(auth); ok {
-			lastRefresh = ts
-		}
-	}
-
-	expiry, hasExpiry := auth.ExpirationTime()
-
-	if pref := authPreferredInterval(auth); pref > 0 {
-		candidates := make([]time.Time, 0, 2)
-		if hasExpiry && !expiry.IsZero() {
-			if !expiry.After(now) || expiry.Sub(now) <= pref {
-				return now, true
-			}
-			candidates = append(candidates, expiry.Add(-pref))
-		}
-		if lastRefresh.IsZero() {
-			return now, true
-		}
-		candidates = append(candidates, lastRefresh.Add(pref))
-		next := candidates[0]
-		for _, candidate := range candidates[1:] {
-			if candidate.Before(next) {
-				next = candidate
-			}
-		}
-		if !next.After(now) {
-			return now, true
-		}
-		return next, true
-	}
-
-	provider := strings.ToLower(auth.Provider)
-	lead := ProviderRefreshLead(provider, auth.Runtime)
-	if lead == nil {
-		return time.Time{}, false
-	}
-	if hasExpiry && !expiry.IsZero() {
-		dueAt := expiry.Add(-*lead)
-		if !dueAt.After(now) {
-			return now, true
-		}
-		return dueAt, true
-	}
-	if builtInRefresh {
-		// A refresh lead is not a token lifetime. Recheck unknown expiry later
-		// without calling the provider until the credential becomes explicitly due.
-		if interval <= 0 {
-			interval = refreshCheckInterval
-		}
-		return now.Add(interval), true
-	}
-	if !lastRefresh.IsZero() {
-		dueAt := lastRefresh.Add(*lead)
-		if !dueAt.After(now) {
-			return now, true
-		}
-		return dueAt, true
-	}
-	return now, true
+	_, custom := a.Runtime.(RefreshEvaluator)
+	view := a.policyCredential()
+	managed := grants.BuiltInRefreshReason(view) == ""
+	return policy.CredentialCheck(view, now, interval, background, sdk.RefreshCapabilities{
+		RuntimeEvaluator: custom, AcquireMissingToken: managed && !view.HasAccessToken(), CheckUnknownExpiry: managed,
+		RetryBlocked: RefreshBlocksDispatch(a) && isRefreshAcquisitionState(a),
+	})
 }
 
 type refreshHeapItem struct {

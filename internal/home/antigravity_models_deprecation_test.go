@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -229,28 +230,16 @@ func TestAntigravityModelEnumPublicationIncludesAuthorizedCatalogCapabilities(t 
 	}
 }
 
-func TestAntigravityHub2390VersionAndChangelist(t *testing.T) {
-	if antigravityHubFallbackVersion != "2.39.0" {
-		t.Fatalf("antigravityHubFallbackVersion = %q, want 2.39.0", antigravityHubFallbackVersion)
-	}
-	if got := antigravityHubChangelists["2.39.0"]; got != "1038497264" {
-		t.Fatalf("antigravityHubChangelists[2.39.0] = %q, want 1038497264", got)
-	}
-	if got := antigravityHubChangelists["2.38.0"]; got != "1035709027" {
-		t.Fatalf("antigravityHubChangelists[2.38.0] = %q, want historical 1035709027 preserved", got)
-	}
-	if got := antigravityHubChangelists["2.37.0"]; got != "1033035865" {
-		t.Fatalf("antigravityHubChangelists[2.37.0] = %q, want historical 1033035865 preserved", got)
-	}
-	if got := antigravityHubChangelists["2.36.0"]; got != "1031268331" {
-		t.Fatalf("antigravityHubChangelists[2.36.0] = %q, want historical 1031268331 preserved", got)
-	}
-	if got := antigravityHubChangelists["2.35.2"]; got != "1029311855" {
-		t.Fatalf("antigravityHubChangelists[2.35.2] = %q, want historical 1029311855 preserved", got)
-	}
-	ua := AntigravityRequestUserAgent("")
-	if !strings.Contains(ua, "antigravity/hub/2.39.0") || !strings.Contains(ua, "cl=1038497264") {
-		t.Fatalf("AntigravityRequestUserAgent(empty) = %q, want Hub 2.39.0 with cl=1038497264", ua)
+func TestAntigravityProbeUsesSDKUserAgent(t *testing.T) {
+	for _, configured := range []string{"", "antigravity/hub/1.23.2 windows/amd64 google-api-nodejs-client/10.3.0"} {
+		auth := &coreauth.Auth{Metadata: map[string]any{"user_agent": configured}}
+		got := resolveAntigravityModelUserAgent(auth)
+		if want := sdkgrant.AntigravityRequestUserAgent(configured); got != want {
+			t.Fatalf("probe User-Agent = %q, SDK = %q", got, want)
+		}
+		if configured == "" && (!strings.HasPrefix(got, "antigravity/hub/") || !strings.Contains(got, "; cl=")) {
+			t.Fatalf("default Hub User-Agent lost its version or changelist: %q", got)
+		}
 	}
 }
 

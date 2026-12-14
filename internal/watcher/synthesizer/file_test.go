@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -511,4 +512,30 @@ func TestSynthesizeAuthFilePluginBlankAuthKindAndCodexSIWCPreservation(t *testin
 			}
 		}
 	})
+}
+
+func TestGeminiOAuthFileUsesPluginAndKeepsAliasDefaults(t *testing.T) {
+	for _, kind := range []string{"gemini", "gemini-cli"} {
+		t.Run(kind, func(t *testing.T) {
+			body := []byte(`{"type":"` + kind + `","model-aliases":[{"name":"actual","alias":"public"}]}`)
+			if auths, err := SynthesizeAuthFile(&SynthesisContext{}, "file.json", body); err != nil || len(auths) != 0 {
+				t.Fatalf("created a credential without a required plugin: count=%d err=%v", len(auths), err)
+			}
+			parser := multiAuthParser{t: t, parseAuths: func(_ context.Context, req pluginapi.AuthParseRequest) ([]*coreauth.Auth, bool, error) {
+				if req.Provider != "gemini-cli" {
+					t.Fatalf("plugin provider = %q", req.Provider)
+				}
+				return []*coreauth.Auth{{ID: "plugin", Provider: req.Provider, Attributes: map[string]string{"model_aliases": `[{"name":"default","alias":"public"}]`}}}, true, nil
+			}}
+			auths, err := SynthesizeAuthFile(&SynthesisContext{PluginAuthParser: parser}, "file.json", body)
+			if err != nil || len(auths) != 1 {
+				t.Fatalf("count=%d err=%v", len(auths), err)
+			}
+			attrs := auths[0].Attributes
+			local, defaults := sdk.OAuthModelAliasesFromAttributes(attrs), sdk.PluginOAuthModelAliasesFromAttributes(attrs)
+			if len(local) != 1 || local[0].Name != "actual" || len(defaults) != 1 || defaults[0].Name != "default" {
+				t.Fatal("credential alias did not override the preserved plugin default")
+			}
+		})
+	}
 }

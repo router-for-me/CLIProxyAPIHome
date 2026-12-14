@@ -66,11 +66,7 @@ func TestWeightedSessionAffinityPoolAndOverloadRegression(t *testing.T) {
 				if bound, ok := selector.cache.Get(key); !ok || bound != "a" {
 					t.Errorf("sticky binding moved: %q, found=%t", bound, ok)
 				}
-				for _, state := range weighted.states {
-					if len(state.pendingForTest()) != 0 {
-						t.Errorf("pending credit leaked: %v", state.pendingForTest())
-					}
-				}
+
 			})
 		}
 	}

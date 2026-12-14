@@ -1812,11 +1812,16 @@ func TestQuotaCredentialTypeHonorsExplicitAuthKind(t *testing.T) {
 	}{
 		{name: "attribute api key wins over oauth metadata", auth: &coreauth.Auth{Provider: "codex", Attributes: map[string]string{"auth_kind": "apikey", "api_key": "secret"}, Metadata: map[string]any{"type": "codex"}}, want: "provider_api_key"},
 		{name: "metadata oauth wins over api key shape", auth: &coreauth.Auth{Provider: "codex", Attributes: map[string]string{"api_key": "secret"}, Metadata: map[string]any{"auth_kind": "oauth"}}, want: "oauth"},
+		{name: "legacy quota kind wins over metadata", auth: &coreauth.Auth{Provider: "codex", Attributes: map[string]string{"auth_kind": "provider-api-key"}, Metadata: map[string]any{"auth_kind": "oauth2"}}, want: "provider_api_key"},
+		{name: "legacy quota kind falls back to metadata", auth: &coreauth.Auth{Provider: "codex", Attributes: map[string]string{"auth_kind": "setup_token"}, Metadata: map[string]any{"auth_kind": "provider_api_key"}}, want: "provider_api_key"},
+		{name: "oauth2 from attributes wins over legacy metadata", auth: &coreauth.Auth{Provider: "codex", Attributes: map[string]string{"auth_kind": "oauth2"}, Metadata: map[string]any{"auth_kind": "provider_api_key"}}, want: "oauth"},
+		{name: "keyless config entry", auth: &coreauth.Auth{Provider: "codex", Attributes: map[string]string{"source": "config:codex[0]"}}, want: "provider_api_key"},
+		{name: "legacy untyped file", auth: &coreauth.Auth{Provider: "codex", Metadata: map[string]any{"email": "legacy@example.invalid"}}, want: "file_auth"},
 		{name: "vertex remains explicit", auth: &coreauth.Auth{Provider: "vertex", Metadata: map[string]any{"auth_kind": "oauth"}}, want: "vertex"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := quotaCredentialType(test.auth); got != test.want {
-				t.Fatalf("quotaCredentialType() = %q, want %q", got, test.want)
+			if got := QuotaCredentialType(test.auth); got != test.want {
+				t.Fatalf("QuotaCredentialType() = %q, want %q", got, test.want)
 			}
 		})
 	}

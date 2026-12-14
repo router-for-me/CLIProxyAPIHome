@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
@@ -152,7 +153,7 @@ func TestSessionAffinityQuotaRefreshClassification(t *testing.T) {
 			case "unauthorized":
 				candidate.LastError = newUnauthorizedRefreshError()
 			}
-			if got, want := sessionAffinityQuotaBlocked(candidate, "model", now), mode != "temporary"; got != want {
+			if got, want := sessionAffinityQuotaBlocked(t.Context(), candidate, "model", now), mode != "temporary"; got != want {
 				t.Fatalf("quota blocked = %v, want %v", got, want)
 			}
 		})
@@ -192,5 +193,40 @@ func TestManagerSessionAffinityPreservesTransientBinding(t *testing.T) {
 	binding, errLoad := store.LoadSessionBinding(ctx, key)
 	if errLoad != nil || binding.AuthID != "policy-a" {
 		t.Fatalf("binding = %+v %v", binding, errLoad)
+	}
+}
+
+func TestSessionBindingUsesRequestPartition(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name         string
+		outer, inner time.Duration
+	}{
+		{"expired outer", -time.Hour, time.Hour},
+		{"expired SIWC", time.Hour, -time.Hour},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			full := &Auth{ID: "a", Provider: "codex", Status: StatusActive, Metadata: map[string]any{
+				"use_siwc": true, "access_token": "outer", "expires_at": now.Add(tt.outer).Format(time.RFC3339),
+				"siwc": map[string]any{"access_token": "inner", "expires_at": now.Add(tt.inner).Format(time.RFC3339)},
+			}}
+			view := full.policyCredential()
+			index := &Auth{ID: full.ID, Provider: full.Provider, Status: StatusActive, RuntimeProjection: true, RuntimeSessionExpiry: view.SessionTokenExpiry()}
+			for _, ua := range []string{"other", "codex_cli_rs/0.99.0"} {
+				headers := http.Header{"User-Agent": {ua}}
+				want := tt.inner < 0
+				if ua != "other" {
+					want = tt.outer < 0
+				}
+				if got := sdk.SessionBindingForRequest(t.Context(), view, "model", now, sdk.SessionCredentialAvailability{}, headers); (got == sdk.SessionAllowRebind) != want {
+					t.Fatalf("%s SDK binding decision = %v, want rebind %v", ua, got, want)
+				}
+				for _, a := range []*Auth{full, index} {
+					if got := sessionAffinityQuotaBlocked(t.Context(), a, "model", now, headers); got != want {
+						t.Fatalf("%s projection=%t, got rebind %t, want %t", ua, a.RuntimeProjection, got, want)
+					}
+				}
+			}
+		})
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	cpaconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -65,5 +66,36 @@ func TestCPAExecutionTypedVertexOptionsAndNullPool(t *testing.T) {
 	}
 	if cleared.ProxyConnectionPool != nil || cleared.Attributes["vertex_model_openapi"] != "" {
 		t.Fatal("explicit null retained stale execution projections")
+	}
+}
+
+func TestRenewalSecretsStayInHomeAcrossDispatchAndRefresh(t *testing.T) {
+	const secret = "only-the-authoritative-store-may-see-this"
+	src := &coreauth.Auth{ID: t.Name(), Index: t.Name(), Provider: "codex", Attributes: map[string]string{"refreshToken": secret}, Metadata: map[string]any{
+		"access_token": "outer-access", "refresh_token": secret, "siwc": map[string]any{"access_token": "inner-access", "refresh_token": secret, "client_id": "issued"},
+		"token":                  map[string]string{"accessToken": "legacy-access", "refreshToken": secret},
+		"codex_refresh_outcomes": map[string]any{"outer": secret}, "credential_options": map[string]any{"api-key": secret, "websockets": true, "models": []any{map[string]any{"name": "model", "client_secret": secret}}, "cloak": map[string]any{"system-prompt-prefix-file": secret}},
+		"extra": []any{map[string]any{"refresh-token": secret}},
+	}}
+	for _, build := range []func() ([]byte, error){
+		func() ([]byte, error) {
+			out, err := SanitizeAuthForDownstream(src, nil)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(out)
+		},
+		func() ([]byte, error) { return BuildRefreshPayload(src, nil) },
+	} {
+		wire, err := build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(wire), secret) || !strings.Contains(string(wire), "inner-access") || !strings.Contains(string(wire), "legacy-access") {
+			t.Fatal("dispatch lost execution tokens or disclosed a renewal credential")
+		}
+	}
+	if src.Metadata["siwc"].(map[string]any)["refresh_token"] != secret || src.Attributes["refreshToken"] != secret {
+		t.Fatal("projection mutated stored grants")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -86,49 +87,8 @@ func schedulerAuthCandidates(auths []*Auth) []pluginapi.SchedulerAuthCandidate {
 			Provider:   strings.ToLower(strings.TrimSpace(auth.Provider)),
 			Priority:   authPriority(auth),
 			Status:     string(auth.Status),
-			Attributes: schedulerSafeAttributes(auth.Attributes),
+			Attributes: sdk.SchedulerSafeAttributes(auth.Attributes),
 		})
-	}
-	return out
-}
-
-func schedulerAttributeSensitive(key string) bool {
-	key = strings.ToLower(strings.TrimSpace(key))
-	normalized := strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(key)
-	compact := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(key)
-	for _, fragment := range []string{
-		"api_key",
-		"apikey",
-		"token",
-		"secret",
-		"cookie",
-		"credential",
-		"password",
-		"storage",
-		"authorization",
-		"auth_header",
-		"proxy_url",
-	} {
-		if strings.Contains(key, fragment) || strings.Contains(normalized, fragment) || strings.Contains(compact, fragment) {
-			return true
-		}
-	}
-	return false
-}
-
-func schedulerSafeAttributes(src map[string]string) map[string]string {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(src))
-	for key, value := range src {
-		if schedulerAttributeSensitive(key) {
-			continue
-		}
-		out[key] = value
-	}
-	if len(out) == 0 {
-		return nil
 	}
 	return out
 }
@@ -337,7 +297,7 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 	if !okStrategy {
 		return nil, nil, false, nil
 	}
-	if affinity != nil && affinity.rebindOn != "never" && len(excludedConcurrencyCandidatesFromOptions(opts)) > 0 {
+	if affinity != nil && affinity.rebindMode(model) != "never" && len(excludedConcurrencyCandidatesFromOptions(opts)) > 0 {
 		return nil, excluded, false, nil
 	}
 	eligible := filterPluginExcludedAuths(builtinCandidates, excluded)
@@ -345,7 +305,7 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		// Preserve the selected strategy when Dispatch checks for cooling candidates.
 		return nil, excluded, true, nil
 	}
-	if affinity != nil && affinity.rebindOn == "never" {
+	if affinity != nil && affinity.rebindMode(model) == "never" {
 		selected, errAffinity := affinity.pick(ctx, providerKey, selectionArgForSelector(affinity, model), opts, eligible, func(auths []*Auth) (*Auth, error) {
 			picked, _, errBuiltin := m.pickViaBuiltinScheduler(ctx, strategy, providerKey, providers, model, opts, tried, auths)
 			return picked, errBuiltin

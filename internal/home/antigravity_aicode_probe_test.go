@@ -18,6 +18,7 @@ import (
 
 	moegojson "github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	agauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -565,8 +566,8 @@ func TestAntigravityV1AlphaFullProbeCapabilitiesKVSchemaAndPersistence(t *testin
 	mu.Lock()
 	gotScope, gotCID, gotQP := tokenScope, tokenClientID, gotQuotaHeader
 	mu.Unlock()
-	if gotScope != agauth.AICodeScope || gotCID != agauth.ClientID {
-		t.Fatalf("token exchange scope=%q client_id=%q, want %q / %q", gotScope, gotCID, agauth.AICodeScope, agauth.ClientID)
+	if gotScope != agauth.AICodeScope || gotCID != sdkgrant.AntigravityAICodeGrantForm("").Get("client_id") {
+		t.Fatalf("token exchange scope=%q client_id=%q, want %q / %q", gotScope, gotCID, agauth.AICodeScope, sdkgrant.AntigravityAICodeGrantForm("").Get("client_id"))
 	}
 	if gotQP != "my-quota-proj" {
 		t.Fatalf("X-Goog-User-Project = %q, want my-quota-proj", gotQP)
@@ -4468,12 +4469,13 @@ func TestAntigravityAICodeStrictSingleScopeAndExact1hCooldown(t *testing.T) {
 	}
 
 	cases := []struct {
-		name string
-		body string
+		name      string
+		body      string
+		malformed bool
 	}{
 		{name: "missing_scope", body: `{"access_token":"tok-1","expires_in":3600}`},
 		{name: "empty_scope", body: `{"access_token":"tok-1","expires_in":3600,"scope":""}`},
-		{name: "non_string_scope", body: `{"access_token":"tok-1","expires_in":3600,"scope":123}`},
+		{name: "non_string_scope", malformed: true, body: `{"access_token":"tok-1","expires_in":3600,"scope":123}`},
 		{name: "wrong_scope", body: `{"access_token":"tok-1","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}`},
 		{name: "multi_scope", body: `{"access_token":"tok-1","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cloud-platform"}`},
 	}
@@ -4534,6 +4536,12 @@ func TestAntigravityAICodeStrictSingleScopeAndExact1hCooldown(t *testing.T) {
 			}
 			if _, _, stillCached := cachedAntigravityAICodeToken(credKey, now); stillCached {
 				t.Fatal("cached AICode token was not evicted on strict scope gate failure")
+			}
+			if tc.malformed {
+				if isAntigravityAICodeScopeCooldown(credKey, now) {
+					t.Fatal("a malformed grant created a scope-denial cooldown")
+				}
+				return
 			}
 			// Verify exact 1h (3600s) cooldown boundary.
 			if !isAntigravityAICodeScopeCooldown(credKey, now.Add(59*time.Minute+59*time.Second)) {

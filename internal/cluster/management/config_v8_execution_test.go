@@ -38,7 +38,7 @@ func TestConfigV8CPAExecutionDatabaseMutations(t *testing.T) {
 		{"oauth/providers/codex/signin-with-chatgpt-identifier", `"test-client"`},
 		{"oauth/providers/antigravity", `{"tos-pause-window":"3h","aicode-endpoint-mode":"auto","skip-refresh-on-tos-violation":true,"sensitive-patterns-replace":[{"pattern":"^old","replacement":"new"}]}`},
 		{"oauth/providers/devin/sensitive-patterns-replace", `[{"pattern":"^old","replacement":""}]`},
-		{"api-keys/vertex", `[{"name":"vertex","interactions":true,"keys":[{"api-key":"vertex-key"}]}]`},
+		{"api-keys/vertex", `[{"name":"vertex","stream-function-call-arguments":true,"keys":[{"api-key":"vertex-key","interactions":true}]}]`},
 		{"api-keys/codex", `[{"name":"codex","base-url":"https://example.test","connection-pool":{"enabled":true,"idle-conn-timeout":"123s"},"keys":[{"api-key":"codex-key","connection-pool":{"enabled":false}}]}]`},
 	}
 	for _, tc := range cases {

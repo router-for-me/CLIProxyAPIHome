@@ -21,11 +21,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
 	cpaauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cpacfg "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
@@ -419,6 +419,10 @@ func newFusionHomeFixture(t *testing.T, pauseRetry <-chan struct{}) fusionHomeFi
 	}
 	rt.SetClusterAdapter(cluster.NewRuntimeAdapter(repo, "127.0.0.1"))
 	rt.CoreManager().SetRoundTripperProvider(transport)
+	// t.Context is canceled before cleanup. Keep Home available until the
+	// CPA subprocesses have flushed their last reports and disconnected.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	t.Cleanup(cancel)
 	if errStart := rt.Start(ctx, filepath.Join(t.TempDir(), "home.yaml")); errStart != nil {
 		t.Fatal(errStart)
 	}
@@ -492,11 +496,20 @@ func newFusionHomeFixture(t *testing.T, pauseRetry <-chan struct{}) fusionHomeFi
 	}); errHandler != nil {
 		t.Fatal(errHandler)
 	}
+	var reportedExecutions sync.Map
 	if errHandler := server.registry.RegisterDirect("LPUSH", "usage", func(ctx context.Context, env dispatch.Env, args []string) dispatch.Reply {
 		reply := realHandlers.Execute(ctx, env, args)
-		if reply.Kind == dispatch.ReplyKindInteger {
-			usageByCPA <- args[2]
+		if reply.Kind != dispatch.ReplyKindInteger {
+			return reply
 		}
+		// CPA can retry an acknowledged execution if its reply was lost.
+		// Exercise the real handler on every delivery, but observe each phase once.
+		if id := gjson.Get(args[2], "execution_id").String(); id != "" {
+			if _, reported := reportedExecutions.LoadOrStore(id, struct{}{}); reported {
+				return reply
+			}
+		}
+		usageByCPA <- args[2]
 		return reply
 	}); errHandler != nil {
 		t.Fatal(errHandler)
@@ -526,22 +539,9 @@ func newFusionHomeFixture(t *testing.T, pauseRetry <-chan struct{}) fusionHomeFi
 	cpaConfig.Home.TLS.ClientCert, cpaConfig.Home.TLS.ClientKey = certFile, keyFile
 	return fusionHomeFixture{
 		pair: pair, cpaConfig: cpaConfig, upstream: upstreamURL, upstreamCalls: upstreamCalls, dispatches: dispatches,
-		usageByCPA: usageByCPA, repo: repo, runtime: rt, userID: user.ID, accountIDs: accountIDs, handlers: realHandlers,
+		usageByCPA: usageByCPA, repo: repo, runtime: rt, userID: user.ID, accountIDs: accountIDs, handlers: server.registry,
 		failFusionKV: failFusionKV,
 	}
-}
-
-func fusionCPAPort(t *testing.T) int {
-	t.Helper()
-	reserved, errReserve := net.Listen("tcp", "127.0.0.1:0")
-	if errReserve != nil {
-		t.Fatal(errReserve)
-	}
-	cpaPort := reserved.Addr().(*net.TCPAddr).Port
-	if errClose := reserved.Close(); errClose != nil {
-		t.Fatal(errClose)
-	}
-	return cpaPort
 }
 
 func TestCopilotFusionHomeHTTP(t *testing.T) {
@@ -549,73 +549,17 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 	fixture := newFusionHomeFixture(t, nil)
 	repo, rt, userID := fixture.repo, fixture.runtime, fixture.userID
 	dispatches, upstreamCalls, usageByCPA := fixture.dispatches, fixture.upstreamCalls, fixture.usageByCPA
-	accountIDs, realHandlers := fixture.accountIDs, fixture.handlers
-	cpaConfig := fixture.cpaConfig
-	cpaPort := fusionCPAPort(t)
-	cpaConfig.Port = cpaPort
-	cpaManager := cpaauth.NewManager(nil, nil, nil)
-	cpa, errBuild := cliproxy.NewBuilder().WithConfig(&cpaConfig).WithConfigPath(filepath.Join(t.TempDir(), "cpa.yaml")).WithCoreAuthManager(cpaManager).Build()
-	if errBuild != nil {
-		t.Fatal(errBuild)
-	}
-	cpaManager.SetRoundTripperProvider(fusionCPATransport{fusionTestTransport{fixture.upstream}})
-	cpaCtx, cancelCPA := context.WithCancel(ctx)
-	cpaDone := make(chan error, 1)
-	go func() { cpaDone <- cpa.Run(cpaCtx) }()
-	t.Cleanup(func() {
-		cancelCPA()
-		select {
-		case errRun := <-cpaDone:
-			if errRun != nil && !errors.Is(errRun, context.Canceled) {
-				t.Error(errRun)
-			}
-		case <-time.After(10 * time.Second):
-			t.Error("CPA did not stop")
-		}
-	})
-
+	accountIDs, handlers := fixture.accountIDs, fixture.handlers
 	client := &http.Client{Timeout: 5 * time.Second}
-	apiURL := fmt.Sprintf("http://127.0.0.1:%d", cpaPort)
-	awaitFusionFixture(t, func() bool {
-		if cpaManager.HomeDispatchBundle() == nil {
-			return false
-		}
-		resp, errGet := client.Get(apiURL + "/")
-		if errGet != nil {
-			return false
-		}
-		if errClose := resp.Body.Close(); errClose != nil {
-			t.Error(errClose)
-		}
-		return true
-	}, "CPA HTTP and Home subscription readiness")
+	defer client.CloseIdleConnections()
+	apiURL, _ := fixture.startCPA(t, client, fixture.cpaConfig.Home.TLS.ClientCert, fixture.cpaConfig.Home.TLS.ClientKey)
 	request := func(path, key, session, payload string) (int, string) {
 		t.Helper()
-		method := http.MethodPost
-		if payload == "" {
-			method = http.MethodGet
+		response, err := fusionHTTPRequest(ctx, client, apiURL, path, key, session, payload)
+		if err != nil {
+			t.Fatal(err)
 		}
-		req, errReq := http.NewRequestWithContext(ctx, method, apiURL+path, strings.NewReader(payload))
-		if errReq != nil {
-			t.Fatal(errReq)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+key)
-		if session != "" {
-			req.Header.Set("X-Client-Session-ID", session)
-		}
-		resp, errDo := client.Do(req)
-		if errDo != nil {
-			t.Fatal(errDo)
-		}
-		body, errRead := io.ReadAll(resp.Body)
-		if errClose := resp.Body.Close(); errClose != nil {
-			t.Error(errClose)
-		}
-		if errRead != nil {
-			t.Fatal(errRead)
-		}
-		return resp.StatusCode, string(body)
+		return response.status, response.body
 	}
 	chat := func(model, prompt, key string) (int, string) {
 		t.Helper()
@@ -797,13 +741,16 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 		usageEnv := dispatch.Env{Runtime: rt, NodeID: fixture.pair.Leaf.Subject.CommonName, ClientIP: "127.0.0.1",
 			ConnectionLifetime: cluster.ConnectionLifetime{Controlled: true}}
 		for _, payload := range phases {
-			reply := realHandlers.Execute(ctx, usageEnv, []string{"LPUSH", "usage", payload})
+			reply := handlers.Execute(ctx, usageEnv, []string{"LPUSH", "usage", payload})
 			if reply.Kind != dispatch.ReplyKindInteger {
 				t.Fatalf("usage redelivery failed: %+v", reply)
 			}
 		}
 		if after := readCharges(); after.Total != charges.Total {
 			t.Fatalf("redelivery made %d new charges", after.Total-charges.Total)
+		}
+		if extra := len(usageByCPA); extra != 0 {
+			t.Fatalf("redelivery reported %d extra phase outcomes", extra)
 		}
 		creditsAfter, errAfter := repo.GetUser(ctx, userID)
 		if errAfter != nil {
@@ -824,7 +771,7 @@ func TestCopilotFusionHomeHTTP(t *testing.T) {
 				t.Fatalf("phase was not eligible for a reuse charge: %s", payload)
 			}
 			for range 2 {
-				reply := realHandlers.Execute(ctx, usageEnv, []string{"LPUSH", "usage", reused})
+				reply := handlers.Execute(ctx, usageEnv, []string{"LPUSH", "usage", reused})
 				if reply.Kind != dispatch.ReplyKindInteger {
 					t.Fatalf("reused usage delivery failed: %+v", reply)
 				}

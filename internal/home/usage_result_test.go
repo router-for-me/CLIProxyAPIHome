@@ -113,8 +113,8 @@ func TestRecordUsagePayloadUsesAntigravityQuotaResetTimestamp(t *testing.T) {
 	if !state.Quota.NextRecoverAt.Equal(state.NextRetryAfter) {
 		t.Fatalf("Quota.NextRecoverAt = %v, want %v", state.Quota.NextRecoverAt, state.NextRetryAfter)
 	}
-	if state.Quota.BackoffLevel != 1 {
-		t.Fatalf("Quota.BackoffLevel = %d, want first exponential level", state.Quota.BackoffLevel)
+	if state.Quota.BackoffLevel != 0 {
+		t.Fatalf("Quota.BackoffLevel = %d, provider hint must keep the exponential level at zero", state.Quota.BackoffLevel)
 	}
 }
 
@@ -151,8 +151,8 @@ func TestRecordUsagePayloadUsesRetryDelayWhenAntigravityResetTimestampMissing(t 
 	if delay < 45*time.Minute || delay > 46*time.Minute {
 		t.Fatalf("ModelStates[gemini-3.7-flash-high].NextRetryAfter delay = %v, want retryDelay", delay)
 	}
-	if state.Quota.BackoffLevel != 1 {
-		t.Fatalf("Quota.BackoffLevel = %d, want first exponential level", state.Quota.BackoffLevel)
+	if state.Quota.BackoffLevel != 0 {
+		t.Fatalf("Quota.BackoffLevel = %d, provider hint must keep the exponential level at zero", state.Quota.BackoffLevel)
 	}
 }
 
@@ -196,8 +196,8 @@ func TestRecordUsagePayloadUsesCodexQuotaResetTimestamp(t *testing.T) {
 	if !state.Quota.NextRecoverAt.Equal(state.NextRetryAfter) {
 		t.Fatalf("Quota.NextRecoverAt = %v, want %v", state.Quota.NextRecoverAt, state.NextRetryAfter)
 	}
-	if state.Quota.BackoffLevel != 1 {
-		t.Fatalf("Quota.BackoffLevel = %d, want first exponential level", state.Quota.BackoffLevel)
+	if state.Quota.BackoffLevel != 0 {
+		t.Fatalf("Quota.BackoffLevel = %d, provider hint must keep the exponential level at zero", state.Quota.BackoffLevel)
 	}
 }
 
@@ -234,8 +234,8 @@ func TestRecordUsagePayloadUsesRetryDelayWhenCodexResetTimestampMissing(t *testi
 	if delay < 119*time.Minute || delay > 121*time.Minute {
 		t.Fatalf("ModelStates[gpt-5].NextRetryAfter delay = %v, want ~2h", delay)
 	}
-	if state.Quota.BackoffLevel != 1 {
-		t.Fatalf("Quota.BackoffLevel = %d, want first exponential level", state.Quota.BackoffLevel)
+	if state.Quota.BackoffLevel != 0 {
+		t.Fatalf("Quota.BackoffLevel = %d, provider hint must keep the exponential level at zero", state.Quota.BackoffLevel)
 	}
 }
 
@@ -277,7 +277,7 @@ func TestRecordUsagePayloadTransientCodexRateLimitKeepsExponentialBackoff(t *tes
 	}
 }
 
-func TestRecordUsagePayloadCodexHintsExceedingMaxHorizonFallbackToExponential(t *testing.T) {
+func TestRecordUsagePayloadHonorsLongCodexReset(t *testing.T) {
 	auth := &coreauth.Auth{
 		ID:       "usage-codex-horizon-auth",
 		Index:    "usage-codex-horizon-index",
@@ -286,9 +286,7 @@ func TestRecordUsagePayloadCodexHintsExceedingMaxHorizonFallbackToExponential(t 
 	}
 	rt := newUsageResultTestRuntime(t, auth)
 
-	// resets_at > 60 days (e.g. 90 days), and resets_in_seconds > 60 days
-	farFuture := time.Now().UTC().Add(90 * 24 * time.Hour)
-	before := time.Now()
+	farFuture := time.Now().UTC().Truncate(time.Second).Add(90 * 24 * time.Hour)
 	rt.RecordUsagePayload(context.Background(), fmt.Sprintf(`{
 		"auth_index": "usage-codex-horizon-index",
 		"provider": "codex",
@@ -308,12 +306,8 @@ func TestRecordUsagePayloadCodexHintsExceedingMaxHorizonFallbackToExponential(t 
 	if state == nil {
 		t.Fatalf("ModelStates[gpt-5] missing after usage payload: %#v", got.ModelStates)
 	}
-	delay := state.NextRetryAfter.Sub(before)
-	if delay < 500*time.Millisecond || delay > 3*time.Second {
-		t.Fatalf("ModelStates[gpt-5].NextRetryAfter delay = %v, want fallback exponential backoff (1s)", delay)
-	}
-	if state.Quota.BackoffLevel != 1 {
-		t.Fatalf("Quota.BackoffLevel = %d, want first exponential level", state.Quota.BackoffLevel)
+	if !state.NextRetryAfter.Equal(farFuture) || state.Quota.BackoffLevel != 0 {
+		t.Fatalf("long Codex reset = %v, level %d; want %v, 0", state.NextRetryAfter, state.Quota.BackoffLevel, farFuture)
 	}
 }
 

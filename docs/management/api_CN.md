@@ -420,9 +420,9 @@ Home 在数据库和下发配置中保留兼容的
 | CPA Codex 执行 | `upstream.codex.upstream-request-compression`、`upstream.codex.upstream-request-compression-min-bytes`、`upstream.codex.websocket-compression`；`oauth.providers.codex.signin-with-chatgpt-identifier` |
 | CPA Claude 执行 | `upstream.claude.server-side-fallback`、`upstream.claude.session-date-pin-days`（仅内存模式；使用 Home KV 时忽略）；`upstream.claude.header-defaults.native-entrypoints/anthropic-beta-strip/anthropic-beta-append/inject-diagnostics/client-request-id` |
 | CPA 提示词策略 | `oauth.providers.antigravity.sensitive-patterns-replace`、`oauth.providers.devin.sensitive-patterns-replace`、`api-keys.claude[].keys[].cloak.sensitive-patterns-replace`；按顺序执行的 `{pattern, replacement}` Go RE2 规则 |
-| 凭证执行选项 | `api-keys.<provider>[].connection-pool`（组级和单 Key）；`api-keys.vertex[].interactions`；`api-keys.vertex[].models[].openapi`；`oauth.model-alias.vertex[].openapi` |
+| 凭证执行选项 | `api-keys.<provider>[].connection-pool` 和 `api-keys.vertex[].stream-function-call-arguments`（组级和单 Key）、`api-keys.vertex[].keys[].interactions`（仅单 Key）、`api-keys.vertex[].models[].openapi`、`oauth.model-alias.vertex[].openapi` |
 
-`routing.session-affinity-rebind-on` 控制已绑定凭证不可用时的切换行为：`any`（默认）在任何切换时重新绑定；`quota` 在临时故障时保留原绑定，仅在配额、认证或模型支持错误时重绑；`never` 拒绝从仍有效的绑定切换。可用提供商变化不会改变会话绑定作用域：禁用已绑定提供商的最后一个凭证时，`never` 会拒绝调度；启用其他提供商也不会替换健康绑定。过期绑定始终可以重新选择。重绑定只依据请求模型的当前故障或凭证级阻断；`quota` 下临时的并发避让或重试排除不会触发重绑。
+`routing.session-affinity-rebind-on` 控制已绑定凭证不可用时的切换行为：`any`（默认）在任何切换时重新绑定；`quota` 在临时故障时保留原绑定，仅在配额、认证或模型支持错误时重绑；`never` 拒绝从仍有效的绑定切换。可用提供商变化不会改变会话绑定作用域：禁用已绑定提供商的最后一个凭证时，`never` 会拒绝调度；启用其他提供商也不会替换健康绑定。`routing.session-affinity-rebind-on-models` 接受规范化后的模型名称精确匹配，不支持模式或通配符；例如 `gpt-*` 不会匹配 `gpt-5`。命中时强制采用 `never`，优先于全局的 `any` 或 `quota`。命中模型仍有有效绑定但所绑定的凭证不可用时，即使存在其他可用凭证，也会拒绝调度。过期绑定始终可以重新选择。重绑定只依据请求模型的当前故障或凭证级阻断；`quota` 下临时的并发避让或重试排除不会触发重绑。
 
 `tos-pause-window` 在 Home 中默认 `0`（关闭）。省略或留空时显式下发 `"0"`，避免 CPA 节点回退到自身默认值；显式非空值保持不变。设置 `6h` 等正时长可启用；设为 `0`、`off`、`false`、`none` 或 `disabled` 可禁用。带 `ErrorInfo.reason=TOS_VIOLATION` 的 Google RPC 403 `PERMISSION_DENIED` 会在该窗口内暂停整个 Antigravity 凭证池。暂停期间 Home 仅排除 Antigravity 候选，其他提供商的已有绑定保持有效，`never` 策略下也不受影响。
 
@@ -2097,6 +2097,7 @@ key 上缺省或为 `null` 的共享字段继承分组值，再使用该字段�
 | 字段 | Provider | 含义 |
 | --- | --- | --- |
 | `disable-codex-cloaking` | Codex | 可选布尔值，控制该 API Key 凭证的 Codex 身份请求头。 |
+| `http-to-websockets` | Codex | 将 HTTP 请求转到上游 WebSocket，默认关闭。 |
 | `websockets` | Codex、xAI | 启用 Responses WebSocket 传输。 |
 | `alpha-search` | Codex | 允许 `/v1/alpha/search` 通过配置的上游 `/alpha/search` 执行。 |
 | `cloak` | Claude | 包含 `mode`、`strict-mode`、`sensitive-words`、`sensitive-words-replace`、`sensitive-patterns-replace`、`cache-user-id` 的对象。 |
@@ -2220,6 +2221,7 @@ Gemini/Interactions 接受 API key 或非空分组 base URL。Vertex 将 `api-ke
 | `priority` | integer | 凭证选择优先级；未设置时省略。 |
 | `note` | string | 运维备注；为空时省略。 |
 | `websockets` | boolean | 实际生效的运行时 WebSocket 标志。 |
+| `http_to_websockets` | boolean | 配置过该选项时返回，表示是否允许 Codex 通过上游 WebSocket 发送 HTTP 请求。 |
 | `disable-cooling` | boolean | 可选凭证级冷却覆盖。`true` 禁用冷却，`false` 显式启用；未设置时省略该字段并继承全局设置。 |
 | `request-retry` | integer | 可选凭证级额外重试轮次覆盖。`0` 禁用额外轮次；未设置时省略该字段并继承全局设置。 |
 
@@ -2375,6 +2377,10 @@ Multipart 输入：
 
 Raw JSON 输入：请求体是 credential JSON payload；`name` 不是必填，Home 会推导或分配 UUID-backed 文件名。
 
+新上传的 OAuth 凭证如包含 `weight`，必须使用 JSON 整数。小数、数字字符串或超出 CPA SDK 上限的值会返回 `400`，该凭证不会写入数据库。读取已保存的旧凭证时仍兼容可解析的整数字符串。
+
+OAuth 凭证可通过 `model_aliases`（兼容旧名称 `model-aliases`）设置模型别名，值为对象数组或 `null`。例如，`[{"name":"upstream","alias":"public","force-mapping":true}]` 会将对 `public` 的请求派发到 `upstream`。`fork`、`force-mapping` 和 `openapi` 使用 JSON 布尔值。数组格式无效或任一条目无法解码时，Home 返回 `400`，不保存该凭证。
+
 输出示例：
 
 ```json
@@ -2486,6 +2492,9 @@ Selector 字段：
 | `proxy-url` | string | `proxy_url` 的 alias。 |
 | `headers` | object string to string | 额外上游 headers。空字符串会删除单个 header。 |
 | `priority` | integer or numeric string | 凭证选择优先级。 |
+| `weight` | 整数或 `null` | 上限由 CPA SDK 定义，当前为 1,000,000。非正数使该凭证退出加权轮询，`null` 恢复默认权重 1。非法权重返回 `400`，同一请求中的其他字段和并发策略也不会写入。 |
+| `plan_type`、`id_token` | 字符串或 `null` | Codex 优先使用显式套餐。清空 `plan_type` 后会从 `id_token` 解析套餐。修改任一字段都会重建用于模型调度的套餐属性。 |
+| `http_to_websockets`、`http-to-websockets` | 布尔值 | Codex 可将下游 HTTP 请求通过上游 WebSocket 发送。 |
 | `note` | string | 操作备注；空值清空。 |
 | `websockets` | boolean or string bool | 支持的 auth 的 runtime websocket flag。 |
 | `disabled` | boolean or string bool | 更新 auth disabled state 和 status。 |
@@ -2493,6 +2502,7 @@ Selector 字段：
 | `request-retry` | integer 或 `null` | 凭证级额外重试轮次覆盖。`0` 禁用额外轮次；`null` 或负值继承全局设置。接受 `request-retry` 和 `request_retry`；两者同时提供时以 `request_retry` 优先。 |
 | `auth_kind` | string 或 `null` | 文件凭证显式认证类型（`apikey` / `api_key` / `api-key`、`oauth` / `oauth2`，或 `null` 清空）。更新或删除 `auth_kind` 时会同步更新运行时 `auth_kind` 属性；对 Codex 凭证而言，`use_siwc: true` 始终优先识别为 `oauth`。 |
 | `excluded_models`, `excluded-models` | string array 或 `null` | 凭证级模型排除规则。非空时对该凭证优先于全局 OAuth 排除规则（覆盖而非合并）。`[]` 或 `null` 清除凭证级规则，使该凭证继承当前的全局 OAuth 排除规则。两种名称同时提供时以 `excluded_models` 优先。非法类型、包含非字符串元素的数组及该字段下的 nested path 返回 `400`，不会应用任何修改。 |
+| `model_aliases`, `model-aliases` | 对象数组或 `null` | 替换凭证的模型别名并立即更新派发规则。`[]` 或 `null` 清除该字段的覆盖，`models` 中的别名、插件默认别名和全局规则仍可生效。两种名称同时提供时以 `model_aliases` 优先。条目无法解码或使用嵌套路径时返回 `400`，整次修改均不生效。 |
 | 其他任意 nested path | any valid JSON | 可以设置任意 metadata path，例如 `token.access_token`。 |
 
 输出示例：
@@ -2527,11 +2537,11 @@ Selector 字段：
 
 批量请求即使部分刷新失败也返回 `200`，应检查 `results[].success`。输入错误返回 `400`，单凭证不存在返回 `404`，单凭证刷新失败返回 `500 refresh_failed`，协调器不可用返回 `503`。
 
-Codex 刷新对临时网络错误、响应读取或解析失败、未返回有效 access token 等情况进行有限次数重试。重试耗尽后进入正常刷新退避，后续仍可再次尝试。提供方明确拒绝凭证（`invalid_grant`、refresh token 过期、撤销或已复用）时仍需要恢复凭证；仅未获取到 access token 不再要求更换凭证。
+Codex 在发送轮换请求前，先在共享数据库中占用该刷新凭证。确认尚未发送的失败可以重试。结果不确定时返回 `refresh_outcome_unknown`，可通过已完成的回执恢复，或替换凭证后再刷新。
 
 并发 Codex 刷新的等待方会独立响应自身取消或超时，不会取消共享刷新或其他调用者。发起方保留刷新结果，包括已返回的令牌轮换结果。
 
-Home 保留既有的刷新租约协调及并发凭证更新保护。旧 `codex_refresh_outcomes` metadata 和 `codex_refresh_journal` 记录不再阻止刷新。日志表仅为兼容旧数据库和快照（包括 v17 备份）而保留；历史回执可能包含凭证，已有数据库备份仍需妥善保护。
+Home 在 `codex_refresh_journal` 中保存 Codex 轮换占用和完成回执，数据库备份应包含该表。另一节点可以从回执取回已完成的轮换。滚动升级期间，将 Codex 刷新任务交给已升级节点，旧版刷新 worker 会忽略回执。
 
 ### GET `/oauth/auth-url`
 
@@ -2541,6 +2551,7 @@ Home 保留既有的刷新租约协调及并发凭证更新保护。旧 `codex_r
 | --- | --- |
 | `claude` | Anthropic OAuth；启动参数使用 `claude`，不使用旧 `anthropic-auth-url` 的拼写。 |
 | `codex` | Codex OAuth。 |
+| `google-ultra` | Google AI Ultra 授权码流程，使用 PKCE。需配置 `oauth.providers.google-ultra` 下的 `client-id`、`client-secret` 和 `client-version`。配置缺失或无效时返回 `400`，不发布默认模型。成功时 `expires_in` 表示授权会话的有效秒数。 |
 | `antigravity` | Antigravity OAuth。 |
 | `kimi` | 默认 Kimi 域名的设备授权流程。 |
 | `kimi-ai` | `kimi.ai` 的设备授权流程，凭证保留 `kimi-ai` provider/domain。 |
@@ -2549,6 +2560,8 @@ Home 保留既有的刷新租约协调及并发凭证更新保护。旧 `codex_r
 | `meta` | Meta 设备授权流程。 |
 | `copilot` | GitHub Copilot 设备授权流程。 |
 | 插件 `oauth_provider` | 由 Home 已加载并注册的插件处理登录。 |
+
+Google AI Ultra 的客户端密钥、刷新令牌和 DPoP 私钥由 Home 保管。执行节点需要支持仅凭客户端版本和访问令牌执行请求的 CPA 版本。
 
 通用响应：
 
@@ -2620,7 +2633,7 @@ Query 参数：
 | `state` | 是 | 待完成的 OAuth state；POST 可从 `redirect_url` 提取。 |
 | `code` | 条件必填 | 未提供错误时的授权码。 |
 | `error` | 条件必填 | 未提供 code 时的 provider 错误；GET 还接受 `error_description` 作为回退。 |
-| `provider` | 否 | 默认取 state 对应会话的 provider。内置回调兼容 `anthropic`/`claude`、`codex`/`openai`、`antigravity`/`anti-gravity`、`xai`/`x-ai`/`grok`、`devin`；插件会话使用其 `oauth_provider`。 |
+| `provider` | 否 | 默认取 state 对应会话的 provider。内置回调兼容 `anthropic`/`claude`、`codex`/`openai`、`antigravity`/`anti-gravity`、`xai`/`x-ai`/`x.ai`/`grok`、`devin`/`cognition`、`google-ultra`/`google_ultra`/`google-ai-ultra`。插件会话使用其 `oauth_provider`。 |
 | `redirect_url` | 否，仅 POST | 完整回调 URL，用于补全缺失的 state、code 或 error。 |
 
 Kimi、Kimi AI、Meta 和 Copilot 使用设备授权，不通过此回调完成。provider 与 state 不匹配会被拒绝。成功返回 `200 {"status":"ok"}` 仅表示接受回调，不代表 token 交换完成。内置 provider 在后台交换 code；插件回调保存元数据，后续 `/oauth/status` 轮询插件并持久化成功的凭证。
@@ -2832,7 +2845,7 @@ Token 替换更严格：只要任意 header 或请求体包含 `$TOKEN$`，`auth
 
 ### GET `/observability/usage/api-keys`
 
-返回内存中的 API-key usage，按 provider 和 `<base_url>|<api_key>` 分组。
+返回内存中的 API-key usage，按 provider 和 `<base_url>|<api_key>` 分组。即使文件凭证和插件凭证声明了 API Key，也不会在这里返回。
 
 输入：无。
 
@@ -2854,9 +2867,11 @@ Token 替换更严格：只要任意 header 或请求体包含 `$TOKEN$`，`auth
 
 ### DELETE `/credentials/:credential_id/cooldown`
 
-清除一个凭证中由 Home 管理的执行 quota cooldown。不带 query 参数时，会清除全部模型的 quota cooldown；带 `?model=<model>` 时，会先移除请求选项后缀（例如 `(high)`），再按目标凭证把公开 alias 或 prefix 解析为 canonical upstream model 后查找。若兼容用的 route-model key 与 upstream key 不同，也会一并清除。
+清除 Home 管理的单个凭证的执行配额冷却。省略模型时，清除该凭证所有模型的配额冷却。指定 `?model=<model>` 时，Home 使用与请求调度相同的规则解析完整模型名。对于 Copilot 和 Devin，若已发布完整别名 `public(high)`，则优先匹配该别名，其次才考虑基础路由 `public`。Home 从解析得到的上游模型名中移除请求选项后缀，再按大小写不敏感的方式查找状态。重置范围包括账户级冷却下的模型配额层，以及该上游模型对应的历史兼容键。
 
-执行 cooldown 始终限定到 credential 与 canonical model 的组合；Home 不会创建凭证级执行 cooldown。缺少 canonical model 的 CPA 执行结果不会进入 cooldown 状态机。有效策略优先采用凭证/provider 的显式 `disable-cooling`，没有覆盖时才继承全局值：`true` 会让受覆盖的请求错误及 429 结果保持可调度，并在 auth reload 时清除已有且受覆盖的请求错误和 quota cooldown；`false` 会显式启用冷却。启用冷却时，HTTP 429 优先采用权威的 Provider quota 重置提示（例如 Antigravity 与 Codex 的重置时间/延迟，最长支持 60 天上限），并以有上限的模型级指数退避作为最小兜底。HTTP 401 与 model-not-supported 的恢复逻辑不受影响。
+CPA 反馈可以限制单个模型或整把凭证。指定模型时只清除该模型自身的配额冷却，省略模型时会清除账户配额和所有模型的配额冷却。两种操作都会保留独立的非配额冷却，包括被账户级 429 覆盖的模型 403。账户级冷却变更不会推进模型自身的执行时间戳。重置会拦截旧配额报告，不会丢弃独立故障：迟到的模型 403 或账号停用反馈，只要比同一作用域的上一次结果更新，仍会生效。冷却前已发出的请求即使稍后成功，也不会解除仍在生效的账号冷却。后续 `state_only` 补报只更新凭证状态，不写入用量表、不增加请求次数、不触发计费或用量插件投递，也不会重复扣减复用选择的调度权重。缺少 canonical model 的 CPA 执行结果不会进入 cooldown 状态机。
+
+有效策略优先采用凭证/provider 的显式 `disable-cooling`，没有覆盖时才继承全局值：`true` 会让受覆盖的请求错误及 429 结果保持可调度，并在 auth reload 时清除已有且受覆盖的请求错误和 quota cooldown；`false` 会显式启用冷却。启用冷却时，配额型 429 采用 CPA 上报的重试延迟，包括超过 60 天的供应商重置窗口。没有供应商提示时，使用 CPA 的指数退避。对于普通 API Key 的模型级错误，Home 遵循独立 CPA 的规则：启用冷却时，401 暂停该模型 30 分钟，`model_not_supported` 默认暂停 12 小时；禁用冷却时，两者都不会触发冷却。
 
 该操作是幂等的，只清除 quota-exceeded/HTTP 429 产生的 cooldown 状态，包括 quota 标记、retry deadline 和 backoff level。它不会启用人工 disabled 的凭证，不会清除模型级 401/403/404/5xx 状态，不会改变 refresh 调度、修改 provider quota snapshot，也不会消费 provider reset credit。
 
@@ -2926,6 +2941,7 @@ Management capability `credential_concurrency_limits_v2` 声明 policy 和 admit
 | 提供的 limit 或 model 无效，或 canonical model key 冲突 | `400` | `invalid_concurrency_policy` | validation detail，例如 `invalid credential concurrency limit`、`invalid credential concurrency model` 或 `duplicate credential concurrency model: <model>`。 |
 | credential 不存在 | `404` | `not_found` | `credential concurrency policy credential not found` |
 | 提交的 `version` 已过期 | `409` | `concurrency_policy_version_conflict` | `credential concurrency policy version conflict` |
+| 处理 `PATCH /credentials/fields` 期间凭证已刷新或被另一个请求修改，请重新读取后重试 | `409` | `credential_version_conflict` | `credential version conflict` |
 | activation 被 legacy CPA、缺少 capability 的 Home，或 SQLite 上多个 active Home 阻止 | `500` | `concurrency_policy_write_failed` | 依次为 `legacy CPA membership is active`、`active Home lacks credential concurrency limiter capability` 或 `active concurrency limits require a single SQLite Home`。 |
 | 无法加载 policy list 或 PATCH 后的 policy | `500` | `concurrency_policy_load_failed` | Database error detail。 |
 | 无法加载权威 limiter state | `500` | `concurrency_state_load_failed` | Database error detail。 |
@@ -3165,7 +3181,7 @@ Claude 的套餐信息来自 `/api/oauth/profile`；资料请求失败或未识�
 
 Provider 未报告该能力或没有可靠观测时，`reset_credits` 为 `null`。该字段只在详情响应中提供，不包含在 `GET /quota/credentials` 列表项里。`available_count` 是 Provider 最近一次报告的当前可用次数，`observed_at` 是该次 reset-credit 观测时间，`credits` 是经过数量限制并按过期时间排序的当前可用 Codex rate-limit reset credit 列表。usage 汇总提供正数次数、但独立详情请求失败时，`available_count` 保持本次最新值，`credits` 为空且 `collection_status=partial`；旧数量和已过期详情不会继续表现为当前数据。credit 条目只暴露状态和时间元数据，不返回 Provider 的 reset-credit 标识。该 endpoint 只读，不会消费 reset credit。
 
-定时额度 collector 每 1 分钟扫描一次。只有 Home 在最近 30 分钟内收到过该凭证的 usage，且这批 usage 晚于上次主动探测已消费的活动水位时，才会主动探测该凭证；恰好 30 分钟未使用视为不活跃。Home 使用精确接收时间记录活动。claim lease 时只捕获具备资格的活动水位，不立即消费；只有成功或失败的探测结果完成入库后才消费该水位，因此其他 Home 可以接管已放弃且过期的 lease，探测期间收到的新 usage 也会继续保持待处理。新的 usage 不会绕过 snapshot freshness、`next_probe_at`、已有 DB lease 或额度 retry backoff，只会让凭证在其他调度条件到期后具备下一次定时探测资格。活动水位属于内部 runtime 状态，不通过这些 API 暴露。
+定时额度 collector 每 1 分钟扫描一次。通常，只有 Home 在最近 30 分钟内收到过该凭证的 usage，且这批 usage 晚于上次主动探测已消费的活动水位时，才会主动探测该凭证；恰好 30 分钟未使用视为不活跃。Devin 凭证仍在配额冷却期间是例外：即使没有流量，Home 也会每小时复查。只有新探测确认日、周余额均为正，才会提前解除对应范围的配额冷却；余额缺失或为零不会放行。Home 使用精确接收时间记录活动。claim lease 时只捕获具备资格的活动水位，不立即消费；只有成功或失败的探测结果完成入库后才消费该水位，因此其他 Home 可以接管已放弃且过期的 lease，探测期间收到的新 usage 也会继续保持待处理。新的 usage 不会绕过 snapshot freshness、`next_probe_at`、已有 DB lease 或额度 retry backoff，只会让凭证在其他调度条件到期后具备下一次定时探测资格。活动水位属于内部 runtime 状态，不通过这些 API 暴露。
 
 usage 活动归属于通过 `auth_index` 解析出的当前 DB 凭证，因此委托 executor 上报的 Provider 不会阻止定时采集；Provider 专用的被动观测仍要求上报 Provider 与凭证 Provider 一致。定时扫描发现已过期的 `collecting` lease 且没有可恢复的近期活动水位时，会清除 lease 并把采集状态恢复为 `idle`，不会再次请求上游。
 
@@ -4281,7 +4297,7 @@ Query 参数：
 | `plugins.configs` | object | 以插件 ID 为 key 的单插件配置。插件商店安装会在插件条目下写入固定 `store` manifest；Home-mode CPA 节点根据该 manifest 下载产物，Home 仅在显式设置 `load-in-home: true` 时下载并加载。 |
 | `observability.usage.usage-statistics-enabled` | boolean | 启用内存 usage aggregation。Home 在 v8 写入及下游 CPA 配置中将其规范化为 `true`。 |
 | `observability.usage.redis-usage-queue-retention-seconds` | integer | Usage queue 保留窗口；默认 `60`，最大 `3600`。 |
-| `routing.cooldown.disable-cooling` | boolean | 全局禁用 Home 的请求错误及 quota cooldown 调度（402/403/404、408/500/502/503/504 和模型级 429）；仅在凭证/provider 未显式设置同名字段时生效。凭证/provider 的 `true` 或 `false` 均优先于全局值。HTTP 401 与 model-not-supported 的恢复逻辑不受影响。该值仅作用于 Home，会持久化并在重载时生效；发送给下游 CPA 的配置会独立强制为 `true`。 |
+| `routing.cooldown.disable-cooling` | boolean | 普通请求错误（包括 API Key 401 和 `model_not_supported`）及 429 配额错误不会触发 Home 冷却；凭证/provider 的显式设置优先于全局值。强制冷却规则仍然生效；禁用冷却不会绕过凭证刷新或重新启用已禁用的凭证。该值仅作用于 Home，会持久化并在重载时生效；发送给下游 CPA 的配置会独立强制为 `true`。 |
 | `oauth.auth-auto-refresh-workers` | integer | 覆盖 auth auto-refresh worker 数量。 |
 | `routing.retry.request-retry` | integer | 由 CPA 执行层使用：首轮凭证遍历因 HTTP 403、408、429、500、502、503 或 504 耗尽后允许的额外重试轮数。第 `0` 轮是首轮；第 `r` 个额外轮只允许有效 `request-retry` 至少为 `r` 的凭证。凭证/provider 的显式非负覆盖优先；未设置或负值继承全局值，显式 `0` 只允许第 `0` 轮。Home 返回的 `request_retry` 是当前候选集合的最大值，仅作为 CPA 请求级外层上限；每轮凭证资格由 Home 单独过滤。新的 CPA-to-Home RESP payload 在首轮显式携带 `retry_round: 0`，额外轮次依次递增，并排除当前轮已尝试凭证；未携带这些字段的旧 payload 为兼容旧 CPA，仍使用 count 上限。 |
 | `routing.retry.max-retry-credentials` | integer | 完成轮次过滤后，每个凭证重试轮最多尝试的不同凭证数；`<=0` 表示该轮尝试所有可用凭证。因该上限跳过的凭证仍按其有效重试窗口老化，因此该设置不保证每个凭证实际获得配置的重试次数。 |
@@ -4362,6 +4378,7 @@ Guardian 选择历史存入数据库，跨 Home 节点、配置重载和重启�
 | `oauth.providers.codex.live-media-relay.public-ip` | string | 中继公布的地址。 |
 | `oauth.providers.codex.live-media-relay.udp-port-min` / `udp-port-max` | integer | 中继 UDP 端口范围。 |
 | `oauth.providers.codex.live-media-relay.ice-servers` | object array | 每项包含 `urls` 和可选 `username` / `credential`；JSON 读取隐藏后两者。 |
+| `oauth.providers.devin.model-level-cooling` | boolean | 仅冷却报告日／周配额耗尽的模型。热开启时解除现有账号配额对其他模型的限制，但不清除这些模型自身的冷却。 |
 | `upstream.claude.model-level-cooling` | boolean | 将 Claude 额度冷却限定到模型。 |
 | `upstream.claude.tool-search` | boolean | 在 Claude Responses 路由上启用 Codex 客户端 `tool_search`（支持时使用 Anthropic 原生 tool search）；默认 `false` 保持引入 tool_search 之前的行为。 |
 | `upstream.claude.disable-claude-cloak-mode` | boolean | 禁用 Claude OAuth 和显式启用 CLI 指纹的 API Key 请求的 cloaking。 |

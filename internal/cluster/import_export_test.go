@@ -265,6 +265,37 @@ func TestImportLocalStateRejectsDuplicateProviderCredentialIDs(t *testing.T) {
 	}
 }
 
+func TestImportLocalStateRejectsInvalidOAuthAliases(t *testing.T) {
+	for _, tc := range []struct{ name, field string }{
+		{"object", `"model_aliases":{"name":"actual","alias":"public"}`},
+		{"invalid flag", `"model-aliases":[{"name":"actual","alias":"public","force-mapping":"true"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg, authDir := filepath.Join(dir, "config.yaml"), filepath.Join(dir, "auth")
+			if err := os.Mkdir(authDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, cfg, "port: 8317\n")
+			writeFile(t, filepath.Join(authDir, "a.json"), `{"type":"claude","uuid":"9bc529f5-3aec-4eef-9936-8895643ff87b"}`)
+			path := filepath.Join(authDir, "invalid.json")
+			payload := `{"type":"claude",` + tc.field + `}`
+			writeFile(t, path, payload)
+			repo := NewRepository(openImportTestSQLite(t))
+			_, errImport := ImportLocalState(t.Context(), ImportOptions{ConfigPath: cfg, AuthDir: authDir, Repository: repo})
+			if errImport == nil || !strings.Contains(errImport.Error(), "invalid.json") || !strings.Contains(errImport.Error(), "model_aliases") {
+				t.Errorf("expected a file and field error, got %v", errImport)
+			}
+			if auths, err := repo.ListAuths(t.Context()); err != nil || len(auths) != 0 {
+				t.Errorf("invalid import left %d credentials, error = %v", len(auths), err)
+			}
+			if raw, err := os.ReadFile(path); err != nil || string(raw) != payload {
+				t.Errorf("invalid source file changed, read error = %v", err)
+			}
+		})
+	}
+}
+
 func TestImportLocalStateKeepsAuthFilesWithInvalidExcludedModels(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

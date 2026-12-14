@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	misc "github.com/router-for-me/CLIProxyAPIHome/internal/misc"
 	log "github.com/sirupsen/logrus"
 )
@@ -34,6 +35,8 @@ type ModelInfo struct {
 	MetadataModelID string `json:"-" yaml:"-"`
 	// ResponseModelAlias is the forced response name on a published route, before credential prefixing.
 	ResponseModelAlias string `json:"-" yaml:"-"`
+	// OAuthAliasSource retains a configured target suffix after aliasing and prefixing.
+	OAuthAliasSource string `json:"-" yaml:"-"`
 	// Object type for the model (typically "model")
 	Object string `json:"object"`
 	// Created timestamp when the model was created
@@ -1153,12 +1156,33 @@ func (r *ModelRegistry) GetModelInfoForClient(clientID, modelID string) *ModelIn
 
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
+	return r.clientModelInfoLocked(clientID, modelID)
+}
+
+// PublishedModelsForRoute returns both matches from a single catalog snapshot.
+// Dispatch metadata can use the fallback when only it matches the upstream.
+func (r *ModelRegistry) PublishedModelsForRoute(clientID, route string) (preferred, fallback *ModelInfo) {
+	clientID = strings.TrimSpace(clientID)
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	exact, base := sdk.PublishedModelCandidates(r.clientProviders[clientID], route)
+	preferred = r.clientModelInfoLocked(clientID, exact)
+	if base != "" {
+		fallback = r.clientModelInfoLocked(clientID, base)
+		if preferred == nil {
+			return fallback, nil
+		}
+	}
+	return preferred, fallback
+}
+
+func (r *ModelRegistry) clientModelInfoLocked(clientID, modelID string) *ModelInfo {
 	clientInfos := r.clientModelInfos[clientID]
 	if info := clientInfos[modelID]; info != nil {
 		return cloneModelInfo(info)
 	}
-	for id, info := range clientInfos {
-		if info != nil && strings.EqualFold(id, modelID) {
+	for _, id := range r.clientModels[clientID] {
+		if info := clientInfos[id]; info != nil && strings.EqualFold(id, modelID) {
 			return cloneModelInfo(info)
 		}
 	}

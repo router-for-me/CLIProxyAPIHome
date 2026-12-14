@@ -21,6 +21,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/ojson"
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	agauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
@@ -49,19 +51,17 @@ const (
 	antigravityAICodeDefaultPreprodEndpoint              = "https://preprod-aicode.sandbox.googleapis.com"
 	antigravityOAuthDefaultTokenEndpoint                 = "https://oauth2.googleapis.com/token"
 	antigravityEndpointFingerprintPrefix                 = "sha256:"
-	antigravityHubFallbackVersion                        = agauth.HubFallbackVersion
 	antigravityAICodeScopeCooldown                       = agauth.AICodeScopeCooldown
 	antigravityAICodeTokenRefreshBuffer                  = 5 * time.Minute
 	antigravityAICodeTokenRequestTimeout                 = 30 * time.Second
-	antigravityAICodeTokenMaxResponseBytes               = 1 << 20
-	antigravityAICodeMaxTokenExpiresInSeconds            = 24 * 60 * 60
+	antigravityAICodeTokenMaxResponseBytes               = sdkgrant.AntigravityAICodeGrantMaxBytes
+	antigravityAICodeMaxTokenExpiresInSeconds            = sdkgrant.AntigravityAICodeGrantMaxSeconds
 	antigravityAICodeProbeCacheCapacity                  = 4096
 	maxAntigravityRPCErrorMessageSnippetByte             = 256
 	maxAntigravityRPCErrorStatusSnippetByte              = 64
 )
 
 var (
-	antigravityHubChangelists        = agauth.HubChangelists
 	antigravityModelDefaultBaseURL   = antigravityModelBaseURLDaily
 	antigravityAICodeTokenEndpoint   = antigravityOAuthDefaultTokenEndpoint
 	antigravityAICodeProdEndpoint    = antigravityAICodeDefaultProdEndpoint
@@ -1200,26 +1200,8 @@ func antigravityAICodeEndpointFingerprint(rawURL string) string {
 	return fmt.Sprintf("%s%x", antigravityEndpointFingerprintPrefix, sum)
 }
 
-// antigravityCredentialGrantFingerprint computes a non-reversible domain-separated
-// SHA-256 fingerprint for an Antigravity credential, preferring refreshGrant and
-// falling back to accessToken.
-func antigravityCredentialGrantFingerprint(refreshGrant, accessToken string) string {
-	if grant := strings.TrimSpace(refreshGrant); grant != "" {
-		sum := sha256.Sum256([]byte("refresh:" + grant))
-		return fmt.Sprintf("%x", sum)
-	}
-	if tok := strings.TrimSpace(accessToken); tok != "" {
-		sum := sha256.Sum256([]byte("access:" + tok))
-		return fmt.Sprintf("%x", sum)
-	}
-	return ""
-}
-
 func antigravityAuthGrantFingerprint(auth *coreauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	return antigravityCredentialGrantFingerprint(extractAntigravityRefreshToken(auth), extractAccessToken(auth))
+	return sdk.AntigravityAuthGrantFingerprint(auth.AntigravityCredential())
 }
 
 func antigravityNormalizedURLHostAndPort(rawURL string) (host, port string, loopback, isIP bool) {

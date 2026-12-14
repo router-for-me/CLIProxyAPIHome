@@ -761,7 +761,7 @@ upstream:
 #       disable-cooling: false                       # optional override: true disables cooling, false enables it; omit to inherit global
 #       request-retry: 3                             # optional per-auth override; 0 disables additional rounds; omit or set < 0 to inherit global
 #       base-url: "https://example.com/api"         # optional, e.g. https://zenmux.ai/api; falls back to Google Vertex when omitted
-#       interactions: false                        # optional: opt into native Vertex Interactions API routing (/v1beta1/interactions); inherited by keys. For service-account auth JSON, add "interactions": true at the root.
+#       stream-function-call-arguments: true       # Stream function call arguments by default for this group.
 #       proxy-url: "socks5://proxy.example.com:1080" # optional per-key proxy override
 #       # proxy-url: "direct" # optional: explicit direct connect for this credential
 #       headers:
@@ -783,6 +783,7 @@ upstream:
 #         - "imagen-*"
 #       keys:
 #         - api-key: "vk-123..."                        # x-goog-api-key header
+#           interactions: false                     # Enable native Vertex Interactions routing for this key.
 #           weight: 5                                    # optional: weighted-round-robin share; omitted defaults to 1; maximum 1,000,000
 #
 #   # Codex API keys

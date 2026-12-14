@@ -1,6 +1,7 @@
 package home
 
 import (
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 )
@@ -8,10 +9,10 @@ import (
 // applyOAuthModelConfig is shared by built-in, discovered and plugin catalogs.
 // Upstream candidates retain general settings independently of alias overrides.
 // Visible routes apply exclusions, aliases, then settings before prefixing.
-func applyOAuthModelConfig(cfg *config.Config, provider, authKind string, models []*ModelInfo, excluded []string) ([]*ModelInfo, []*ModelInfo) {
+func applyOAuthModelConfig(cfg *config.Config, provider, authKind string, models []*ModelInfo, excluded []string, auth *coreauth.Auth) ([]*ModelInfo, []*ModelInfo) {
 	candidates := applyOAuthSettings(cfg, provider, authKind, append([]*ModelInfo{}, models...))
 	models = applyExcludedModels(models, excluded)
-	models = applyOAuthModelAlias(cfg, provider, authKind, models)
+	models = applyOAuthModelAlias(cfg, provider, authKind, models, auth)
 	models = applyOAuthSettings(cfg, provider, authKind, models)
 	return models, candidates
 }
@@ -22,7 +23,7 @@ func applyOAuthSettings(cfg *config.Config, provider, authKind string, models []
 	if cfg == nil || len(models) == 0 {
 		return models
 	}
-	channel := coreauth.OAuthModelAliasChannel(provider, authKind)
+	channel := sdk.OAuthModelAliasChannel(provider, authKind)
 	settings := cfg.OAuthSettings[channel]
 	if channel == "" || len(settings) == 0 {
 		return models

@@ -3,6 +3,7 @@ package quota
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -526,6 +528,12 @@ func (c *Collector) collectCredential(ctx context.Context, auth *coreauth.Auth, 
 	if strings.TrimSpace(c.options.HomeID) != "" {
 		input.Runtime = &cluster.QuotaRuntime{HomeID: c.options.HomeID, HomeLabel: c.options.HomeID}
 	}
+	if normalizedQuotaProvider(auth.Provider) == "devin" && auth.Quota.Exceeded && !result.partial && len(result.windows) == 2 &&
+		result.windows[0].Remaining != nil && *result.windows[0].Remaining > 0 &&
+		result.windows[1].Remaining != nil && *result.windows[1].Remaining > 0 {
+		input.DevinRecovery = &cluster.DevinProbeRecovery{StartedAt: now, IdentityVersion: auth.CredentialIdentityVersion,
+			SessionDigest: sha256.Sum256([]byte(coreauth.DevinSessionToken(auth))), Daily: *result.windows[0].Remaining, Weekly: *result.windows[1].Remaining}
+	}
 	updated, errUpsert := c.repo.UpsertQuotaSnapshot(ctx, input)
 	if errUpsert != nil {
 		log.WithError(errUpsert).WithField("credential_id", auth.ID).Warn("quota collector: persist snapshot failed")
@@ -536,15 +544,13 @@ func (c *Collector) collectCredential(ctx context.Context, auth *coreauth.Auth, 
 		log.WithField("credential_id", auth.ID).Debug("quota collector: probe completion ignored after lease loss")
 		return
 	}
-	if updated {
-		log.WithFields(log.Fields{
-			"credential_id": auth.ID,
-			"provider":      normalizedQuotaProvider(auth.Provider),
-			"window_count":  len(result.windows),
-			"partial":       result.partial,
-			"observed_at":   observedAt,
-		}).Debug("quota collector: snapshot persisted")
-	}
+	log.WithFields(log.Fields{
+		"credential_id": auth.ID,
+		"provider":      normalizedQuotaProvider(auth.Provider),
+		"window_count":  len(result.windows),
+		"partial":       result.partial,
+		"observed_at":   observedAt,
+	}).Debug("quota collector: snapshot persisted")
 }
 
 type probeResult struct {
@@ -958,7 +964,7 @@ func quotaProbeEligible(auth *coreauth.Auth) bool {
 	if auth == nil || strings.TrimSpace(auth.ID) == "" || auth.Disabled || auth.Status == coreauth.StatusDisabled || coreauth.RefreshBlocksDispatch(auth) {
 		return false
 	}
-	if quotaProviderAPIKeyAuth(auth) {
+	if cluster.QuotaCredentialType(auth) == "provider_api_key" {
 		return false
 	}
 	switch normalizedQuotaProvider(auth.Provider) {
@@ -967,56 +973,6 @@ func quotaProbeEligible(auth *coreauth.Auth) bool {
 	default:
 		return false
 	}
-}
-
-func quotaProviderAPIKeyAuth(auth *coreauth.Auth) bool {
-	if auth == nil {
-		return false
-	}
-	switch quotaExplicitAuthKind(auth) {
-	case "provider_api_key":
-		return true
-	case "oauth":
-		return false
-	}
-	if auth.AuthKind() == coreauth.AuthKindAPIKey {
-		return true
-	}
-	if auth.Attributes == nil {
-		return false
-	}
-	if strings.HasPrefix(strings.TrimSpace(auth.Attributes["source"]), "config:") {
-		return true
-	}
-	return strings.TrimSpace(auth.Attributes["api_key"]) != "" && quotaMetadataString(auth.Metadata, "type") == ""
-}
-
-func normalizeQuotaAuthKind(raw string) string {
-	value := strings.ToLower(strings.TrimSpace(raw))
-	value = strings.ReplaceAll(value, "-", "_")
-	switch value {
-	case "apikey", "api_key", "provider_api_key":
-		return "provider_api_key"
-	case "oauth", "oauth2":
-		return "oauth"
-	default:
-		return ""
-	}
-}
-
-func quotaExplicitAuthKind(auth *coreauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if coreauth.IsCodexUseSIWC(auth) {
-		return "oauth"
-	}
-	if auth.Attributes != nil {
-		if kind := normalizeQuotaAuthKind(auth.Attributes["auth_kind"]); kind != "" {
-			return kind
-		}
-	}
-	return normalizeQuotaAuthKind(quotaMetadataString(auth.Metadata, "auth_kind"))
 }
 
 func normalizedQuotaProvider(provider string) string {
@@ -1110,6 +1066,15 @@ func cloneQuotaHTTPClientHTTP11NoALPN(client *http.Client) (http.Client, func())
 func quotaAccessToken(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		// Catalog lookups allow a static key fallback. Quota probes require
+		// OAuth even if the credential changed after the lease was claimed.
+		credential := auth.AntigravityCredential()
+		if credential.AuthKind() == sdk.AuthKindAPIKey {
+			return ""
+		}
+		return sdk.AntigravityAccessToken(credential)
 	}
 	if value := quotaMetadataString(auth.Metadata, "access_token", "accessToken"); value != "" {
 		return value

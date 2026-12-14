@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -74,11 +75,15 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 				"type":         "kimi",
 				"auth_kind":    "apikey",
 				"access_token": "static-token",
+				"proxy-url":    "http://legacy-oauth.invalid",
 			},
 		})
 		auth, errRec := RecordToAuth(rec)
 		if errRec != nil {
 			t.Fatalf("RecordToAuth() error = %v", errRec)
+		}
+		if auth.ProxyURL != "" {
+			t.Fatal("restored OAuth routing metadata on a legacy API key")
 		}
 		if got := auth.Attributes["auth_kind"]; got != coreauth.AuthKindAPIKey {
 			t.Fatalf("Attributes[auth_kind] = %q, want %q", got, coreauth.AuthKindAPIKey)
@@ -215,7 +220,7 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 		if errQuota != nil {
 			t.Fatalf("quotaAuthFromRecord() error = %v", errQuota)
 		}
-		if got := quotaCredentialType(qLoaded); got != "oauth" {
+		if got := QuotaCredentialType(qLoaded); got != "oauth" {
 			t.Fatalf("plugin built-in provider quotaCredentialType = %q, want oauth", got)
 		}
 	})
@@ -265,8 +270,8 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 		if errQuota != nil {
 			t.Fatalf("quotaAuthFromRecord(legacy) error = %v", errQuota)
 		}
-		if got := quotaCredentialType(qAuth); got != "provider_api_key" {
-			t.Fatalf("quotaCredentialType(legacy kimi apikey) = %q, want provider_api_key", got)
+		if got := QuotaCredentialType(qAuth); got != "provider_api_key" {
+			t.Fatalf("QuotaCredentialType(legacy kimi apikey) = %q, want provider_api_key", got)
 		}
 
 		codexSIWCRec := makeRecord(&coreauth.Auth{
@@ -284,8 +289,8 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 		if errCodex != nil {
 			t.Fatalf("quotaAuthFromRecord(codex SIWC) error = %v", errCodex)
 		}
-		if got := quotaCredentialType(codexQuotaAuth); got != "oauth" {
-			t.Fatalf("quotaCredentialType(codex SIWC) = %q, want oauth", got)
+		if got := QuotaCredentialType(codexQuotaAuth); got != "oauth" {
+			t.Fatalf("QuotaCredentialType(codex SIWC) = %q, want oauth", got)
 		}
 
 		nonCodexSIWCRec := makeRecord(&coreauth.Auth{
@@ -303,8 +308,8 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 		if errNonCodex != nil {
 			t.Fatalf("quotaAuthFromRecord(non-codex SIWC) error = %v", errNonCodex)
 		}
-		if got := quotaCredentialType(nonCodexQuotaAuth); got != "provider_api_key" {
-			t.Fatalf("quotaCredentialType(non-codex use_siwc apikey) = %q, want provider_api_key", got)
+		if got := QuotaCredentialType(nonCodexQuotaAuth); got != "provider_api_key" {
+			t.Fatalf("QuotaCredentialType(non-codex use_siwc apikey) = %q, want provider_api_key", got)
 		}
 	})
 
@@ -347,7 +352,7 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 	t.Run("ImportLocalState invokes PluginAuthParserFactory when plugins are enabled and cleans up", func(t *testing.T) {
 		dir := t.TempDir()
 		cfgPath := dir + "/config.yaml"
-		authDir := dir + "/auths"
+		authDir := filepath.Join(dir, "auths")
 		if errMk := os.MkdirAll(authDir, 0o700); errMk != nil {
 			t.Fatalf("MkdirAll() error = %v", errMk)
 		}
@@ -363,7 +368,7 @@ func TestRecordToAuthReconcilesLegacyNativeAPIKeyAuthKind(t *testing.T) {
 			PluginAuthParserFactory: func(_ context.Context, cfg *config.Config, gotAuthDir string) (synthesizer.PluginAuthParser, func()) {
 				factoryCalled = true
 				if cfg == nil || !cfg.Plugins.Enabled || gotAuthDir != authDir {
-					t.Errorf("unexpected factory args: cfg=%+v authDir=%q", cfg, gotAuthDir)
+					t.Errorf("plugin parser factory enabled=%t authDir=%q, want true and %q", cfg != nil && cfg.Plugins.Enabled, gotAuthDir, authDir)
 				}
 				return pluginAPIKeyImportParser{}, func() {
 					cleanupCalled = true
@@ -688,11 +693,13 @@ func TestPluginAuthWithCompatNameIsNotOpenAICompatConfigAuth(t *testing.T) {
 		},
 		Metadata: map[string]any{"type": "acme", "auth_kind": "apikey"},
 	}
-	if isOpenAICompatConfigAuth(pluginCompat) {
-		t.Fatal("isOpenAICompatConfigAuth(plugin file auth with compat_name) = true, want false")
+	if got := CredentialConfigKey(pluginCompat); got != "" {
+		t.Fatalf("plugin file matched config key %q", got)
 	}
-	if isProviderAuthForConfigKey(pluginCompat, "openai-compatibility") {
-		t.Fatal("isProviderAuthForConfigKey(plugin file auth, openai-compatibility) = true, want false")
+
+	pluginCompat.Attributes["source"] = "config:legacy"
+	if got := CredentialConfigKey(pluginCompat); got != "" {
+		t.Fatalf("exported a plugin-owned credential under config key %q", got)
 	}
 
 	pluginSetupAttrKey := &coreauth.Auth{
@@ -704,7 +711,7 @@ func TestPluginAuthWithCompatNameIsNotOpenAICompatConfigAuth(t *testing.T) {
 		},
 		Metadata: map[string]any{"type": "codex"},
 	}
-	if got := quotaCredentialType(pluginSetupAttrKey); got != "provider_api_key" {
-		t.Fatalf("quotaCredentialType(setup_token + Attributes[api_key] + Metadata[type]) = %q, want provider_api_key", got)
+	if got := QuotaCredentialType(pluginSetupAttrKey); got != "provider_api_key" {
+		t.Fatalf("QuotaCredentialType(setup_token + Attributes[api_key] + Metadata[type]) = %q, want provider_api_key", got)
 	}
 }

@@ -3,44 +3,25 @@
 package respserver
 
 import (
-	"bytes"
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
-	"errors"
 	"fmt"
-	"io"
 	"math/big"
 	"net/http"
-	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/MoeForge/moego/json"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
-	cpaauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	cpacfg "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/tidwall/gjson"
 )
 
-type fusionCPAProcessConfig struct {
-	Port, HomePort int
-	Models         cpacfg.ModelCatalogs
-	CA, Cert, Key  string
-	Upstream       string
-}
-
-const fusionCPAProcessEnv = "CLI_PROXY_FUSION_TEST_CPA"
-
-func (f fusionHomeFixture) startCPA(t *testing.T, client *http.Client, serial int64) (string, func()) {
+func (f fusionHomeFixture) startPeerCPA(t *testing.T, client *http.Client, serial int64) (string, func()) {
 	t.Helper()
 	dir := t.TempDir()
 	pub, key, errKey := ed25519.GenerateKey(rand.Reader)
@@ -61,124 +42,13 @@ func (f fusionHomeFixture) startCPA(t *testing.T, client *http.Client, serial in
 	if errEncode != nil {
 		t.Fatal(errEncode)
 	}
-	cfg := fusionCPAProcessConfig{
-		Port: fusionCPAPort(t), HomePort: f.cpaConfig.Home.Port, Models: f.cpaConfig.Models,
-		CA: f.cpaConfig.Home.TLS.CACert, Cert: filepath.Join(dir, "client.pem"), Key: filepath.Join(dir, "client-key.pem"),
-		Upstream: f.upstream.String(),
-	}
-	for file, block := range map[string]*pem.Block{cfg.Cert: {Type: "CERTIFICATE", Bytes: der}, cfg.Key: {Type: "PRIVATE KEY", Bytes: keyDER}} {
+	certFile, keyFile := filepath.Join(dir, "client.pem"), filepath.Join(dir, "client-key.pem")
+	for file, block := range map[string]*pem.Block{certFile: {Type: "CERTIFICATE", Bytes: der}, keyFile: {Type: "PRIVATE KEY", Bytes: keyDER}} {
 		if errWrite := os.WriteFile(file, pem.EncodeToMemory(block), 0o600); errWrite != nil {
 			t.Fatal(errWrite)
 		}
 	}
-	settings, errMarshal := json.Marshal(cfg)
-	if errMarshal != nil {
-		t.Fatal(errMarshal)
-	}
-	exe, errExe := os.Executable()
-	if errExe != nil {
-		t.Fatal(errExe)
-	}
-	cmd := exec.Command(exe, "-test.run=^TestCopilotFusionCPAProcess$", "-test.timeout=90s")
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), fusionCPAProcessEnv+"="+string(settings))
-	var output bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &output, &output
-	input, errPipe := cmd.StdinPipe()
-	if errPipe != nil {
-		t.Fatal(errPipe)
-	}
-	if errStart := cmd.Start(); errStart != nil {
-		t.Fatal(errStart)
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	stop := sync.OnceFunc(func() {
-		if errClose := input.Close(); errClose != nil && !errors.Is(errClose, os.ErrClosed) {
-			t.Error(errClose)
-		}
-		select {
-		case errWait := <-done:
-			if errWait != nil {
-				t.Errorf("CPA %d exited: %v\n%s", serial, errWait, output.String())
-			}
-		case <-time.After(10 * time.Second):
-			if errKill := cmd.Process.Kill(); errKill != nil && !errors.Is(errKill, os.ErrProcessDone) {
-				t.Error(errKill)
-			}
-			<-done
-			t.Errorf("CPA %d failed to stop\n%s", serial, output.String())
-		}
-	})
-	t.Cleanup(stop)
-	address := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
-	awaitFusionFixture(t, func() bool {
-		response, err := fusionCrossRequest(t.Context(), client, address, "/v1/models", fusionAnyKey, "", "")
-		return err == nil && response.status == http.StatusOK && strings.Contains(response.body, fusionMax)
-	}, "CPA process and its Home subscription")
-	return address, stop
-}
-
-func TestCopilotFusionCPAProcess(t *testing.T) {
-	raw := os.Getenv(fusionCPAProcessEnv)
-	if raw == "" {
-		t.Skip("started by the cross-CPA fixture")
-	}
-	var settings fusionCPAProcessConfig
-	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	cfg := &cpacfg.Config{Host: "127.0.0.1", Port: settings.Port, AuthDir: dir, Models: settings.Models}
-	cfg.Home.Host, cfg.Home.Port, cfg.Home.Enabled = "127.0.0.1", settings.HomePort, true
-	cfg.Home.DisableClusterDiscovery = true
-	cfg.Home.TLS.Enable, cfg.Home.TLS.CACert = true, settings.CA
-	cfg.Home.TLS.ClientCert, cfg.Home.TLS.ClientKey = settings.Cert, settings.Key
-	upstream, errURL := url.Parse(settings.Upstream)
-	if errURL != nil {
-		t.Fatal(errURL)
-	}
-	manager := cpaauth.NewManager(nil, nil, nil)
-	service, errBuild := cliproxy.NewBuilder().WithConfig(cfg).WithConfigPath(filepath.Join(dir, "cpa.yaml")).WithCoreAuthManager(manager).Build()
-	if errBuild != nil {
-		t.Fatal(errBuild)
-	}
-	manager.SetRoundTripperProvider(fusionCPATransport{fusionTestTransport{upstream}})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go func() {
-		_, _ = io.Copy(io.Discard, os.Stdin)
-		cancel()
-	}()
-	if errRun := service.Run(ctx); errRun != nil && !errors.Is(errRun, context.Canceled) {
-		t.Fatal(errRun)
-	}
-}
-
-type fusionCrossResponse struct {
-	status int
-	body   string
-}
-
-func fusionCrossRequest(ctx context.Context, client *http.Client, address, path, key, session, body string) (fusionCrossResponse, error) {
-	method := http.MethodPost
-	if body == "" {
-		method = http.MethodGet
-	}
-	req, err := http.NewRequestWithContext(ctx, method, address+path, strings.NewReader(body))
-	if err != nil {
-		return fusionCrossResponse{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("X-Client-Session-ID", session)
-	resp, errDo := client.Do(req)
-	if errDo != nil {
-		return fusionCrossResponse{}, errDo
-	}
-	raw, errRead := io.ReadAll(resp.Body)
-	errClose := resp.Body.Close()
-	return fusionCrossResponse{status: resp.StatusCode, body: string(raw)}, errors.Join(errRead, errClose)
+	return f.startCPA(t, client, certFile, keyFile)
 }
 
 func TestCopilotFusionAcrossCPAs(t *testing.T) {
@@ -188,12 +58,12 @@ func TestCopilotFusionAcrossCPAs(t *testing.T) {
 	t.Cleanup(release)
 	client := &http.Client{Timeout: 8 * time.Second}
 	defer client.CloseIdleConnections()
-	cpaA, stopA := fixture.startCPA(t, client, 2)
+	cpaA, stopA := fixture.startPeerCPA(t, client, 2)
 	fixtureT := t
 	var cpaB string
 	request := func(t *testing.T, address, path, key, session, body string, status int) string {
 		t.Helper()
-		response, err := fusionCrossRequest(t.Context(), client, address, path, key, session, body)
+		response, err := fusionHTTPRequest(t.Context(), client, address, path, key, session, body)
 		if err != nil || response.status != status {
 			t.Fatalf("HTTP %d, want %d, error=%v, body=%.1000s", response.status, status, err, response.body)
 		}
@@ -281,7 +151,7 @@ func TestCopilotFusionAcrossCPAs(t *testing.T) {
 			if !wouldPickOther {
 				t.Fatal("fixture did not rotate from the other account back to the issuing account")
 			}
-			cpaB, _ = fixture.startCPA(fixtureT, client, 3)
+			cpaB, _ = fixture.startPeerCPA(fixtureT, client, 3)
 		}
 		var previous string
 		switch tc.reference {
@@ -309,12 +179,12 @@ func TestCopilotFusionAcrossCPAs(t *testing.T) {
 		var upstream fusionUpstreamCall
 		if tc.race {
 			type outcome struct {
-				fusionCrossResponse
+				fusionHTTPResponse
 				err error
 			}
 			replies := make(chan outcome, 2)
 			submit := func(address string) {
-				reply, err := fusionCrossRequest(t.Context(), client, address, path, fusionAnyKey, tc.name, follow)
+				reply, err := fusionHTTPRequest(t.Context(), client, address, path, fusionAnyKey, tc.name, follow)
 				replies <- outcome{reply, err}
 			}
 			defer release()
