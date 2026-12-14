@@ -22,6 +22,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	agauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
@@ -1199,26 +1200,8 @@ func antigravityAICodeEndpointFingerprint(rawURL string) string {
 	return fmt.Sprintf("%s%x", antigravityEndpointFingerprintPrefix, sum)
 }
 
-// antigravityCredentialGrantFingerprint computes a non-reversible domain-separated
-// SHA-256 fingerprint for an Antigravity credential, preferring refreshGrant and
-// falling back to accessToken.
-func antigravityCredentialGrantFingerprint(refreshGrant, accessToken string) string {
-	if grant := strings.TrimSpace(refreshGrant); grant != "" {
-		sum := sha256.Sum256([]byte("refresh:" + grant))
-		return fmt.Sprintf("%x", sum)
-	}
-	if tok := strings.TrimSpace(accessToken); tok != "" {
-		sum := sha256.Sum256([]byte("access:" + tok))
-		return fmt.Sprintf("%x", sum)
-	}
-	return ""
-}
-
 func antigravityAuthGrantFingerprint(auth *coreauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	return antigravityCredentialGrantFingerprint(extractAntigravityRefreshToken(auth), extractAccessToken(auth))
+	return sdk.AntigravityAuthGrantFingerprint(auth.AntigravityCredential())
 }
 
 func antigravityNormalizedURLHostAndPort(rawURL string) (host, port string, loopback, isIP bool) {

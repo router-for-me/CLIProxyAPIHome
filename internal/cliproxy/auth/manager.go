@@ -2407,6 +2407,17 @@ func ApplyRefreshFailureState(auth *Auth, errRefresh error, now time.Time, polic
 			Force: true, ActiveAccessRejected: rejected, SkipAntigravityTOS: policy.SkipAntigravityTOS,
 		})
 		auth.Renewal = view.RenewalSnapshot()
+		// Keep SDK failure metadata, but a failed exchange cannot rotate
+		// a grant or persist the aliases added for older Antigravity rows.
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+			for _, key := range []string{"access_token", "refresh_token"} {
+				if original, ok := auth.Metadata[key]; ok {
+					view.Metadata[key] = original
+				} else {
+					delete(view.Metadata, key)
+				}
+			}
+		}
 		auth.Metadata = view.Metadata
 		terminal = !unknown && decision.Terminal
 		if view.Disabled || view.Status == sdk.StatusDisabled {

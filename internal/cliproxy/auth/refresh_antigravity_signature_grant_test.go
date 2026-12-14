@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -20,6 +22,51 @@ func testAntigravityGrantBinding(auth *Auth) string {
 	}
 	digest := sha256.Sum256([]byte(refresh + "\x00" + access))
 	return "grant:" + hex.EncodeToString(digest[:8])
+}
+
+func TestAntigravityRefreshUsesLegacyGrantAndFencesReplacement(t *testing.T) {
+	base := &Auth{
+		ID: "legacy", Provider: "antigravity", Status: StatusActive,
+		Metadata: map[string]any{"Token": map[string]string{"accessToken": "old", "refreshToken": "grant-a"}},
+	}
+	updated, err := refreshCredential(t.Context(), nil, base.Clone(), refreshTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.PostFormValue("refresh_token") != "grant-a" {
+			t.Error("wrong grant in refresh request")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"access_token":"new","expires_in":3600}`)),
+			Request:    req,
+		}, nil
+	}))
+	if err != nil || updated == nil || updated.Metadata["access_token"] != "new" {
+		t.Fatal("SDK refresh did not use the legacy grant")
+	}
+	current := base.Clone()
+	current.Metadata["Token"] = map[string]string{"accessToken": "old", "refreshToken": "grant-b"}
+	merged, superseded := MergeRefreshOutcome(current, base, updated, nil, time.Now())
+	if !superseded || sdk.AntigravityRefreshGrant(merged.AntigravityCredential()) != "grant-b" || merged.Metadata["access_token"] != nil {
+		t.Error("stale refresh overwrote a replaced legacy grant")
+	}
+	if base.Metadata["access_token"] != nil || base.Metadata["refresh_token"] != nil {
+		t.Error("refresh changed its input snapshot")
+	}
+	for _, tc := range []struct {
+		name  string
+		apply func(*Auth)
+	}{
+		{"disable", func(a *Auth) { a.SetCredentialDisabled(true) }},
+		{"refresh failure", func(a *Auth) { ApplyRefreshFailureState(a, errors.New("offline"), time.Now()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := base.Clone()
+			tc.apply(record)
+			if record.Metadata["access_token"] != nil || record.Metadata["refresh_token"] != nil {
+				t.Error("state update persisted the SDK token projection")
+			}
+		})
+	}
 }
 
 func TestRefreshAntigravityPreservesSignatureCacheGrantAcrossRotations(t *testing.T) {

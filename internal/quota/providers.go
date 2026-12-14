@@ -20,6 +20,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -1091,11 +1092,8 @@ func antigravityAICodeCacheKey(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
 	}
-	return antigravityauth.AICodeGrantKey(
-		auth.ID,
-		quotaMetadataString(auth.Metadata, "refresh_token", "refreshToken"),
-		quotaAccessToken(auth),
-	)
+	credential := auth.AntigravityCredential()
+	return antigravityauth.AICodeGrantKey(auth.ID, sdk.AntigravityRefreshGrant(credential), sdk.AntigravityAccessToken(credential))
 }
 
 func (c *Collector) isAntigravityAICodeInScopeCooldown(cacheKey string, now time.Time) bool {
@@ -1928,17 +1926,17 @@ func (c *Collector) ensureAntigravityAICodeAccessToken(ctx context.Context, auth
 	if c.shouldSkipAntigravityTOSProbe(auth) {
 		return "", &probeError{code: "TOS_VIOLATION_SKIPPED", message: "Antigravity AICode token refresh skipped due to TOS_VIOLATION.", retryable: false}, false
 	}
+	refreshToken := sdk.AntigravityRefreshGrant(auth.AntigravityCredential())
+	if refreshToken == "" {
+		return "", nil, true
+	}
 	now := c.options.Now().UTC()
-	cacheKey := antigravityAICodeCacheKey(auth)
+	cacheKey := antigravityauth.AICodeGrantKey(auth.ID, refreshToken, "")
 	if c.isAntigravityAICodeInScopeCooldown(cacheKey, now) {
 		return "", nil, true
 	}
 	if cached, ok := c.cachedAntigravityAICodeToken(cacheKey, now); ok {
 		return cached, nil, false
-	}
-	refreshToken := quotaMetadataString(auth.Metadata, "refresh_token", "refreshToken")
-	if refreshToken == "" {
-		return "", nil, true
 	}
 	cooldownReg := c.antigravityAICodeCooldownRegistry()
 	guard, okBegin := cooldownReg.BeginExchange(cacheKey, now)

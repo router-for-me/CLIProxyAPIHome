@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	log "github.com/sirupsen/logrus"
@@ -209,11 +210,12 @@ func (r *Runtime) availableProviderKeys() []string {
 	return out
 }
 
-// extractAccessToken extracts an access token.
 func extractAccessToken(auth *coreauth.Auth) string {
-	// Resolve credential context before calling upstream OAuth services.
 	if auth == nil {
 		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		return sdk.AntigravityAccessToken(auth.AntigravityCredential())
 	}
 
 	if auth.Metadata == nil {

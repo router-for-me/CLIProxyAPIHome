@@ -26,6 +26,41 @@ func testDownstreamGrantBinding(auth *coreauth.Auth) string {
 	return "grant:" + hex.EncodeToString(digest[:8])
 }
 
+func TestAntigravityLegacyTokensReachCPA(t *testing.T) {
+	auth := &coreauth.Auth{
+		ID: "legacy", Provider: "antigravity", Status: coreauth.StatusActive,
+		Metadata: map[string]any{"Token": map[string]string{"accessToken": " access ", "refreshToken": "grant"}},
+	}
+	canonical := auth.Clone()
+	canonical.Metadata = map[string]any{"access_token": "access", "refresh_token": "grant"}
+	want := coreauth.AntigravitySignatureGrantIdentity(canonical)
+	if want == "" || coreauth.AntigravitySignatureGrantIdentity(auth) != want {
+		t.Error("legacy token layout changed the grant identity")
+	}
+	payload, err := BuildRefreshPayload(auth, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply struct {
+		Auth sdk.Auth
+	}
+	if errDecode := json.Unmarshal(payload, &reply); errDecode != nil {
+		t.Fatal(errDecode)
+	}
+	if reply.Auth.Metadata["access_token"] != "access" || sdk.AccessTokenSHA256(&reply.Auth) != coreauth.AccessTokenSHA256(auth) {
+		t.Error("CPA did not receive the same access token that Home observed")
+	}
+	if grant := reply.Auth.AntigravitySignatureGrant(""); !grant.Retained || grant.Identity != want {
+		t.Error("CPA cannot verify the dispatched grant")
+	}
+	if strings.Contains(string(payload), "refreshToken") || strings.Contains(string(payload), "refresh_token") {
+		t.Error("refresh grant leaked into the payload")
+	}
+	if len(auth.Metadata) != 1 || auth.Metadata["Token"].(map[string]string)["refreshToken"] != "grant" {
+		t.Error("dispatch changed the stored credential")
+	}
+}
+
 func TestSanitizeAuthForDownstreamProjectsStableAntigravitySignatureGrant(t *testing.T) {
 	t.Parallel()
 

@@ -23,17 +23,28 @@ const (
 	AuthKindOAuth  = sdk.AuthKindOAuth
 )
 
-func (a *Auth) policyCredential() *sdk.Auth {
+// storedCredential keeps management edits on the original credential shape.
+func (a *Auth) storedCredential() *sdk.Auth {
 	if a == nil {
 		return nil
 	}
-	view := &sdk.Auth{
+	return &sdk.Auth{
 		ID: a.ID, Index: a.Index, FileName: a.FileName, Prefix: a.Prefix, ProxyURL: a.ProxyURL,
 		Provider: a.Provider, Metadata: a.Metadata, Attributes: a.Attributes, Runtime: a.Runtime,
 		Status: sdk.Status(a.Status), Disabled: a.Disabled, Unavailable: a.Unavailable,
 		StatusMessage: a.StatusMessage, LastError: sdkError(a.LastError), RefreshError: sdkError(a.LastRefreshError),
 		NextRetryAfter: a.NextRetryAfter, NextRefreshAfter: a.NextRefreshAfter, LastRefreshedAt: a.LastRefreshedAt,
 		CodexRefreshPatch: a.CodexRefreshPatch,
+	}
+}
+
+func (a *Auth) policyCredential() *sdk.Auth {
+	view := a.storedCredential()
+	if view == nil {
+		return nil
+	}
+	if !a.RuntimeProjection && strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
+		projectAntigravityTokens(view)
 	}
 	if a.Renewal != (sdk.RenewalSnapshot{}) {
 		a.Renewal.Restore(view)

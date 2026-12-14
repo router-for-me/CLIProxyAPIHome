@@ -505,6 +505,54 @@ func TestCollectorAntigravityPersistsSubscriptionPlanAndPreservesOnPartialFailur
 	}
 }
 
+func TestAntigravityQuotaUsesCatalogGrant(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path == "/quota" {
+			t.Error("unexpected quota request for an API key")
+			http.Error(w, "unexpected quota request", http.StatusForbidden)
+			return
+		}
+		if r.PostFormValue("refresh_token") != "grant" {
+			t.Error("unexpected refresh grant")
+		}
+		_, _ = fmt.Fprintf(w, `{"access_token":"scoped","expires_in":3600,"scope":"%s"}`, antigravityAICodeScope)
+	}))
+	t.Cleanup(server.Close)
+	c := NewCollector(newCollectorTestRepository(t), Options{
+		AntigravityOAuthTokenURL:  server.URL,
+		AntigravityURLs:           []string{server.URL + "/quota"},
+		AntigravityAICodeCooldown: antigravityauth.NewAICodeCooldownRegistry(8),
+	})
+	t.Cleanup(c.Stop)
+	auth := &coreauth.Auth{ID: "quota-grant", Provider: "antigravity", Metadata: map[string]any{
+		"Token": map[string]any{"accessToken": []byte(" access "), "refreshToken": " grant "},
+	}}
+	if quotaAccessToken(auth) != "access" || antigravityAICodeCacheKey(auth) != antigravityauth.AICodeGrantKey(auth.ID, "grant", "") {
+		t.Error("quota and catalog resolved different credentials")
+	}
+	token, failure, missing := c.ensureAntigravityAICodeAccessToken(t.Context(), auth)
+	if token != "scoped" || failure != nil || missing || calls.Load() != 1 {
+		t.Fatal("did not exchange the nested grant")
+	}
+	auth.Metadata = map[string]any{"access_token": "rotated", "refresh_token": "grant"}
+	token, failure, missing = c.ensureAntigravityAICodeAccessToken(t.Context(), auth)
+	if token != "scoped" || failure != nil || missing || calls.Load() != 1 {
+		t.Fatal("same grant failed to reuse its cached token")
+	}
+	auth.Attributes = map[string]string{"auth_kind": coreauth.AuthKindAPIKey}
+	token, failure, missing = c.ensureAntigravityAICodeAccessToken(t.Context(), auth)
+	if token != "" || failure != nil || !missing || calls.Load() != 1 {
+		t.Fatal("API key reused or exchanged a stale OAuth grant")
+	}
+	auth.Attributes["api_key"] = "static"
+	delete(auth.Metadata, "access_token")
+	if _, errProbe := c.probeAntigravityV1Internal(t.Context(), auth, "test-project", "test-agent", false); errProbe == nil || calls.Load() != 1 {
+		t.Fatal("the quota request used an API key as a bearer token")
+	}
+}
+
 func TestCollectorAntigravityV1AlphaDownscopedTokenAndEndpoints(t *testing.T) {
 	t.Setenv("USE_AICODE", "")
 	repo := newCollectorTestRepository(t)

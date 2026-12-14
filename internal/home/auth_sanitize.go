@@ -19,12 +19,21 @@ func SanitizeAuthForDownstream(auth *coreauth.Auth, cfg *config.Config) (*coreau
 		return nil, nil
 	}
 
+	out := auth.Clone()
+	antigravity := strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity")
 	antigravitySigGrant := ""
-	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") && !auth.RuntimeProjection {
+	if antigravity && !auth.RuntimeProjection {
 		antigravitySigGrant = coreauth.AntigravitySignatureGrantIdentity(auth)
+		// Preserve the credential kind when projecting legacy token bundles
+		// onto the canonical fields read by CPA executors.
+		credential := auth.AntigravityCredential()
+		for _, key := range []string{"access_token", sdk.AttributeAPIKey} {
+			if value, ok := credential.Metadata[key].(string); ok && value != "" {
+				out.Metadata[key] = value
+			}
+		}
 	}
 
-	out := auth.Clone()
 	out.LastRefreshError = nil
 	out.Renewal = sdk.RenewalSnapshot{}
 	out.CodexRefreshPatch = nil
@@ -77,7 +86,7 @@ func SanitizeAuthForDownstream(auth *coreauth.Auth, cfg *config.Config) (*coreau
 	credentials.StripRenewalSecrets(out.Metadata, out.Attributes)
 	if out.Attributes != nil {
 		delete(out.Attributes, "__home_refresh_lease")
-		if strings.EqualFold(strings.TrimSpace(out.Provider), "antigravity") {
+		if antigravity {
 			if rawQP, exists := out.Attributes["quota_project"]; exists {
 				if normalizedQP := normalizeAntigravityQuotaProjectID(rawQP); normalizedQP != "" {
 					out.Attributes["quota_project"] = normalizedQP
@@ -89,7 +98,7 @@ func SanitizeAuthForDownstream(auth *coreauth.Auth, cfg *config.Config) (*coreau
 	}
 
 	if out.Metadata != nil {
-		if strings.EqualFold(strings.TrimSpace(out.Provider), "antigravity") {
+		if antigravity {
 			if rawQP, exists := out.Metadata["quota_project"]; exists {
 				if strQP, okStr := rawQP.(string); okStr {
 					if normalizedQP := normalizeAntigravityQuotaProjectID(strQP); normalizedQP != "" {

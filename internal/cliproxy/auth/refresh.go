@@ -218,7 +218,7 @@ func AntigravitySignatureGrantIdentity(auth *Auth) string {
 	if auth == nil {
 		return ""
 	}
-	view := sdk.Auth{Metadata: auth.Metadata}
+	view := auth.AntigravityCredential()
 	return view.AntigravitySignatureGrant(antigravityResolvedEnumScope(auth)).Identity
 }
 

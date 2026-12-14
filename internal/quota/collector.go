@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -1065,6 +1066,15 @@ func cloneQuotaHTTPClientHTTP11NoALPN(client *http.Client) (http.Client, func())
 func quotaAccessToken(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		// Catalog lookups allow a static key fallback. Quota probes require
+		// OAuth even if the credential changed after the lease was claimed.
+		credential := auth.AntigravityCredential()
+		if credential.AuthKind() == sdk.AuthKindAPIKey {
+			return ""
+		}
+		return sdk.AntigravityAccessToken(credential)
 	}
 	if value := quotaMetadataString(auth.Metadata, "access_token", "accessToken"); value != "" {
 		return value
