@@ -53,7 +53,7 @@ const (
 	metaAPIVersionHeader                       = "x-api-version"
 	metaAPIVersionValue                        = "1.0.0"
 	metaMuseUserAgent                          = "muse-code/1.0.2"
-	antigravityCodeAssistURL                   = sdkgrant.AntigravityModelBaseURLDaily + "/v1internal:loadCodeAssist"
+	antigravityCodeAssistURL                   = sdkgrant.AntigravityModelBaseURLDaily + sdkgrant.AntigravityLoadCodeAssistPath
 	antigravityOAuthTokenURL                   = antigravityauth.OAuthTokenURL
 	antigravityAICodeScope                     = antigravityauth.AICodeScope
 	antigravityAICodeQuotaStatusPath           = sdkgrant.AntigravityAICodeFetchQuotaStatusPath
@@ -67,12 +67,6 @@ const (
 	antigravityAICodeCacheCapacity             = 1024
 	defaultAntigravityShadowConcurrency        = 4
 )
-
-var defaultAntigravityURLs = []string{
-	sdkgrant.AntigravityModelBaseURLDaily + "/v1internal:retrieveUserQuotaSummary",
-	"https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
-	"https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-}
 
 type Options struct {
 	Owner                                        string
@@ -97,6 +91,7 @@ type Options struct {
 	AntigravityCodeAssistURL                     string
 	AntigravityAICodeEndpointMode                string
 	AntigravityAICodeEndpointModeProvider        func() string
+	AntigravityUserAgentPlatformProvider         func() string
 	AntigravityAICodeFlagsProvider               func(context.Context, *coreauth.Auth) (map[string]bool, bool)
 	AntigravitySkipRefreshOnTOSViolation         bool
 	AntigravitySkipRefreshOnTOSViolationProvider func() bool
@@ -190,7 +185,7 @@ func NewCollector(repo *cluster.Repository, options Options) *Collector {
 	}
 	hasDefaultAntigravityURLs := len(options.AntigravityURLs) == 0
 	if hasDefaultAntigravityURLs {
-		options.AntigravityURLs = append([]string(nil), defaultAntigravityURLs...)
+		options.AntigravityURLs = sdkgrant.AntigravityQuotaSummaryURLs()
 	}
 	if strings.TrimSpace(options.AntigravityCodeAssistURL) == "" && hasDefaultAntigravityURLs {
 		options.AntigravityCodeAssistURL = antigravityCodeAssistURL
@@ -773,39 +768,14 @@ func (c *Collector) probeHTTPRequest(ctx context.Context, auth *coreauth.Auth, m
 // statuses so protocol-specific callers can classify upstream error reasons
 // without exposing raw upstream error bodies in persisted QuotaCollectionError.
 func (c *Collector) probeHTTPRequestRaw(ctx context.Context, auth *coreauth.Auth, method string, targetURL string, body []byte, headers http.Header) ([]byte, int, http.Header, *probeError) {
-	return c.probeHTTPRequestRawWithOptions(ctx, auth, method, targetURL, body, headers, false, false, true)
-}
-
-// probeHTTPRequestRawHTTP11NoALPNNoRedirect performs probeHTTPRequestRaw over an
-// isolated HTTP/1.1-only no-ALPN transport with automatic redirects disabled.
-func (c *Collector) probeHTTPRequestRawHTTP11NoALPNNoRedirect(ctx context.Context, auth *coreauth.Auth, method string, targetURL string, body []byte, headers http.Header) ([]byte, int, http.Header, *probeError) {
-	return c.probeHTTPRequestRawWithOptions(ctx, auth, method, targetURL, body, headers, true, true, true)
-}
-
-// probeHTTPRequestRawHTTP11NoALPNNoRedirectNoTimeout performs an isolated
-// HTTP/1.1-only no-ALPN no-redirect request bound only to ctx cancellation with
-// no per-request deadline or total client timeout.
-func (c *Collector) probeHTTPRequestRawHTTP11NoALPNNoRedirectNoTimeout(ctx context.Context, auth *coreauth.Auth, method string, targetURL string, body []byte, headers http.Header) ([]byte, int, http.Header, *probeError) {
-	return c.probeHTTPRequestRawWithOptions(ctx, auth, method, targetURL, body, headers, true, true, false)
-}
-
-func (c *Collector) probeHTTPRequestRawWithOptions(ctx context.Context, auth *coreauth.Auth, method string, targetURL string, body []byte, headers http.Header, forceHTTP11NoALPN bool, disableRedirects bool, applyTimeout bool) ([]byte, int, http.Header, *probeError) {
-	requestCtx := ctx
-	if requestCtx == nil {
-		requestCtx = context.Background()
-	}
-	clientTimeout := time.Duration(0)
-	if applyTimeout {
-		var cancel context.CancelFunc
-		requestCtx, cancel = context.WithTimeout(requestCtx, c.options.ProbeTimeout)
-		defer cancel()
-		clientTimeout = c.options.ProbeTimeout
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	var bodyReader io.Reader
 	if len(body) > 0 {
 		bodyReader = bytes.NewReader(body)
 	}
-	req, errRequest := http.NewRequestWithContext(requestCtx, method, targetURL, bodyReader)
+	req, errRequest := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
 	if errRequest != nil {
 		return nil, 0, nil, &probeError{code: "PROBE_REQUEST_INVALID", message: "Quota probe request could not be created.", retryable: false}
 	}
@@ -814,6 +784,19 @@ func (c *Collector) probeHTTPRequestRawWithOptions(ctx context.Context, auth *co
 			req.Header.Add(key, value)
 		}
 	}
+	return c.sendProbeRequest(auth, req, false, true)
+}
+
+// sendProbeRequest applies Home's proxy, deadline and response limits to a
+// prepared request. Isolated exchanges use HTTP/1.1 without ALPN or redirects.
+func (c *Collector) sendProbeRequest(auth *coreauth.Auth, req *http.Request, isolated, applyTimeout bool) ([]byte, int, http.Header, *probeError) {
+	var clientTimeout time.Duration
+	if applyTimeout {
+		clientTimeout = c.options.ProbeTimeout
+		ctx, cancel := context.WithTimeout(req.Context(), clientTimeout)
+		defer cancel()
+		req = req.WithContext(ctx)
+	}
 	client, errClient := c.options.HTTPClient(auth, clientTimeout)
 	if errClient != nil {
 		return nil, 0, nil, &probeError{code: "PROBE_TRANSPORT_INVALID", message: "Credential proxy configuration is invalid.", retryable: false}
@@ -821,7 +804,7 @@ func (c *Collector) probeHTTPRequestRawWithOptions(ctx context.Context, auth *co
 	// A client factory may share its client across concurrent probes.
 	var requestClient http.Client
 	cleanup := func() {}
-	if forceHTTP11NoALPN {
+	if isolated {
 		requestClient, cleanup = cloneQuotaHTTPClientHTTP11NoALPN(client)
 	} else {
 		requestClient = *client
@@ -830,7 +813,7 @@ func (c *Collector) probeHTTPRequestRawWithOptions(ctx context.Context, auth *co
 	if !applyTimeout {
 		requestClient.Timeout = 0
 	}
-	if disableRedirects {
+	if isolated {
 		requestClient.CheckRedirect = func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}

@@ -8,8 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
+	"gopkg.in/yaml.v3"
 )
 
 func TestAntigravityModelEnumProbeCompatibility(t *testing.T) {
@@ -28,9 +30,24 @@ func TestAntigravityModelEnumProbeCompatibility(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	rt := &Runtime{}
-	_, status := rt.probeAntigravityModelCapabilityHints(t.Context(), &coreauth.Auth{}, []string{srv.URL}, "", "access", "test-client")
-	if status != antigravityProbeStatusSuccess || <-request != `{"project":""}` {
-		t.Fatal("probe must send an explicit empty project to match the pinned SDK")
+	for _, tc := range []struct {
+		project string
+		want    string
+	}{
+		{"", "{}"},
+		{"outside-of-project", "{}"},
+		{"default-cli-project", "{}"},
+		{"agy-sobi-project", "{}"},
+		{"real-project", `{"project":"real-project"}`},
+	} {
+		auth := &coreauth.Auth{Metadata: map[string]any{"project_id": tc.project}}
+		_, status := rt.probeAntigravityModelCapabilityHints(t.Context(), auth, []string{srv.URL}, "", "access", "test-client")
+		if status != antigravityProbeStatusSuccess {
+			t.Fatalf("project %q: unexpected status %v", tc.project, status)
+		}
+		if body := <-request; body != tc.want {
+			t.Errorf("project %q: sent %s, want %s", tc.project, body, tc.want)
+		}
 	}
 }
 
@@ -102,5 +119,41 @@ func TestAntigravityModelEnumCPADepProbeKeepsHTTP11(t *testing.T) {
 	}
 	if got := <-protocol; got != "HTTP/1.1/" {
 		t.Fatalf("probe transport = %q, want HTTP/1.1 without ALPN", got)
+	}
+}
+
+func TestAntigravityPlatformControlsProbeAndCacheKey(t *testing.T) {
+	t.Setenv("USE_AICODE", "false")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	resetAntigravityCapabilityCache()
+	t.Cleanup(resetAntigravityCapabilityCache)
+	requests := make(chan string, 4)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.UserAgent()
+		_, _ = fmt.Fprint(w, `{"models":{"gemini-3-flash":{"model":"MODEL_FLASH","displayName":"Flash"}}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	var cfg config.Config
+	if err := yaml.Unmarshal([]byte("config-version: 8\noauth:\n  providers:\n    antigravity:\n      user-agent-platform: linux/amd64\n"), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	a := antigravityCatalogRouteTestAuth(upstream.URL)
+	a.ID = t.Name()
+	rt := &Runtime{cfg: &cfg}
+	other := cfg
+	other.Antigravity.UserAgentPlatform = "darwin/arm64"
+	if rt.antigravityCapabilityKeyWithConfig(a, &cfg) == rt.antigravityCapabilityKeyWithConfig(a, &other) {
+		t.Fatal("platform change reused the old catalog key")
+	}
+	_, hints, _ := rt.fetchAntigravityModelCapabilityHintsWithStatus(t.Context(), a)
+	if len(hints.ModelIDs) != 1 || len(requests) != 1 {
+		t.Fatal("missing local catalog probe")
+	}
+	if ua := <-requests; ua != sdk.ResolveAntigravityUserAgent(nil, "linux/amd64") {
+		t.Errorf("unexpected platform user agent: %s", ua)
+	}
+	a.Attributes["user_agent"] = "explicit-client/1"
+	if a.AntigravityUserAgent(&cfg) != "explicit-client/1" || rt.antigravityCapabilityKeyWithConfig(a, &cfg) != rt.antigravityCapabilityKeyWithConfig(a, &other) {
+		t.Fatal("credential override did not take precedence over the platform")
 	}
 }

@@ -177,14 +177,14 @@ func TestSDKCredentialOptionsRespectGroupAndKeyOwnership(t *testing.T) {
 		"connection-pool": map[string]any{"enabled": false},
 		"refresh_token":   "must-not-be-forwarded",
 	}
-	group, errGroup := CredentialConfigFromOptions(OpenAICompatibility{}, options)
+	group, errGroup := credentials.ConfigFromStoredOptions("openai-compatibility", OpenAICompatibility{}, options)
 	if errGroup != nil {
 		t.Fatal(errGroup)
 	}
 	if _, exists := group["weight"]; exists {
 		t.Fatal("key weight leaked into its provider group")
 	}
-	key, errKey := CredentialConfigFromOptions(OpenAICompatibilityAPIKey{}, options)
+	key, errKey := credentials.ConfigFromStoredOptions("openai-compatibility-key", OpenAICompatibilityAPIKey{}, options)
 	if errKey != nil {
 		t.Fatal(errKey)
 	}
@@ -231,7 +231,9 @@ func TestSDKExecutionCredentialDedupRetainsNestedOptions(t *testing.T) {
 `), &cfg); errDecode != nil {
 		t.Fatal(errDecode)
 	}
-	cfg.SanitizeVertexCompatKeys()
+	if err := cfg.NormalizeCredentials(); err != nil {
+		t.Fatal(err)
+	}
 	if len(cfg.VertexCompatAPIKey) != 2 {
 		t.Fatal("deduplication discarded a nested SDK option override")
 	}

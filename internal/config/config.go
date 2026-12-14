@@ -6,12 +6,10 @@ package config
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"slices"
-	"sort"
 	"strings"
 	"syscall"
 
@@ -168,19 +166,15 @@ type Config struct {
 
 const (
 	// AntigravityAICodeEndpointModeV1Internal routes Antigravity to legacy daily-cloudcode-pa (v1internal).
-	AntigravityAICodeEndpointModeV1Internal = "v1internal"
+	AntigravityAICodeEndpointModeV1Internal = sdkconfig.AntigravityAICodeEndpointModeV1Internal
 	// AntigravityAICodeEndpointModeAuto lets verified upstream flags select the catalog protocol.
-	AntigravityAICodeEndpointModeAuto = "auto"
+	AntigravityAICodeEndpointModeAuto = sdkconfig.AntigravityAICodeEndpointModeAuto
 	// AntigravityAICodeEndpointModeV1Alpha probes v1alpha first and only falls back for an unsupported endpoint.
-	AntigravityAICodeEndpointModeV1Alpha = "v1alpha"
+	AntigravityAICodeEndpointModeV1Alpha = sdkconfig.AntigravityAICodeEndpointModeV1Alpha
 )
 
 // AntigravityConfig configures provider-wide Antigravity request behavior.
-type AntigravityConfig struct {
-	TOSPauseWindow            string `yaml:"tos-pause-window,omitempty" json:"tos-pause-window,omitempty"`
-	AICodeEndpointMode        string `yaml:"aicode-endpoint-mode,omitempty" json:"aicode-endpoint-mode,omitempty"`
-	SkipRefreshOnTOSViolation bool   `yaml:"skip-refresh-on-tos-violation,omitempty" json:"skip-refresh-on-tos-violation,omitempty"`
-}
+type AntigravityConfig = sdkconfig.AntigravityConfig
 
 // TLSConfig holds HTTPS server settings.
 type TLSConfig struct {
@@ -824,32 +818,12 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 		return nil, errNormalizeIDs
 	}
 
-	// Sanitize Gemini API key configuration and migrate legacy entries.
-	cfg.SanitizeGeminiKeys()
-
-	// Sanitize native Interactions API key configuration.
-	cfg.SanitizeInteractionsKeys()
-
-	// Sanitize Vertex-compatible API keys.
-	cfg.SanitizeVertexCompatKeys()
-
-	// Sanitize Codex keys: drop entries without base-url
-	cfg.SanitizeCodexKeys()
-
-	// Sanitize xAI keys: drop entries without base-url
-	cfg.SanitizeXAIKeys()
-
-	// Sanitize Meta keys: require an API key and default the official base URL.
-	cfg.SanitizeMetaKeys()
-
-	// Sanitize Claude key headers
-	cfg.SanitizeClaudeKeys()
-
-	// Sanitize OpenAI compatibility providers: drop entries without base-url
-	cfg.SanitizeOpenAICompatibility()
+	if errKeys := cfg.NormalizeCredentials(); errKeys != nil {
+		return nil, errKeys
+	}
 
 	// Normalize OAuth provider model exclusion map.
-	cfg.OAuthExcludedModels = NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)
+	cfg.OAuthExcludedModels = sdkconfig.NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)
 
 	// Normalize global OAuth model name aliases.
 	cfg.SanitizeOAuthModelAlias()
@@ -993,212 +967,6 @@ func OpenAICompatibleProviderKey(name string) string {
 	return prefix + name
 }
 
-// SanitizeOpenAICompatibility removes OpenAI-compatibility provider entries that are
-// not actionable, specifically those missing a BaseURL. It trims whitespace before
-// evaluation and preserves the relative order of remaining entries.
-func (cfg *Config) SanitizeOpenAICompatibility() {
-	if cfg == nil || len(cfg.OpenAICompatibility) == 0 {
-		return
-	}
-	out := make([]OpenAICompatibility, 0, len(cfg.OpenAICompatibility))
-	for i := range cfg.OpenAICompatibility {
-		e := cfg.OpenAICompatibility[i]
-		e.Name = strings.TrimSpace(e.Name)
-		e.Prefix = normalizeModelPrefix(e.Prefix)
-		e.BaseURL = strings.TrimSpace(e.BaseURL)
-		e.Headers = NormalizeHeaders(e.Headers)
-		if e.BaseURL == "" {
-			// Skip providers with no base-url; treated as removed
-			continue
-		}
-		out = append(out, e)
-	}
-	cfg.OpenAICompatibility = out
-}
-
-// SanitizeCodexKeys removes Codex API key entries missing a BaseURL.
-// It trims whitespace and preserves order for remaining entries.
-func (cfg *Config) SanitizeCodexKeys() {
-	if cfg == nil {
-		return
-	}
-	cfg.CodexKey = sanitizeCodexKeyEntries(cfg.CodexKey)
-}
-
-// SanitizeXAIKeys removes xAI API key entries missing a BaseURL.
-// It applies the same normalization rules as codex-api-key.
-func (cfg *Config) SanitizeXAIKeys() {
-	if cfg == nil {
-		return
-	}
-	cfg.XAIKey = sanitizeCodexKeyEntries(cfg.XAIKey)
-	for i := range cfg.XAIKey {
-		cfg.XAIKey[i].AlphaSearch = false
-	}
-}
-
-// SanitizeMetaKeys normalizes Meta API key entries, defaulting BaseURL to https://api.meta.ai/v1 if empty.
-func (cfg *Config) SanitizeMetaKeys() {
-	if cfg == nil {
-		return
-	}
-	cfg.MetaKey = sanitizeMetaKeyEntries(cfg.MetaKey)
-}
-
-func sanitizeMetaKeyEntries(entries []MetaKey) []MetaKey {
-	if len(entries) == 0 {
-		return entries
-	}
-	out := make([]MetaKey, 0, len(entries))
-	for i := range entries {
-		e := entries[i]
-		e.APIKey = strings.TrimSpace(e.APIKey)
-		// meta-api-key requires a valid API key. DCA tokens require OAuth storage.
-		if e.APIKey == "" || strings.HasPrefix(e.APIKey, "dca:") {
-			continue
-		}
-		e.Prefix = normalizeModelPrefix(e.Prefix)
-		e.BaseURL = strings.TrimSpace(e.BaseURL)
-		if e.BaseURL == "" {
-			e.BaseURL = "https://api.meta.ai/v1"
-		}
-		e.Headers = NormalizeHeaders(e.Headers)
-		e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
-		e.AlphaSearch = false
-		out = append(out, e)
-	}
-	return out
-}
-
-func sanitizeCodexKeyEntries(entries []CodexKey) []CodexKey {
-	if len(entries) == 0 {
-		return entries
-	}
-	out := make([]CodexKey, 0, len(entries))
-	for i := range entries {
-		e := entries[i]
-		e.Prefix = normalizeModelPrefix(e.Prefix)
-		e.BaseURL = strings.TrimSpace(e.BaseURL)
-		e.Headers = NormalizeHeaders(e.Headers)
-		e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
-		if e.BaseURL == "" {
-			continue
-		}
-		out = append(out, e)
-	}
-	return out
-}
-
-// SanitizeClaudeKeys normalizes headers and excluded models for Claude credentials.
-func (cfg *Config) SanitizeClaudeKeys() {
-	if cfg == nil || len(cfg.ClaudeKey) == 0 {
-		return
-	}
-	for i := range cfg.ClaudeKey {
-		entry := &cfg.ClaudeKey[i]
-		entry.Prefix = normalizeModelPrefix(entry.Prefix)
-		entry.Headers = NormalizeHeaders(entry.Headers)
-		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
-	}
-}
-
-// SanitizeGeminiKeys deduplicates and normalizes Gemini credentials.
-// Distinct scheduling, model, and CPA execution options remain separate credentials.
-func (cfg *Config) SanitizeGeminiKeys() {
-	// Keep validation before state changes so failures leave existing data intact.
-	if cfg == nil {
-		return
-	}
-	cfg.GeminiKey = sanitizeGeminiKeyEntries(cfg.GeminiKey)
-}
-
-// SanitizeInteractionsKeys deduplicates and normalizes native Interactions credentials.
-func (cfg *Config) SanitizeInteractionsKeys() {
-	if cfg == nil {
-		return
-	}
-	cfg.InteractionsKey = sanitizeGeminiKeyEntries(cfg.InteractionsKey)
-}
-
-func sanitizeGeminiKeyEntries(entries []GeminiKey) []GeminiKey {
-	seen := make(map[string]struct{}, len(entries))
-	out := entries[:0]
-	for i := range entries {
-		entry := entries[i]
-		entry.APIKey = strings.TrimSpace(entry.APIKey)
-		entry.BaseURL = strings.TrimSpace(entry.BaseURL)
-		if entry.APIKey == "" && entry.BaseURL == "" {
-			continue
-		}
-		entry.Prefix = normalizeModelPrefix(entry.Prefix)
-		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
-		entry.Headers = NormalizeHeaders(entry.Headers)
-		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
-		uniqueKey := formatGeminiKeyDedupID(entry)
-		if _, exists := seen[uniqueKey]; exists {
-			continue
-		}
-		seen[uniqueKey] = struct{}{}
-		out = append(out, entry)
-	}
-	return out
-}
-
-func formatGeminiKeyDedupID(entry GeminiKey) string {
-	var b strings.Builder
-	b.WriteString(entry.APIKey)
-	b.WriteByte(0)
-	b.WriteString(entry.BaseURL)
-	b.WriteByte(0)
-	b.WriteString(entry.ProxyURL)
-	b.WriteByte(0)
-	b.WriteString(entry.Prefix)
-	b.WriteByte(0)
-	b.WriteString(FormatSortedHeaders(entry.Headers))
-	b.WriteByte(0)
-	raw, _ := yaml.Marshal(entry)
-	var options map[string]any
-	_ = yaml.Unmarshal(raw, &options)
-	delete(options, "id")
-	delete(options, "uuid")
-	encoded, _ := json.Marshal(options)
-	b.Write(encoded)
-	return b.String()
-}
-
-// FormatSortedHeaders serializes headers deterministically with null byte separators.
-func FormatSortedHeaders(headers map[string]string) string {
-	if len(headers) == 0 {
-		return ""
-	}
-	keys := make([]string, 0, len(headers))
-	for key := range headers {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	var b strings.Builder
-	for _, key := range keys {
-		b.WriteString(key)
-		b.WriteByte(0)
-		b.WriteString(headers[key])
-		b.WriteByte(0)
-	}
-	return b.String()
-}
-
-// normalizeModelPrefix normalizes a model prefix.
-func normalizeModelPrefix(prefix string) string {
-	trimmed := strings.TrimSpace(prefix)
-	trimmed = strings.Trim(trimmed, "/")
-	if trimmed == "" {
-		return ""
-	}
-	if strings.Contains(trimmed, "/") {
-		return ""
-	}
-	return trimmed
-}
-
 // looksLikeBcrypt returns true if the provided string appears to be a bcrypt hash.
 func looksLikeBcrypt(s string) bool {
 	return len(s) > 4 && (s[:4] == "$2a$" || s[:4] == "$2b$" || s[:4] == "$2y$")
@@ -1214,75 +982,6 @@ func NormalizeRemoteManagementSecret(secret string) (string, bool, error) {
 		return "", false, errHash
 	}
 	return hashed, true, nil
-}
-
-// NormalizeHeaders trims header keys and values and removes empty pairs.
-func NormalizeHeaders(headers map[string]string) map[string]string {
-	if len(headers) == 0 {
-		return nil
-	}
-	clean := make(map[string]string, len(headers))
-	for k, v := range headers {
-		key := strings.TrimSpace(k)
-		val := strings.TrimSpace(v)
-		if key == "" || val == "" {
-			continue
-		}
-		clean[key] = val
-	}
-	if len(clean) == 0 {
-		return nil
-	}
-	return clean
-}
-
-// NormalizeExcludedModels trims, lowercases, and deduplicates model exclusion patterns.
-// It preserves the order of first occurrences and drops empty entries.
-func NormalizeExcludedModels(models []string) []string {
-	if len(models) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(models))
-	out := make([]string, 0, len(models))
-	for _, raw := range models {
-		trimmed := strings.ToLower(strings.TrimSpace(raw))
-		if trimmed == "" {
-			continue
-		}
-		if _, exists := seen[trimmed]; exists {
-			continue
-		}
-		seen[trimmed] = struct{}{}
-		out = append(out, trimmed)
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-// NormalizeOAuthExcludedModels cleans provider -> excluded models mappings by normalizing provider keys
-// and applying model exclusion normalization to each entry.
-func NormalizeOAuthExcludedModels(entries map[string][]string) map[string][]string {
-	if len(entries) == 0 {
-		return nil
-	}
-	out := make(map[string][]string, len(entries))
-	for provider, models := range entries {
-		key := strings.ToLower(strings.TrimSpace(provider))
-		if key == "" {
-			continue
-		}
-		normalized := NormalizeExcludedModels(models)
-		if len(normalized) == 0 {
-			continue
-		}
-		out[key] = normalized
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 // hashSecret hashes the given secret using bcrypt.

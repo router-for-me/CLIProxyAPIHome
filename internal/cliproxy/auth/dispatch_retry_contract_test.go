@@ -647,6 +647,7 @@ func assertDispatchAvailabilitySummaryEqual(t *testing.T, indexed, scanned dispa
 	t.Helper()
 	if indexed.total != scanned.total ||
 		indexed.cooldownCount != scanned.cooldownCount ||
+		indexed.reasons != scanned.reasons ||
 		!indexed.earliest.Equal(scanned.earliest) ||
 		indexed.requestRetry != scanned.requestRetry ||
 		indexed.hasRequestRetry != scanned.hasRequestRetry {

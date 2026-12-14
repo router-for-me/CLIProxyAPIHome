@@ -7,6 +7,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
@@ -85,7 +86,7 @@ func validAntigravityCatalogID(id string) bool {
 }
 
 func isAntigravityBusinessAuth(auth *coreauth.Auth) bool {
-	switch extractAntigravityAuthMode(auth) {
+	switch sdk.AntigravityAuthMode(auth.AntigravityCredential()) {
 	case "business_agent_platform_paygo", "business_licensed_enterprise":
 		return true
 	default:

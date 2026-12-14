@@ -51,7 +51,7 @@ func antigravityModelEnumScopeForMode(auth *coreauth.Auth, mode string) string {
 	// Business entries are policy-dependent, unlike the legacy consumer scope.
 	if isAntigravityBusinessAuth(auth) {
 		base, explicit := resolveAntigravityAICodeProbeBaseURL(credential)
-		identity += fmt.Sprintf("/business/%q/%q/%t/%q", extractAntigravityAuthMode(auth), base, explicit, sdk.ResolveAntigravityAICodeQuotaProject(credential))
+		identity += fmt.Sprintf("/business/%q/%q/%t/%q", sdk.AntigravityAuthMode(credential), base, explicit, sdk.ResolveAntigravityAICodeQuotaProject(credential))
 	}
 	if mode == config.AntigravityAICodeEndpointModeV1Alpha || mode == config.AntigravityAICodeEndpointModeAuto {
 		identity += "/catalog-route/" + sdk.AntigravitySnapshotRouteFingerprintForMode(credential, mode)
@@ -925,7 +925,7 @@ func (r *Runtime) LookupAntigravityAICodeFlags(ctx context.Context, auth *coreau
 	}
 	expectedSnapshotRouteFP := sdk.AntigravitySnapshotRouteFingerprintForMode(credential, aicodeMode)
 	proxyURL := r.antigravityModelFetchProxyURLWithConfig(probeAuth, cfg)
-	userAgent := probeAuth.AntigravityUserAgent()
+	userAgent := probeAuth.AntigravityUserAgent(cfg)
 	expectedRouteFP := antigravityCapabilityRouteFingerprintWithAICode(credential, proxyURL, userAgent, aicodeMode)
 	endpoint := effectiveAntigravityV1InternalEndpoint(credential)
 	cacheKey := r.antigravityCapabilityKeyForRoute(probeAuth, endpoint, proxyURL, userAgent, aicodeMode)

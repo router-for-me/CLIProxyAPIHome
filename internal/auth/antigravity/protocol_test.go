@@ -1,6 +1,7 @@
 package antigravity
 
 import (
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	"strings"
 	"testing"
 )
@@ -29,10 +30,10 @@ func TestGoogleRPCStatusCode(t *testing.T) {
 		{16, "UNAUTHENTICATED", 401},
 	} {
 		t.Run(tc.status, func(t *testing.T) {
-			if got := GoogleRPCStatusCode(tc.code, "ABORTED", false); got != tc.want {
+			if got := sdkgrant.AntigravityRPCStatusCode(tc.code, "ABORTED", false); got != tc.want {
 				t.Errorf("code %d mapped to %d, want %d", tc.code, got, tc.want)
 			}
-			if got := GoogleRPCStatusCode(0, " "+strings.ToLower(tc.status)+" ", false); got != tc.want {
+			if got := sdkgrant.AntigravityRPCStatusCode(0, " "+strings.ToLower(tc.status)+" ", false); got != tc.want {
 				t.Errorf("name %s mapped to %d, want %d", tc.status, got, tc.want)
 			}
 		})
@@ -49,8 +50,8 @@ func TestGoogleRPCStatusCode(t *testing.T) {
 		{0, "", true, 403},
 		{0, "UNRECOGNIZED", false, 502},
 	} {
-		if got := GoogleRPCStatusCode(tc.code, tc.status, tc.scopeInsufficient); got != tc.want {
-			t.Errorf("GoogleRPCStatusCode(%d, %q, %v) = %d, want %d", tc.code, tc.status, tc.scopeInsufficient, got, tc.want)
+		if got := sdkgrant.AntigravityRPCStatusCode(tc.code, tc.status, tc.scopeInsufficient); got != tc.want {
+			t.Errorf("sdkgrant.AntigravityRPCStatusCode(%d, %q, %v) = %d, want %d", tc.code, tc.status, tc.scopeInsufficient, got, tc.want)
 		}
 	}
 }

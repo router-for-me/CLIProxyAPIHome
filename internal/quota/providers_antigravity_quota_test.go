@@ -20,6 +20,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -441,8 +442,9 @@ func TestCollectorAntigravityPersistsSubscriptionPlanAndPreservesOnPartialFailur
 			_, _ = w.Write([]byte(quotaBody))
 		case "/loadCodeAssist":
 			raw, _ := io.ReadAll(request.Body)
-			if strings.TrimSpace(string(raw)) != string(antigravityCodeAssistRequestBody) {
-				t.Errorf("loadCodeAssist body = %s, want %s", string(raw), string(antigravityCodeAssistRequestBody))
+			const wantBody = `{"metadata":{"ideType":"ANTIGRAVITY"},"mode":"FULL_ELIGIBILITY_CHECK"}`
+			if strings.TrimSpace(string(raw)) != wantBody {
+				t.Errorf("loadCodeAssist body = %s, want %s", string(raw), wantBody)
 			}
 			status := int(codeAssistStatus.Load())
 			w.WriteHeader(status)
@@ -1982,13 +1984,6 @@ func TestAntigravityQuotaV1AlphaBusinessParentAndFullEligibilityCheck(t *testing
 		}
 	})
 
-	t.Run("loadCodeAssist body includes FULL_ELIGIBILITY_CHECK", func(t *testing.T) {
-		want := `{"metadata":{"ideType":"ANTIGRAVITY"},"mode":"FULL_ELIGIBILITY_CHECK"}`
-		if string(antigravityCodeAssistRequestBody) != want {
-			t.Fatalf("antigravityCodeAssistRequestBody = %s, want %s", string(antigravityCodeAssistRequestBody), want)
-		}
-	})
-
 	t.Run("HTTP 200 in-band Google RPC errors trigger scope cooldown fallback and proper error classification", func(t *testing.T) {
 		t.Setenv("USE_AICODE", "")
 		t.Setenv("AICODE_ENDPOINT_URL", "")
@@ -2126,7 +2121,7 @@ func TestAntigravityQuotaRejectsInsecureCredentialBaseURL(t *testing.T) {
 	}
 	for _, raw := range invalidURLs {
 		auth := &coreauth.Auth{Attributes: map[string]string{"base_url": raw}}
-		if got := antigravityCustomAICodeBaseURL(auth); got != "" {
+		if got, _ := sdk.ResolveAntigravityCustomAICodeBaseURL(antigravityQuotaEndpointCredential(auth)); got != "" {
 			t.Fatalf("invalid quota origin %q resolved to %q", raw, got)
 		}
 	}
@@ -2141,7 +2136,7 @@ func TestAntigravityQuotaRejectsInsecureCredentialBaseURL(t *testing.T) {
 	}
 	for _, tc := range validCases {
 		auth := &coreauth.Auth{Attributes: map[string]string{"base_url": tc.raw}}
-		if got := antigravityCustomAICodeBaseURL(auth); got != tc.want {
+		if got, _ := sdk.ResolveAntigravityCustomAICodeBaseURL(antigravityQuotaEndpointCredential(auth)); got != tc.want {
 			t.Fatalf("quota origin %q resolved to %q, want %q", tc.raw, got, tc.want)
 		}
 	}
@@ -2842,9 +2837,9 @@ func TestAntigravityQuotaExactJSONInt64GrammarAndCredits(t *testing.T) {
 	for _, tc := range validCases {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
 			res := ojson.Parse(`{"v":` + tc.jsonExpr + `}`).Get("v")
-			got, ok := antigravityauth.ParseExactJSONInt64(res)
+			got, ok := sdkgrant.ParseAntigravityInt64(res)
 			if !ok || got != tc.want {
-				t.Fatalf("antigravityauth.ParseExactJSONInt64(%s) = (%d, %v), want (%d, true)", tc.jsonExpr, got, ok, tc.want)
+				t.Fatalf("sdkgrant.ParseAntigravityInt64(%s) = (%d, %v), want (%d, true)", tc.jsonExpr, got, ok, tc.want)
 			}
 			body := fmt.Sprintf(`{"quotaSummary":{"groups":[]},"availableCredits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":%s}]}`, tc.jsonExpr)
 			parsed, errParse := parseAntigravityV1AlphaQuotaStatusForEndpoint([]byte(body), now, false)
@@ -2875,8 +2870,8 @@ func TestAntigravityQuotaExactJSONInt64GrammarAndCredits(t *testing.T) {
 	for _, tc := range invalidCases {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {
 			res := ojson.Parse(`{"v":` + tc.jsonExpr + `}`).Get("v")
-			if got, ok := antigravityauth.ParseExactJSONInt64(res); ok {
-				t.Fatalf("antigravityauth.ParseExactJSONInt64(%s) = (%d, true), want (0, false)", tc.jsonExpr, got)
+			if got, ok := sdkgrant.ParseAntigravityInt64(res); ok {
+				t.Fatalf("sdkgrant.ParseAntigravityInt64(%s) = (%d, true), want (0, false)", tc.jsonExpr, got)
 			}
 			body := fmt.Sprintf(`{"quotaSummary":{"groups":[]},"availableCredits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":%s}]}`, tc.jsonExpr)
 			if _, errParse := parseAntigravityV1AlphaQuotaStatusForEndpoint([]byte(body), now, false); errParse == nil {
@@ -3548,12 +3543,12 @@ func TestAntigravityQuotaCustomAICodeBaseURLCandidateScanAndControlChars(t *test
 		"https://businessaicode.googleapis.com\u00a0",
 	} {
 		auth := &coreauth.Auth{Attributes: map[string]string{"base_url": raw}}
-		if got := antigravityCustomAICodeBaseURL(auth); got != "" {
+		if got, _ := sdk.ResolveAntigravityCustomAICodeBaseURL(antigravityQuotaEndpointCredential(auth)); got != "" {
 			t.Fatalf("invalid quota origin %q resolved to %q", raw, got)
 		}
 	}
 	spaced := &coreauth.Auth{Metadata: map[string]any{"base_url": "  https://businessaicode.googleapis.com/  "}}
-	if got := antigravityCustomAICodeBaseURL(spaced); got != "https://businessaicode.googleapis.com" {
+	if got, _ := sdk.ResolveAntigravityCustomAICodeBaseURL(antigravityQuotaEndpointCredential(spaced)); got != "https://businessaicode.googleapis.com" {
 		t.Fatalf("quota origin with outer spaces = %q", got)
 	}
 
@@ -3564,8 +3559,8 @@ func TestAntigravityQuotaCustomAICodeBaseURLCandidateScanAndControlChars(t *test
 		Attributes: map[string]string{"base_url": "http://businessaicode.googleapis.com"},
 		Metadata:   map[string]any{"base_url": "https://businessaicode.googleapis.com"},
 	}
-	if got := antigravityCustomAICodeBaseURL(fallbackAuth); got != "https://businessaicode.googleapis.com" {
-		t.Fatalf("antigravityCustomAICodeBaseURL(http attr + https meta) = %q, want https://businessaicode.googleapis.com", got)
+	if got, _ := sdk.ResolveAntigravityCustomAICodeBaseURL(antigravityQuotaEndpointCredential(fallbackAuth)); got != "https://businessaicode.googleapis.com" {
+		t.Fatalf("ResolveAntigravityCustomAICodeBaseURL(http attr + https meta) = %q, want https://businessaicode.googleapis.com", got)
 	}
 
 	// Raw trailing CRLF MUST be rejected even when present alone in Metadata["base_url"].
@@ -3574,8 +3569,8 @@ func TestAntigravityQuotaCustomAICodeBaseURLCandidateScanAndControlChars(t *test
 		Provider: "antigravity",
 		Metadata: map[string]any{"base_url": "https://businessaicode.googleapis.com\r\n"},
 	}
-	if got := antigravityCustomAICodeBaseURL(crlfAuth); got != "" {
-		t.Fatalf("antigravityCustomAICodeBaseURL(crlf) = %q, want empty", got)
+	if got, _ := sdk.ResolveAntigravityCustomAICodeBaseURL(antigravityQuotaEndpointCredential(crlfAuth)); got != "" {
+		t.Fatalf("ResolveAntigravityCustomAICodeBaseURL(crlf) = %q, want empty", got)
 	}
 
 	// Full candidate scan continues across Attributes["base_urls"] and Metadata["base_urls"].
@@ -3592,8 +3587,8 @@ func TestAntigravityQuotaCustomAICodeBaseURLCandidateScanAndControlChars(t *test
 			"base_urls": []string{"https://preprod-aicode.sandbox.googleapis.com"},
 		},
 	}
-	if got := antigravityCustomAICodeBaseURL(attrListAuth); got != "https://businessaicode.googleapis.com" {
-		t.Fatalf("antigravityCustomAICodeBaseURL(attr base_urls) = %q, want https://businessaicode.googleapis.com", got)
+	if got, _ := sdk.ResolveAntigravityCustomAICodeBaseURL(antigravityQuotaEndpointCredential(attrListAuth)); got != "https://businessaicode.googleapis.com" {
+		t.Fatalf("ResolveAntigravityCustomAICodeBaseURL(attr base_urls) = %q, want https://businessaicode.googleapis.com", got)
 	}
 
 	metaListAuth := &coreauth.Auth{
@@ -3607,8 +3602,8 @@ func TestAntigravityQuotaCustomAICodeBaseURLCandidateScanAndControlChars(t *test
 			"base_urls": []any{"http://aicode.googleapis.com", "https://preprod-aicode.sandbox.googleapis.com/"},
 		},
 	}
-	if got := antigravityCustomAICodeBaseURL(metaListAuth); got != "https://preprod-aicode.sandbox.googleapis.com" {
-		t.Fatalf("antigravityCustomAICodeBaseURL(meta base_urls) = %q, want https://preprod-aicode.sandbox.googleapis.com", got)
+	if got, _ := sdk.ResolveAntigravityCustomAICodeBaseURL(antigravityQuotaEndpointCredential(metaListAuth)); got != "https://preprod-aicode.sandbox.googleapis.com" {
+		t.Fatalf("ResolveAntigravityCustomAICodeBaseURL(meta base_urls) = %q, want https://preprod-aicode.sandbox.googleapis.com", got)
 	}
 }
 
@@ -4146,8 +4141,8 @@ func TestCollectorAntigravityLoadCodeAssistTwoPassPaidTierAndUserProjectOmission
 			{name: "consumer_omits_rep", authMode: "", url: "https://us-central1.rep.googleapis.com/v1alpha:fetchQuotaStatus", wantOmit: true},
 			{name: "consumer_keeps_aicode", authMode: "", url: "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus", wantOmit: false},
 		} {
-			if got := antigravityauth.ShouldOmitUserProjectHeader(tc.authMode, tc.url); got != tc.wantOmit {
-				t.Fatalf("%s: antigravityauth.ShouldOmitUserProjectHeader(%q, %q) = %v, want %v", tc.name, tc.authMode, tc.url, got, tc.wantOmit)
+			if got := sdkgrant.ShouldOmitAntigravityUserProjectHeader(tc.authMode, tc.url); got != tc.wantOmit {
+				t.Fatalf("%s: sdkgrant.ShouldOmitAntigravityUserProjectHeader(%q, %q) = %v, want %v", tc.name, tc.authMode, tc.url, got, tc.wantOmit)
 			}
 		}
 	})
@@ -4281,7 +4276,7 @@ func TestAntigravityReviewFindingsQuotaRegressions(t *testing.T) {
 
 	t.Run("Finding 5: strict 06 §19.3 rejects HTTP 200 in-band PERMISSION_DENIED and accepts HTTP 403 with DebugInfo reason", func(t *testing.T) {
 		inBandBody := []byte(`{"error":{"code":7,"status":"PERMISSION_DENIED","message":"denied"}}`)
-		rpcInBand, okInBand := parseAntigravityGoogleRPCError(inBandBody)
+		rpcInBand, okInBand := sdkgrant.ParseAntigravityRPCError(inBandBody)
 		if !okInBand {
 			t.Fatal("expected in-band RPC error to parse")
 		}
@@ -4290,8 +4285,8 @@ func TestAntigravityReviewFindingsQuotaRegressions(t *testing.T) {
 		}
 
 		debugBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.DebugInfo","reason":"backend_acl"}]}}`)
-		rpcDebug, okDebug := parseAntigravityGoogleRPCError(debugBody)
-		if !okDebug || rpcDebug.hasErrorInfo {
+		rpcDebug, okDebug := sdkgrant.ParseAntigravityRPCError(debugBody)
+		if !okDebug || rpcDebug.HasErrorInfo {
 			t.Fatalf("DebugInfo wrongly marked hasErrorInfo=true: %+v", rpcDebug)
 		}
 		if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, debugBody, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action != antigravityV1AlphaActionCleanFallback {
@@ -4301,8 +4296,8 @@ func TestAntigravityReviewFindingsQuotaRegressions(t *testing.T) {
 		// String {"error":"PERMISSION_DENIED"} lacks an explicit JSON object error.status string field
 		// and MUST NOT trigger clean §19.3 fallback.
 		strErrBody := []byte(`{"error":"PERMISSION_DENIED"}`)
-		rpcStr, okStr := parseAntigravityGoogleRPCError(strErrBody)
-		if !okStr || rpcStr.hasExplicitStatusField {
+		rpcStr, okStr := sdkgrant.ParseAntigravityRPCError(strErrBody)
+		if !okStr || rpcStr.RawStatus != "" {
 			t.Fatalf("string error body parsed as (%+v, %v), want ok=true hasExplicitStatusField=false", rpcStr, okStr)
 		}
 		if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, strErrBody, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action == antigravityV1AlphaActionCleanFallback {
@@ -4310,8 +4305,8 @@ func TestAntigravityReviewFindingsQuotaRegressions(t *testing.T) {
 		}
 
 		nonStrStatusBody := []byte(`{"error":{"code":403,"status":123}}`)
-		rpcNonStr, okNonStr := parseAntigravityGoogleRPCError(nonStrStatusBody)
-		if !okNonStr || rpcNonStr.hasExplicitStatusField {
+		rpcNonStr, okNonStr := sdkgrant.ParseAntigravityRPCError(nonStrStatusBody)
+		if !okNonStr || rpcNonStr.RawStatus != "" {
 			t.Fatalf("non-string status parsed as (%+v, %v), want hasExplicitStatusField=false", rpcNonStr, okNonStr)
 		}
 		if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, nonStrStatusBody, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action == antigravityV1AlphaActionCleanFallback {
@@ -4322,8 +4317,8 @@ func TestAntigravityReviewFindingsQuotaRegressions(t *testing.T) {
 		// string "PERMISSION_DENIED" with no whitespace trimming and no case folding.
 		for _, rawStatus := range []string{" permission_denied ", "permission_denied", " PERMISSION_DENIED "} {
 			body := []byte(fmt.Sprintf(`{"error":{"code":403,"status":%q,"message":"denied"}}`, rawStatus))
-			rpcErr, okRPC := parseAntigravityGoogleRPCError(body)
-			if !okRPC || rpcErr.rawStatusField != rawStatus {
+			rpcErr, okRPC := sdkgrant.ParseAntigravityRPCError(body)
+			if !okRPC || rpcErr.RawStatus != rawStatus {
 				t.Fatalf("rawStatus=%q parsed as (%+v, %v), want ok=true rawStatusField=%q", rawStatus, rpcErr, okRPC, rawStatus)
 			}
 			if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, body, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action == antigravityV1AlphaActionCleanFallback {
@@ -4580,10 +4575,10 @@ func TestAntigravityReviewFindingsQuotaRegressions(t *testing.T) {
 	})
 
 	t.Run("trailing DNS dot X-Goog-User-Project", func(t *testing.T) {
-		if !antigravityauth.ShouldOmitUserProjectHeader("", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
+		if !sdkgrant.ShouldOmitAntigravityUserProjectHeader("", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
 			t.Fatal("consumer must omit X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
 		}
-		if antigravityauth.ShouldOmitUserProjectHeader("business_licensed_enterprise", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
+		if sdkgrant.ShouldOmitAntigravityUserProjectHeader("business_licensed_enterprise", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
 			t.Fatal("enterprise must keep X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
 		}
 	})
@@ -4600,21 +4595,21 @@ func TestCollectorAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 
 	t.Run("HTTP 403 with non-scope ErrorInfo and scope message text does not trigger scope cooldown", func(t *testing.T) {
 		otherReasonBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Request had insufficient scopes: ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"OTHER_REASON"}]}}`)
-		rpcOther, hasOther := parseAntigravityGoogleRPCError(otherReasonBody)
-		if !hasOther || !rpcOther.hasErrorInfo || rpcOther.isScopeInsufficient {
-			t.Fatalf("parseAntigravityGoogleRPCError(OTHER_REASON) = (%+v, %v), want hasErrorInfo=true isScopeInsufficient=false", rpcOther, hasOther)
+		rpcOther, hasOther := sdkgrant.ParseAntigravityRPCError(otherReasonBody)
+		if !hasOther || !rpcOther.HasErrorInfo || rpcOther.IsScopeInsufficient {
+			t.Fatalf("sdkgrant.ParseAntigravityRPCError(OTHER_REASON) = (%+v, %v), want hasErrorInfo=true isScopeInsufficient=false", rpcOther, hasOther)
 		}
-		if isAntigravityAICodeScopeError(http.StatusForbidden, otherReasonBody) {
-			t.Fatal("isAntigravityAICodeScopeError(403, OTHER_REASON + scope message) = true, want false")
+		if sdkgrant.IsAntigravityAICodeScopeError(http.StatusForbidden, otherReasonBody) {
+			t.Fatal("sdkgrant.IsAntigravityAICodeScopeError(403, OTHER_REASON + scope message) = true, want false")
 		}
 		if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, otherReasonBody, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action != antigravityV1AlphaActionError {
 			t.Fatalf("classifyAntigravityV1AlphaProbeFailure(OTHER_REASON + scope message) = %v, want ActionError (no cooldown)", action)
 		}
 
 		locReasonBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}`)
-		rpcLoc, hasLoc := parseAntigravityGoogleRPCError(locReasonBody)
-		if !hasLoc || !rpcLoc.hasErrorInfo || rpcLoc.isScopeInsufficient || !rpcLoc.hasLocationNotElig {
-			t.Fatalf("parseAntigravityGoogleRPCError(LOCATION_NOT_ELIGIBLE) = (%+v, %v), want hasErrorInfo=true isScopeInsufficient=false hasLocationNotElig=true", rpcLoc, hasLoc)
+		rpcLoc, hasLoc := sdkgrant.ParseAntigravityRPCError(locReasonBody)
+		if !hasLoc || !rpcLoc.HasErrorInfo || rpcLoc.IsScopeInsufficient || !rpcLoc.IsLocationNotEligible {
+			t.Fatalf("sdkgrant.ParseAntigravityRPCError(LOCATION_NOT_ELIGIBLE) = (%+v, %v), want hasErrorInfo=true isScopeInsufficient=false hasLocationNotElig=true", rpcLoc, hasLoc)
 		}
 		if action, _, detectedLoc := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, locReasonBody, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action != antigravityV1AlphaActionCleanFallback || detectedLoc != "CN" {
 			t.Fatalf("classifyAntigravityV1AlphaProbeFailure(LOCATION_NOT_ELIGIBLE + scope message) = (%v, %q), want (CleanFallback, CN)", action, detectedLoc)
@@ -4853,12 +4848,12 @@ func TestCollectorAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				raw := []byte(tc.body)
-				rpcErr, okRPC := parseAntigravityGoogleRPCError(raw)
-				if !okRPC || rpcErr.hasErrorInfo || rpcErr.isScopeInsufficient {
-					t.Fatalf("parseAntigravityGoogleRPCError(%s) = (%+v, %v), want ok=true hasErrorInfo=false isScopeInsufficient=false", tc.name, rpcErr, okRPC)
+				rpcErr, okRPC := sdkgrant.ParseAntigravityRPCError(raw)
+				if !okRPC || rpcErr.HasErrorInfo || rpcErr.IsScopeInsufficient {
+					t.Fatalf("sdkgrant.ParseAntigravityRPCError(%s) = (%+v, %v), want ok=true hasErrorInfo=false isScopeInsufficient=false", tc.name, rpcErr, okRPC)
 				}
-				if isAntigravityAICodeScopeError(http.StatusForbidden, raw) {
-					t.Fatalf("isAntigravityAICodeScopeError(403, %s) = true, want false", tc.name)
+				if sdkgrant.IsAntigravityAICodeScopeError(http.StatusForbidden, raw) {
+					t.Fatalf("sdkgrant.IsAntigravityAICodeScopeError(403, %s) = true, want false", tc.name)
 				}
 				if action, _, _ := classifyAntigravityV1AlphaProbeFailure(http.StatusForbidden, raw, http.Header{}, quotaHTTPProbeError(http.StatusForbidden, "")); action != antigravityV1AlphaActionCleanFallback {
 					t.Fatalf("classifyAntigravityV1AlphaProbeFailure(403, %s) = %v, want CleanFallback", tc.name, action)
@@ -4963,9 +4958,9 @@ func TestCollectorAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 			t.Run("fetchQuotaStatus_"+tc.name, func(t *testing.T) {
 				raw := []byte(tc.body)
 				if tc.status == http.StatusOK {
-					rpcErr, okRPC := parseAntigravityGoogleRPCError(raw)
+					rpcErr, okRPC := sdkgrant.ParseAntigravityRPCError(raw)
 					if !okRPC {
-						t.Fatalf("parseAntigravityGoogleRPCError(%s) = false, want true", tc.name)
+						t.Fatalf("sdkgrant.ParseAntigravityRPCError(%s) = false, want true", tc.name)
 					}
 					action, errProbe, _ := classifyAntigravityV1AlphaRPCFailure(rpcErr, http.Header{})
 					if action != antigravityV1AlphaActionError || errProbe == nil || errProbe.statusCode != http.StatusInternalServerError {
@@ -5083,7 +5078,7 @@ func TestCollectorAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 		})
 
 		// Positive control: HTTP 200 in-band gRPC 7 PERMISSION_DENIED with ACCESS_TOKEN_SCOPE_INSUFFICIENT still arms cooldown.
-		rpc403, okRPC403 := parseAntigravityGoogleRPCError([]byte(`{"error":{"code":7,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`))
+		rpc403, okRPC403 := sdkgrant.ParseAntigravityRPCError([]byte(`{"error":{"code":7,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`))
 		if !okRPC403 {
 			t.Fatal("expected in-band gRPC 7 scope error to parse")
 		}
@@ -5277,7 +5272,7 @@ func TestCollectorAntigravityAICodeUnauthorizedTokenEvictionGuard(t *testing.T) 
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				raw := []byte(tc.body)
-				rpcErr, _ := parseAntigravityGoogleRPCError(raw)
+				rpcErr, _ := sdkgrant.ParseAntigravityRPCError(raw)
 				if got := shouldEvictAntigravityAICodeTokenOnUnauthorized(tc.status, rpcErr); got != tc.want {
 					t.Fatalf("shouldEvictAntigravityAICodeTokenOnUnauthorized(%d, %s) = %v, want %v", tc.status, tc.name, got, tc.want)
 				}

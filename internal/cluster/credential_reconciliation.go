@@ -8,7 +8,9 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/watcher/synthesizer"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -53,8 +55,26 @@ func (r *Repository) ListAuthsUnscoped(ctx context.Context, tx *gorm.DB) ([]*cor
 	return auths, nil
 }
 
+// configuredEndpointSource excludes the resolved SDK default from the identity
+// of an implicit endpoint. An explicit URL stays distinct even when it happened
+// to equal a previous default and both keys shared the same source hash.
+func configuredEndpointSource(auth *coreauth.Auth) string {
+	if auth == nil || auth.Attributes["compat_name"] != "" || sdkconfig.DefaultCredentialBaseURL(auth.Provider) == "" ||
+		!strings.HasPrefix(auth.Attributes["source"], "config:") || strings.TrimSpace(auth.Attributes["api_key"]) == "" {
+		return ""
+	}
+	base := strings.TrimSpace(auth.Attributes["base_url"])
+	if config.CredentialUsesDefaultBaseURL(auth.Metadata) {
+		base = ""
+	} else if base == "" {
+		return ""
+	}
+	source, _ := synthesizer.NewStableIDGenerator().Next("configured-endpoint", auth.Attributes["api_key"], base)
+	return source
+}
+
 // ReuseGeneratedProviderCredentialIDs maps generated IDs back to existing provider credentials.
-// Exact current sources are claimed before the legacy Gemini source fallback is considered.
+// Match the configured endpoint before falling back to historical source hashes.
 func ReuseGeneratedProviderCredentialIDs(existing, next []*coreauth.Auth) {
 	existingBySource := make(map[string][]*coreauth.Auth, len(existing))
 	for _, auth := range existing {
@@ -67,6 +87,11 @@ func ReuseGeneratedProviderCredentialIDs(existing, next []*coreauth.Auth) {
 		}
 		key := auth.Provider + "\x00" + source
 		existingBySource[key] = append(existingBySource[key], auth)
+		if endpoint := configuredEndpointSource(auth); endpoint != "" {
+			alias := auth.Provider + "\x00" + endpoint
+			existingBySource[alias] = append(existingBySource[alias], auth)
+			existingBySource[alias+"\x00"+source] = append(existingBySource[alias+"\x00"+source], auth)
+		}
 		if legacySource := synthesizer.LegacyGeminiConfigSource(auth); legacySource == source {
 			currentSource := synthesizer.GeminiConfigSource(auth)
 			if currentSource != "" && currentSource != source {
@@ -110,6 +135,16 @@ func ReuseGeneratedProviderCredentialIDs(existing, next []*coreauth.Auth) {
 		}
 	}
 
+	// First preserve exact matches, including collision suffixes. Only then
+	// reuse an endpoint whose effective URL or collision suffix has changed.
+	for _, auth := range next {
+		if endpoint := configuredEndpointSource(auth); endpoint != "" {
+			claim(auth, endpoint+"\x00"+strings.TrimSpace(auth.Attributes["source"]))
+		}
+	}
+	for _, auth := range next {
+		claim(auth, configuredEndpointSource(auth))
+	}
 	for _, auth := range next {
 		if auth != nil && auth.Attributes != nil {
 			claim(auth, strings.TrimSpace(auth.Attributes["source"]))

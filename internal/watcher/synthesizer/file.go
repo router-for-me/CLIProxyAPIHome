@@ -139,23 +139,11 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte, st
 	if provider == "" || pluginRequired {
 		return nil, nil
 	}
-	if provider == "kimi" || provider == "kimi-ai" || provider == "kimi.ai" || provider == "kimi.com" {
-		if sdkauth.KimiCredentialDomain(provider, nil, metadata) == sdkauth.KimiAIDomain {
-			provider = "kimi-ai"
-		} else {
-			provider = "kimi"
-		}
-	}
-	label := provider
+	provider, label := sdkauth.OAuthFileIdentity(provider, metadata)
 	if provider == "copilot" {
+		// The Home catalog is refreshed independently of uploaded files.
 		delete(metadata, "copilot_catalog")
 		delete(metadata, "supported_endpoints")
-		if username, _ := metadata["username"].(string); username != "" {
-			label = username
-		}
-	}
-	if email, _ := metadata["email"].(string); email != "" {
-		label = email
 	}
 	// Use relative path under authDir as ID to stay consistent with the file-based token store.
 	id := fullPath

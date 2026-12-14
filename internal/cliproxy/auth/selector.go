@@ -44,6 +44,7 @@ const (
 )
 
 type modelCooldownError struct {
+	sdk.CredentialBlockingSummary
 	model           string
 	resetIn         time.Duration
 	provider        string
@@ -69,7 +70,7 @@ func (e *modelCooldownError) ErrorMessage() string {
 	if e.provider != "" {
 		message = fmt.Sprintf("%s via provider %s", message, e.provider)
 	}
-	return message
+	return e.Describe(message)
 }
 
 // RetryAfter returns the earliest credential recovery delay.
@@ -176,6 +177,7 @@ func getAvailableAuths(auths []*Auth, provider, model string, now time.Time, pre
 	}
 
 	availableByPriority := make(map[int][]*Auth)
+	var reasons sdk.CredentialBlockingSummary
 	cooldownCount := 0
 	var earliest time.Time
 	for _, candidate := range auths {
@@ -183,7 +185,7 @@ func getAvailableAuths(auths []*Auth, provider, model string, now time.Time, pre
 			continue
 		}
 		if !prevalidated {
-			if blocked, reason, next := isAuthBlockedForModel(candidate, model, now); blocked {
+			if blocked, reason, next := isAuthBlockedForModel(candidate, model, now, &reasons); blocked {
 				if reason == blockReasonCooldown {
 					cooldownCount++
 					if !next.IsZero() && (earliest.IsZero() || next.Before(earliest)) {
@@ -197,18 +199,8 @@ func getAvailableAuths(auths []*Auth, provider, model string, now time.Time, pre
 		availableByPriority[priority] = append(availableByPriority[priority], candidate)
 	}
 	if len(availableByPriority) == 0 {
-		if cooldownCount == len(auths) && !earliest.IsZero() {
-			providerForError := provider
-			if providerForError == "mixed" {
-				providerForError = ""
-			}
-			resetIn := earliest.Sub(now)
-			if resetIn < 0 {
-				resetIn = 0
-			}
-			return nil, newModelCooldownError(model, providerForError, resetIn)
-		}
-		return nil, &Error{Code: "auth_unavailable", Message: "no auth available"}
+		summary := dispatchAvailabilitySummary{now: now, total: len(auths), cooldownCount: cooldownCount, earliest: earliest, reasons: reasons}
+		return nil, summary.unavailableError(model, provider)
 	}
 
 	bestPriority := 0
@@ -284,15 +276,22 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 }
 
 // isAuthBlockedForModel reports whether auth blocked for model.
-func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, blockReason, time.Time) {
+func isAuthBlockedForModel(auth *Auth, model string, now time.Time, reasons ...*sdk.CredentialBlockingSummary) (bool, blockReason, time.Time) {
 	if auth == nil {
 		return true, blockReasonOther, time.Time{}
 	}
 	if RefreshBlocksDispatch(auth) {
+		if len(reasons) > 0 && reasons[0] != nil && !auth.Disabled && auth.Status != StatusDisabled {
+			reasons[0].Other++
+		}
 		return true, blockReasonOther, auth.NextRetryAfter
 	}
 	base := sdkSchedulingBase(auth)
 	blocked, reason, next := sdk.ProjectedModelAvailability(&base, auth.ModelStates, auth.CredentialCooldowns, sdkModelState, model, now)
+	if blocked && len(reasons) > 0 {
+		// The SDK has already restored the matching model and account cooldowns.
+		reasons[0].RecordCandidate(nil, &base, model, now)
+	}
 	switch reason {
 	case "disabled":
 		return blocked, blockReasonDisabled, next

@@ -1,12 +1,6 @@
 package config
 
-import (
-	"encoding/json"
-	"strings"
-
-	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
-	"gopkg.in/yaml.v3"
-)
+import "github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 
 // VertexCompatKey represents the configuration for Vertex AI-compatible API keys.
 // This supports third-party services that use Vertex AI-style endpoint paths
@@ -106,51 +100,3 @@ func (m VertexCompatModel) GetForceMapping() bool { return m.ForceMapping }
 
 // GetThinking returns configured reasoning capabilities.
 func (m VertexCompatModel) GetThinking() *registry.ThinkingSupport { return m.Thinking }
-
-// SanitizeVertexCompatKeys deduplicates and normalizes Vertex-compatible API key credentials.
-func (cfg *Config) SanitizeVertexCompatKeys() {
-	if cfg == nil {
-		return
-	}
-
-	seen := make(map[string]struct{}, len(cfg.VertexCompatAPIKey))
-	out := cfg.VertexCompatAPIKey[:0]
-	for i := range cfg.VertexCompatAPIKey {
-		entry := cfg.VertexCompatAPIKey[i]
-		entry.APIKey = strings.TrimSpace(entry.APIKey)
-		if entry.APIKey == "" {
-			continue
-		}
-		entry.Prefix = normalizeModelPrefix(entry.Prefix)
-		entry.BaseURL = strings.TrimSpace(entry.BaseURL)
-		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
-		entry.Headers = NormalizeHeaders(entry.Headers)
-		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
-
-		// Sanitize models: remove entries without valid alias
-		sanitizedModels := make([]VertexCompatModel, 0, len(entry.Models))
-		for _, model := range entry.Models {
-			model.Alias = strings.TrimSpace(model.Alias)
-			model.Name = strings.TrimSpace(model.Name)
-			if model.Alias != "" && model.Name != "" {
-				sanitizedModels = append(sanitizedModels, model)
-			}
-		}
-		entry.Models = sanitizedModels
-
-		// Retain distinct model and execution options even for the same endpoint.
-		raw, _ := yaml.Marshal(entry)
-		var options map[string]any
-		_ = yaml.Unmarshal(raw, &options)
-		delete(options, "id")
-		delete(options, "uuid")
-		encoded, _ := json.Marshal(options)
-		uniqueKey := entry.APIKey + "|" + entry.BaseURL + "\x00" + string(encoded)
-		if _, exists := seen[uniqueKey]; exists {
-			continue
-		}
-		seen[uniqueKey] = struct{}{}
-		out = append(out, entry)
-	}
-	cfg.VertexCompatAPIKey = out
-}

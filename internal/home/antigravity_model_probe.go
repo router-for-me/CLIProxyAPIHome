@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/MoeForge/moego/ojson"
 	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
@@ -46,8 +45,6 @@ const (
 	antigravityAICodeTokenMaxResponseBytes               = sdkgrant.AntigravityAICodeGrantMaxBytes
 	antigravityAICodeMaxTokenExpiresInSeconds            = sdkgrant.AntigravityAICodeGrantMaxSeconds
 	antigravityAICodeProbeCacheCapacity                  = 4096
-	maxAntigravityRPCErrorMessageSnippetByte             = 256
-	maxAntigravityRPCErrorStatusSnippetByte              = 64
 )
 
 var (
@@ -127,58 +124,6 @@ func normalizeAntigravityAICodeCatalogMetadata(meta sdk.AntigravityAICodeCatalog
 	}
 }
 
-type antigravityGoogleInBandRPCError struct {
-	Code                   int
-	Status                 string
-	RawStatusField         string
-	HasExplicitStatusField bool
-	Message                string
-	IsScopeInsufficient    bool
-	IsLocationNotEligible  bool
-	DetectedLocation       string
-	HasErrorInfo           bool
-	HasStrictDenial        bool
-	HasUntypedDenial       bool
-	StrictDenialReason     string
-	ErrorInfoReasons       []string
-}
-
-func (e antigravityGoogleInBandRPCError) summary() string {
-	parts := make([]string, 0, 3)
-	if e.Code != 0 {
-		parts = append(parts, fmt.Sprintf("code=%d", e.Code))
-	}
-	status := truncateAntigravityUTF8Bytes(strings.TrimSpace(e.Status), maxAntigravityRPCErrorStatusSnippetByte)
-	if status != "" {
-		parts = append(parts, fmt.Sprintf("status=%s", status))
-	}
-	msg := strings.TrimSpace(e.Message)
-	if msg != "" && !strings.EqualFold(msg, status) {
-		if len(msg) > maxAntigravityRPCErrorMessageSnippetByte {
-			msg = truncateAntigravityUTF8Bytes(msg, maxAntigravityRPCErrorMessageSnippetByte-3) + "..."
-		}
-		parts = append(parts, msg)
-	}
-	if len(parts) == 0 {
-		if e.IsScopeInsufficient {
-			return "reason=ACCESS_TOKEN_SCOPE_INSUFFICIENT"
-		}
-		return "unknown RPC error"
-	}
-	return strings.Join(parts, ", ")
-}
-
-func truncateAntigravityUTF8Bytes(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
-	}
-	end := maxBytes
-	for end > 0 && !utf8.RuneStart(s[end]) {
-		end--
-	}
-	return s[:end]
-}
-
 // newAntigravityProbeHTTPClient builds an isolated proxy-aware HTTP/1.1 no-ALPN
 // no-redirect client backed by an owned *http.Transport. It never mutates
 // http.DefaultTransport and never falls back to Transport: nil.
@@ -231,270 +176,35 @@ func newAntigravityProbeHTTPClient(proxyURL string) (*http.Client, func(), error
 	return client, transport.CloseIdleConnections, nil
 }
 
-// parseAntigravityGoogleRPCError inspects an HTTP response payload for either an object
-// ({"error":{...}}) or array-wrapped ([{"error":{...}}]) Google RPC error envelope.
-func parseAntigravityGoogleRPCError(body []byte) (antigravityGoogleInBandRPCError, bool) {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
-		return antigravityGoogleInBandRPCError{}, false
-	}
-	top := ojson.ParseBytes(trimmed)
-	var out antigravityGoogleInBandRPCError
-	collectAntigravityAICodeErrorInfo(top, &out)
-	var obj ojson.Result
-	switch {
-	case top.IsObject():
-		obj = top
-	case top.IsArray():
-		arr := top.Array()
-		if len(arr) == 0 || !arr[0].IsObject() {
-			return out, out.HasStrictDenial
-		}
-		obj = arr[0]
-	default:
-		return antigravityGoogleInBandRPCError{}, false
-	}
-
-	errNode := obj.Get("error")
-	if !errNode.Exists() || errNode.Type == ojson.Null {
-		if respNode := obj.Get("response"); respNode.Exists() && respNode.IsObject() {
-			errNode = respNode.Get("error")
-		}
-	}
-	if !errNode.IsObject() && out.HasStrictDenial {
-		return out, true
-	}
-	if !errNode.Exists() || errNode.Type == ojson.Null {
-		return antigravityGoogleInBandRPCError{}, false
-	}
-	if errNode.Type == ojson.String {
-		errStr := strings.TrimSpace(errNode.Str)
-		if errStr == "" {
-			return antigravityGoogleInBandRPCError{}, false
-		}
-		if strings.EqualFold(errStr, "invalid_scope") {
-			return antigravityGoogleInBandRPCError{
-				Code:                http.StatusBadRequest,
-				Status:              "INVALID_SCOPE",
-				Message:             errStr,
-				IsScopeInsufficient: true,
-			}, true
-		}
-		return antigravityGoogleInBandRPCError{
-			Status:              truncateAntigravityUTF8Bytes(errStr, maxAntigravityRPCErrorStatusSnippetByte),
-			Message:             errStr,
-			IsScopeInsufficient: strings.Contains(strings.ToUpper(errStr), "ACCESS_TOKEN_SCOPE_INSUFFICIENT"),
-		}, true
-	}
-	if !errNode.IsObject() {
-		return antigravityGoogleInBandRPCError{}, false
-	}
-
-	if parsedCode, okCode := agauth.ParseExactJSONInt64(errNode.Get("code")); okCode && parsedCode >= 0 && parsedCode <= math.MaxInt {
-		out.Code = int(parsedCode)
-	}
-	if statusNode := errNode.Get("status"); statusNode.Exists() && statusNode.Type == ojson.String {
-		out.RawStatusField = strings.Clone(statusNode.Str)
-		out.Status = strings.TrimSpace(statusNode.Str)
-		if out.Status != "" {
-			out.HasExplicitStatusField = true
-		}
-	}
-	out.Message = strings.TrimSpace(errNode.Get("message").String())
-	details := errNode.Get("details")
-	hasDetails := details.Exists() && details.IsArray() && len(details.Array()) > 0
-	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails && !out.HasStrictDenial {
-		return antigravityGoogleInBandRPCError{}, false
-	}
-	if !out.HasStrictDenial && !out.IsScopeInsufficient && !out.HasErrorInfo &&
-		(strings.Contains(strings.ToUpper(out.Message), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
-			strings.Contains(strings.ToUpper(out.Status), "ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
-		out.IsScopeInsufficient = true
-	}
-	return out, true
-}
-
-func collectAntigravityAICodeErrorInfo(root ojson.Result, out *antigravityGoogleInBandRPCError) {
-	const errorInfoType = "type.googleapis.com/google.rpc.ErrorInfo"
-	canonicalSeen := false
-	bestDenial := -1
-	visit := func(obj ojson.Result) {
-		if !obj.IsObject() {
-			return
-		}
-		for _, path := range []string{"error.details", "response.error.details"} {
-			details := obj.Get(path)
-			if !details.IsArray() {
-				continue
-			}
-			for _, detail := range details.Array() {
-				reason := strings.ToUpper(strings.TrimSpace(detail.Get("reason").Str))
-				typ := detail.Get("@type")
-				typed := typ.Type == ojson.String && strings.TrimSpace(typ.Str) == errorInfoType
-				strict := agauth.IsStrictAICodeDenialReason(reason)
-				if !typed && (typ.Exists() || !strict) {
-					continue
-				}
-				canonical := typed && detail.Get("domain").Str == "aicode.googleapis.com"
-				if strict {
-					out.HasStrictDenial = true
-					out.HasUntypedDenial = out.HasUntypedDenial || !typed
-					priority := 2
-					switch reason {
-					case "TOS_VIOLATION":
-						priority = 4
-					case "ACCESS_TOKEN_EXPIRED":
-						priority = 0
-					}
-					if canonical {
-						priority++
-					}
-					if priority > bestDenial {
-						bestDenial = priority
-						out.StrictDenialReason = strings.Clone(reason)
-					}
-				}
-				if !typed {
-					continue
-				}
-				out.HasErrorInfo = true
-				if reason != "" {
-					out.ErrorInfoReasons = append(out.ErrorInfoReasons, strings.Clone(reason))
-				}
-				if canonical && !canonicalSeen {
-					canonicalSeen = true
-					out.IsScopeInsufficient, out.IsLocationNotEligible, out.DetectedLocation = false, false, ""
-				}
-				if canonicalSeen && !canonical {
-					continue
-				}
-				switch reason {
-				case "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "INVALID_SCOPE":
-					out.IsScopeInsufficient = true
-				case "LOCATION_NOT_ELIGIBLE":
-					out.IsLocationNotEligible = true
-					if out.DetectedLocation == "" {
-						out.DetectedLocation = strings.Clone(strings.TrimSpace(detail.Get("metadata.detected_location").Str))
-					}
-				}
-			}
-		}
-	}
-	if root.IsArray() {
-		for _, obj := range root.Array() {
-			visit(obj)
-		}
-	} else {
-		visit(root)
-	}
-	if out.HasStrictDenial {
-		out.IsScopeInsufficient, out.IsLocationNotEligible, out.DetectedLocation = false, false, ""
-	}
-}
-
-func isAntigravityAICodeScopeError(statusCode int, body []byte) bool {
-	if statusCode != 0 && statusCode != http.StatusBadRequest && statusCode != http.StatusForbidden {
-		return false
-	}
-	if rpcErr, hasRPC := parseAntigravityGoogleRPCError(body); hasRPC {
-		if rpcErr.HasStrictDenial {
-			return false
-		}
-		if statusCode == 0 {
-			mappedHTTP := agauth.GoogleRPCStatusCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient)
-			if mappedHTTP != http.StatusBadRequest && mappedHTTP != http.StatusForbidden {
-				return false
-			}
-		}
-		return rpcErr.IsScopeInsufficient
-	}
-	if statusCode == 0 {
-		return false
-	}
-	return strings.Contains(strings.ToUpper(string(body)), "ACCESS_TOKEN_SCOPE_INSUFFICIENT")
-}
-
-func isOnlyAccessTokenExpiredStrictDenial(rpcErr antigravityGoogleInBandRPCError) bool {
-	if !rpcErr.HasStrictDenial || rpcErr.HasUntypedDenial || len(rpcErr.ErrorInfoReasons) == 0 {
-		return false
-	}
-	sawExpired := false
-	for _, reason := range rpcErr.ErrorInfoReasons {
-		if !agauth.IsStrictAICodeDenialReason(reason) {
-			continue
-		}
-		if reason != "ACCESS_TOKEN_EXPIRED" {
-			return false
-		}
-		sawExpired = true
-	}
-	return sawExpired
-}
-
-func classifyAntigravityAICodeProbeStatus(httpStatus int, rpcErr antigravityGoogleInBandRPCError, hasRPC bool, body []byte) antigravityAICodeHTTPStatus {
-	// 1. Strict structured ErrorInfo denials and HTTP 402 ALWAYS take highest precedence
-	// and return an explicit strict-denial status without re-deriving from HTTP status
-	// (so HTTP 429 carrying a hard-billing reason never degrades to transient rate-limit).
-	// Exception matching CPA: HTTP 401 (or in-band UNAUTHENTICATED / 401) whose ONLY
-	// strict ErrorInfo reason is ACCESS_TOKEN_EXPIRED is classified as Unauthorized so
-	// the expired downscoped token is evicted and re-minted instead of permanent denial.
+func classifyAntigravityAICodeProbeStatus(httpStatus int, rpcErr sdkgrant.AntigravityRPCError, hasRPC bool, body []byte) antigravityAICodeHTTPStatus {
 	if httpStatus == http.StatusPaymentRequired || (hasRPC && rpcErr.Code == http.StatusPaymentRequired) {
 		return antigravityAICodeHTTPStatusStrictDenial
 	}
-	if hasRPC && rpcErr.HasStrictDenial {
-		isUnauthorized := httpStatus == http.StatusUnauthorized ||
-			((httpStatus == 0 || httpStatus == http.StatusOK) &&
-				(rpcErr.Code == http.StatusUnauthorized || rpcErr.Code == 16 || strings.EqualFold(rpcErr.Status, "UNAUTHENTICATED")))
-		if isUnauthorized && isOnlyAccessTokenExpiredStrictDenial(rpcErr) {
-			return antigravityAICodeHTTPStatusUnauthorized
-		}
+	status := sdkgrant.ClassifyAntigravityAICodeProbe(httpStatus, rpcErr, hasRPC, body)
+	if hasRPC && rpcErr.HasStrictDenial && status != sdkgrant.AntigravityProbeStatusUnauthorized {
 		return antigravityAICodeHTTPStatusStrictDenial
 	}
-
-	// 2. Pure ACCESS_TOKEN_SCOPE_INSUFFICIENT / OAuth invalid_scope, gated strictly on
-	// effective HTTP 400/403 (wire 400/403, or HTTP 200/0 in-band RPC mapped to 400/403).
-	scopeHTTP := httpStatus
-	if hasRPC && (scopeHTTP == 0 || scopeHTTP == http.StatusOK) {
-		scopeHTTP = agauth.GoogleRPCStatusCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient)
-	}
-	if scopeHTTP == http.StatusBadRequest || scopeHTTP == http.StatusForbidden {
-		if (hasRPC && rpcErr.IsScopeInsufficient) ||
-			(!hasRPC && strings.Contains(strings.ToUpper(string(body)), "ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
-			return antigravityAICodeHTTPStatusScopeInsufficient
+	switch status {
+	case sdkgrant.AntigravityProbeStatusUnauthorized:
+		return antigravityAICodeHTTPStatusUnauthorized
+	case sdkgrant.AntigravityProbeStatusForbidden:
+		return antigravityAICodeHTTPStatusForbidden
+	case sdkgrant.AntigravityProbeStatusRateLimited:
+		return antigravityAICodeHTTPStatusRateLimited
+	case sdkgrant.AntigravityProbeStatusScopeInsufficient:
+		return antigravityAICodeHTTPStatusScopeInsufficient
+	case sdkgrant.AntigravityProbeStatusLocationNotEligible:
+		return antigravityAICodeHTTPStatusLocationNotEligible
+	case sdkgrant.AntigravityProbeStatusBackendPermissionDenied:
+		return antigravityAICodeHTTPStatusBackendPermissionDenied
+	case sdkgrant.AntigravityProbeStatusUnsupported:
+		// Home authorizes protocol fallback only for an unstructured rejection.
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+			return antigravityAICodeHTTPStatusUnsupported
 		}
 	}
-
-	// 3. LOCATION_NOT_ELIGIBLE (HTTP 403 or HTTP 200 in-band gRPC 7 / 403 / PERMISSION_DENIED).
-	isForbiddenForLocation := httpStatus == http.StatusForbidden ||
-		((httpStatus == 0 || httpStatus == http.StatusOK) && (rpcErr.Code == http.StatusForbidden || rpcErr.Code == 7 || strings.EqualFold(rpcErr.Status, "PERMISSION_DENIED")))
-	if isForbiddenForLocation && hasRPC && rpcErr.IsLocationNotEligible {
-		return antigravityAICodeHTTPStatusLocationNotEligible
-	}
-
-	// 4. Strict 06 §19.3 zero-ErrorInfo backend HTTP 403 PERMISSION_DENIED.
-	// Requires actual wire HTTP 403 (never HTTP 200 in-band), an error JSON object
-	// with an explicit exact raw string "status": "PERMISSION_DENIED" field (no
-	// whitespace trimming or case folding, and never string {"error":"PERMISSION_DENIED"}),
-	// zero google.rpc.ErrorInfo details, and no ACCESS_TOKEN_SCOPE_INSUFFICIENT signal.
-	if httpStatus == http.StatusForbidden && hasRPC && !rpcErr.HasErrorInfo &&
-		!rpcErr.IsScopeInsufficient &&
-		rpcErr.HasExplicitStatusField && rpcErr.RawStatusField == "PERMISSION_DENIED" {
-		return antigravityAICodeHTTPStatusBackendPermissionDenied
-	}
-
-	// Match CPA: an unstructured 405 or 501 is evidence of an unsupported endpoint.
-	// A 404 or an RPC error is not sufficient to authorize a protocol fallback.
-	trimmed := bytes.TrimSpace(body)
-	structured := len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
-	if !hasRPC && !structured && (httpStatus == http.StatusMethodNotAllowed || httpStatus == http.StatusNotImplemented) {
-		return antigravityAICodeHTTPStatusUnsupported
-	}
-
-	effectiveHTTP := httpStatus
-	if effectiveHTTP == http.StatusOK {
-		effectiveHTTP = 0
-	}
-	return classifyAntigravityAICodeHTTPStatus(effectiveHTTP, rpcErr.Code, rpcErr.Status, false)
+	return antigravityAICodeHTTPStatusTransientError
 }
 
 func isAntigravityAICodeProbeDenial(status antigravityAICodeHTTPStatus) bool {
@@ -515,7 +225,7 @@ func classifyAntigravityAICodeHTTPStatus(httpStatus, rpcCode int, rpcStatus stri
 	}
 	effectiveHTTP := httpStatus
 	if effectiveHTTP == 0 {
-		effectiveHTTP = agauth.GoogleRPCStatusCode(rpcCode, rpcStatus, isScopeInsufficient)
+		effectiveHTTP = sdkgrant.AntigravityRPCStatusCode(rpcCode, rpcStatus, isScopeInsufficient)
 	}
 	switch effectiveHTTP {
 	case http.StatusUnauthorized:
@@ -529,14 +239,11 @@ func classifyAntigravityAICodeHTTPStatus(httpStatus, rpcCode int, rpcStatus stri
 	}
 }
 
-// Validate one field in isolation. Falling back to another field here would
-// leave invalid values in credentials dispatched to older CPA nodes.
-func normalizeAntigravityQuotaProjectID(raw string) string {
-	return sdk.ResolveAntigravityAICodeQuotaProject(&sdk.Auth{Attributes: map[string]string{"quota_project": raw}})
-}
-
 func (r *Runtime) probeAntigravityModelCapabilityHints(ctx context.Context, auth *coreauth.Auth, baseURLs []string, proxyURL, accessToken, userAgent string) (antigravityModelCapabilityHints, antigravityProbeStatus) {
-	if len(baseURLs) == 0 {
+	req, errReq := (sdkgrant.AntigravityModelProbeRequest{
+		BaseURLs: baseURLs, AccessToken: accessToken, ProjectID: antigravityProjectID(auth), UserAgent: userAgent,
+	}).NewRequest(ctx)
+	if errReq != nil {
 		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError
 	}
 	client, cleanup, errClient := newAntigravityProbeHTTPClient(proxyURL)
@@ -545,15 +252,6 @@ func (r *Runtime) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	}
 	defer cleanup()
 
-	doc := ojson.NewDocString("{}")
-	doc.Set("project", antigravityProjectID(auth))
-	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURLs[0], "/")+antigravityModelsPath, bytes.NewReader(doc.Bytes()))
-	if errReq != nil {
-		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("User-Agent", userAgent)
 	resp, errDo := client.Do(req)
 	if errDo != nil {
 		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError
@@ -563,7 +261,7 @@ func (r *Runtime) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 			log.Errorf("antigravity model fetch: response close error: %v", errClose)
 		}
 	}()
-	if isAntigravityAICodeProbeDenial(classifyAntigravityAICodeProbeStatus(resp.StatusCode, antigravityGoogleInBandRPCError{}, false, nil)) {
+	if isAntigravityAICodeProbeDenial(classifyAntigravityAICodeProbeStatus(resp.StatusCode, sdkgrant.AntigravityRPCError{}, false, nil)) {
 		return antigravityModelCapabilityHints{}, antigravityProbeStatusAuthError
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -574,7 +272,7 @@ func (r *Runtime) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	if errRead != nil || len(data) > maxCatalogBytes {
 		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError
 	}
-	if rpcErr, hasErr := parseAntigravityGoogleRPCError(data); hasErr {
+	if rpcErr, hasErr := sdkgrant.ParseAntigravityRPCError(data); hasErr {
 		if isAntigravityAICodeProbeDenial(classifyAntigravityAICodeProbeStatus(resp.StatusCode, rpcErr, true, data)) {
 			return antigravityModelCapabilityHints{}, antigravityProbeStatusAuthError
 		}
@@ -590,35 +288,21 @@ func (r *Runtime) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 // Keep Home's transport and failure classification. An invalid response must
 // not be confused with a transient license failure or a catalog revocation.
 func doAntigravityAICodeGET(ctx context.Context, probe sdkgrant.AICodeProbeRequest, path string) ([]byte, antigravityAICodeHTTPStatus, error) {
-	resolvedBase := strings.TrimRight(strings.TrimSpace(probe.BaseURL), "/")
-	if resolvedBase == "" {
-		resolvedBase = strings.TrimRight(strings.TrimSpace(antigravityAICodeProdEndpoint), "/")
+	if strings.TrimSpace(probe.BaseURL) == "" {
+		probe.BaseURL = antigravityAICodeProdEndpoint
 	}
-	token := strings.TrimSpace(probe.AccessToken)
-	if token == "" {
-		return nil, antigravityAICodeHTTPStatusUnauthorized, fmt.Errorf("aicode probe %s: missing access token", path)
-	}
-	if ctx == nil {
-		ctx = context.Background()
+	req, errReq := probe.NewRequest(ctx, path, nil)
+	if errReq != nil {
+		if strings.TrimSpace(probe.AccessToken) == "" {
+			return nil, antigravityAICodeHTTPStatusUnauthorized, fmt.Errorf("aicode probe %s: missing access token", path)
+		}
+		return nil, antigravityAICodeHTTPStatusTransientError, fmt.Errorf("aicode probe %s: create request: %w", path, errReq)
 	}
 	client, cleanup, errClient := newAntigravityProbeHTTPClient(probe.ProxyURL)
 	if errClient != nil {
 		return nil, antigravityAICodeHTTPStatusTransientError, fmt.Errorf("aicode probe %s: build client: %w", path, errClient)
 	}
 	defer cleanup()
-
-	targetURL := resolvedBase + path
-	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if errReq != nil {
-		return nil, antigravityAICodeHTTPStatusTransientError, fmt.Errorf("aicode probe %s: create request: %w", path, errReq)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	if ua := strings.TrimSpace(probe.UserAgent); ua != "" {
-		req.Header.Set("User-Agent", ua)
-	}
-	if probe.QuotaProject != "" && !agauth.ShouldOmitUserProjectHeader(probe.AuthMode, targetURL) {
-		req.Header.Set("X-Goog-User-Project", probe.QuotaProject)
-	}
 
 	resp, errDo := client.Do(req)
 	if errDo != nil {
@@ -640,7 +324,7 @@ func doAntigravityAICodeGET(ctx context.Context, probe sdkgrant.AICodeProbeReque
 			}
 			return nil, status, fmt.Errorf("aicode probe %s: read error response failed (HTTP %d)", path, resp.StatusCode)
 		}
-		rpcErr, hasRPC := parseAntigravityGoogleRPCError(errBody)
+		rpcErr, hasRPC := sdkgrant.ParseAntigravityRPCError(errBody)
 		status := classifyAntigravityAICodeProbeStatus(resp.StatusCode, rpcErr, hasRPC, errBody)
 		if status == antigravityAICodeHTTPStatusLocationNotEligible && rpcErr.DetectedLocation != "" {
 			return nil, status, fmt.Errorf("aicode probe %s rejected with LOCATION_NOT_ELIGIBLE (detected_location=%s)", path, rpcErr.DetectedLocation)
@@ -653,12 +337,12 @@ func doAntigravityAICodeGET(ctx context.Context, probe sdkgrant.AICodeProbeReque
 	if errRead != nil || len(data) > maxProbeBytes {
 		return nil, antigravityAICodeHTTPStatusTransientError, fmt.Errorf("aicode probe %s: read response body failed", path)
 	}
-	if rpcErr, hasErr := parseAntigravityGoogleRPCError(data); hasErr {
+	if rpcErr, hasErr := sdkgrant.ParseAntigravityRPCError(data); hasErr {
 		status := classifyAntigravityAICodeProbeStatus(resp.StatusCode, rpcErr, hasErr, data)
 		if status == antigravityAICodeHTTPStatusLocationNotEligible && rpcErr.DetectedLocation != "" {
 			return nil, status, fmt.Errorf("aicode probe %s returned in-band LOCATION_NOT_ELIGIBLE (detected_location=%s)", path, rpcErr.DetectedLocation)
 		}
-		return nil, status, fmt.Errorf("aicode probe %s returned in-band RPC error (%s)", path, rpcErr.summary())
+		return nil, status, fmt.Errorf("aicode probe %s returned in-band RPC error (%s)", path, rpcErr.Summary())
 	}
 	return data, antigravityAICodeHTTPStatusSuccess, nil
 }

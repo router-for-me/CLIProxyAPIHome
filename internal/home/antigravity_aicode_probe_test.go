@@ -296,9 +296,9 @@ func TestAntigravityGoogleInBandRPCErrorParsingAndMapping(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, found := parseAntigravityGoogleRPCError([]byte(tc.body))
+			got, found := sdkgrant.ParseAntigravityRPCError([]byte(tc.body))
 			if found != tc.wantFound {
-				t.Fatalf("parseAntigravityGoogleRPCError() found = %v, want %v", found, tc.wantFound)
+				t.Fatalf("sdkgrant.ParseAntigravityRPCError() found = %v, want %v", found, tc.wantFound)
 			}
 			if !found {
 				return
@@ -306,7 +306,7 @@ func TestAntigravityGoogleInBandRPCErrorParsingAndMapping(t *testing.T) {
 			if got.Code != tc.wantCode || got.Status != tc.wantStatus || got.IsScopeInsufficient != tc.wantScope {
 				t.Fatalf("got %+v, want code=%d status=%q scope=%v", got, tc.wantCode, tc.wantStatus, tc.wantScope)
 			}
-			if mapped := agauth.GoogleRPCStatusCode(got.Code, got.Status, got.IsScopeInsufficient); mapped != tc.wantMappedHTTP {
+			if mapped := sdkgrant.AntigravityRPCStatusCode(got.Code, got.Status, got.IsScopeInsufficient); mapped != tc.wantMappedHTTP {
 				t.Fatalf("mapped HTTP code = %d, want %d", mapped, tc.wantMappedHTTP)
 			}
 		})
@@ -333,13 +333,13 @@ func TestAntigravityAICodeErrorInfoDomainDoesNotEraseDenial(t *testing.T) {
 	)
 	for _, details := range []string{scope + "," + location, location + "," + scope} {
 		body := []byte(`{"error":{"details":[` + details + `]}}`)
-		got, ok := parseAntigravityGoogleRPCError(body)
+		got, ok := sdkgrant.ParseAntigravityRPCError(body)
 		if !ok || got.IsScopeInsufficient || !got.IsLocationNotEligible || got.DetectedLocation != "canonical" {
 			t.Fatalf("canonical location not preferred: %+v", got)
 		}
 	}
 	body := []byte(`[{"error":{"details":[` + location + `]}},{"response":{"error":{"details":[` + tos + `]}}}]`)
-	got, ok := parseAntigravityGoogleRPCError(body)
+	got, ok := sdkgrant.ParseAntigravityRPCError(body)
 	if !ok || !got.HasStrictDenial || got.StrictDenialReason != "TOS_VIOLATION" || got.IsScopeInsufficient || got.IsLocationNotEligible || got.DetectedLocation != "" {
 		t.Fatalf("canonical location masked denial: %+v", got)
 	}
@@ -3075,10 +3075,10 @@ func TestAntigravityNestedQuotaProjectPrefixRejectedIdempotentlyAndMatchesCPA(t 
 		{raw: "\tproj-a\t", want: ""},
 	}
 	for _, tc := range idempotenceInputs {
-		first := normalizeAntigravityQuotaProjectID(tc.raw)
-		second := normalizeAntigravityQuotaProjectID(first)
+		first := sdk.NormalizeAntigravityQuotaProjectID(tc.raw)
+		second := sdk.NormalizeAntigravityQuotaProjectID(first)
 		if first != tc.want {
-			t.Fatalf("normalizeAntigravityQuotaProjectID(%q) = %q, want %q", tc.raw, first, tc.want)
+			t.Fatalf("NormalizeAntigravityQuotaProjectID(%q) = %q, want %q", tc.raw, first, tc.want)
 		}
 		if second != first {
 			t.Fatalf("normalizeAntigravityQuotaProjectID not idempotent for %q: f=%q f(f)=%q", tc.raw, first, second)
@@ -4600,9 +4600,9 @@ func TestAntigravityAICodeFourTierErrorPrecedenceAndFallbacks(t *testing.T) {
 				details = fmt.Sprintf(`[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":%q},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]`, reason)
 			}
 			body := []byte(fmt.Sprintf(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":%s}}`, details))
-			rpcErr, hasRPC := parseAntigravityGoogleRPCError(body)
+			rpcErr, hasRPC := sdkgrant.ParseAntigravityRPCError(body)
 			if !hasRPC || !rpcErr.HasStrictDenial {
-				t.Fatalf("reason=%s locFirst=%v: parseAntigravityGoogleRPCError() = (%+v, %v), want HasStrictDenial=true", reason, locFirst, rpcErr, hasRPC)
+				t.Fatalf("reason=%s locFirst=%v: sdkgrant.ParseAntigravityRPCError() = (%+v, %v), want HasStrictDenial=true", reason, locFirst, rpcErr, hasRPC)
 			}
 			if rpcErr.IsScopeInsufficient || rpcErr.IsLocationNotEligible {
 				t.Fatalf("reason=%s locFirst=%v: strict denial downgraded to scope=%v location=%v", reason, locFirst, rpcErr.IsScopeInsufficient, rpcErr.IsLocationNotEligible)
@@ -4621,7 +4621,7 @@ func TestAntigravityAICodeFourTierErrorPrecedenceAndFallbacks(t *testing.T) {
 
 	// Tier 3 & Tier 4 classification checks.
 	locBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}`)
-	locRPC, okLoc := parseAntigravityGoogleRPCError(locBody)
+	locRPC, okLoc := sdkgrant.ParseAntigravityRPCError(locBody)
 	if !okLoc || !locRPC.IsLocationNotEligible || locRPC.DetectedLocation != "CN" {
 		t.Fatalf("LOCATION_NOT_ELIGIBLE parse = (%+v, %v), want IsLocationNotEligible=true DetectedLocation=CN", locRPC, okLoc)
 	}
@@ -4630,7 +4630,7 @@ func TestAntigravityAICodeFourTierErrorPrecedenceAndFallbacks(t *testing.T) {
 	}
 
 	zeroErrInfoBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied by backend"}}`)
-	zeroRPC, okZero := parseAntigravityGoogleRPCError(zeroErrInfoBody)
+	zeroRPC, okZero := sdkgrant.ParseAntigravityRPCError(zeroErrInfoBody)
 	if !okZero || zeroRPC.HasErrorInfo {
 		t.Fatalf("zero-ErrorInfo parse = (%+v, %v), want ok=true HasErrorInfo=false", zeroRPC, okZero)
 	}
@@ -4644,7 +4644,7 @@ func TestAntigravityAICodeFourTierErrorPrecedenceAndFallbacks(t *testing.T) {
 		`{"error":{"code":403,"message":"denied"}}`,
 		`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UNKNOWN_POLICY_DENIAL"}]}}`,
 	} {
-		rpcErr, hasRPC := parseAntigravityGoogleRPCError([]byte(rejectBody))
+		rpcErr, hasRPC := sdkgrant.ParseAntigravityRPCError([]byte(rejectBody))
 		if got := classifyAntigravityAICodeProbeStatus(http.StatusForbidden, rpcErr, hasRPC, []byte(rejectBody)); got != antigravityAICodeHTTPStatusForbidden {
 			t.Fatalf("rejectBody=%s classified as %v, want Forbidden (NOT BackendPermissionDenied)", rejectBody, got)
 		}
@@ -4883,8 +4883,8 @@ func TestAntigravityFetchConfigFourCatalogGatesAndFetchLicensesRequiredUserTier(
 		{name: "consumer_keeps_non_google_proxy", authMode: "", url: "http://127.0.0.1:12345/v1alpha:fetchConfig", wantOmit: false},
 	} {
 		t.Run("userProjectOmit_"+tc.name, func(t *testing.T) {
-			if got := agauth.ShouldOmitUserProjectHeader(tc.authMode, tc.url); got != tc.wantOmit {
-				t.Fatalf("agauth.ShouldOmitUserProjectHeader(%q, %q) = %v, want %v", tc.authMode, tc.url, got, tc.wantOmit)
+			if got := sdkgrant.ShouldOmitAntigravityUserProjectHeader(tc.authMode, tc.url); got != tc.wantOmit {
+				t.Fatalf("sdkgrant.ShouldOmitAntigravityUserProjectHeader(%q, %q) = %v, want %v", tc.authMode, tc.url, got, tc.wantOmit)
 			}
 		})
 	}
@@ -4995,17 +4995,17 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		rejectOtherCh := make(chan out, 1)
 
 		go func() {
-			tok, _, st, err := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", false, "")
+			tok, _, st, err := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", "", false, "")
 			normalCh <- out{tok: tok, status: st, err: err}
 		}()
 		<-inFlight
 		<-joined // Leader registered on singleflight.
 		go func() {
-			tok, _, st, err := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", true, hashHex("tok-same"))
+			tok, _, st, err := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", "", true, hashHex("tok-same"))
 			rejectSameCh <- out{tok: tok, status: st, err: err}
 		}()
 		go func() {
-			tok, _, st, err := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", true, hashHex("tok-different"))
+			tok, _, st, err := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", "", true, hashHex("tok-different"))
 			rejectOtherCh <- out{tok: tok, status: st, err: err}
 		}()
 		// Deterministically wait for BOTH concurrent waiters to join the same singleflight
@@ -5036,7 +5036,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		// Subsequent independent request MUST re-mint from /token rather than reusing evicted tok-same.
 		antigravityAICodeTokenWaiterJoinedHook.Store(nil)
 		nextToken.Store("tok-fresh-2")
-		tokFresh, _, stFresh, errFresh := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", false, "")
+		tokFresh, _, stFresh, errFresh := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", "", false, "")
 		if errFresh != nil || stFresh != antigravityAICodeHTTPStatusSuccess || tokFresh != "tok-fresh-2" {
 			t.Fatalf("subsequent independent request = (%q, %v, %v), want tok-fresh-2", tokFresh, stFresh, errFresh)
 		}
@@ -5214,7 +5214,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 
 	t.Run("Finding 5: strict 06 §19.3 rejects HTTP 200 in-band PERMISSION_DENIED and allows HTTP 403 non-ErrorInfo detail with reason", func(t *testing.T) {
 		inBandBody := []byte(`{"error":{"code":7,"status":"PERMISSION_DENIED","message":"denied"}}`)
-		rpcInBand, okInBand := parseAntigravityGoogleRPCError(inBandBody)
+		rpcInBand, okInBand := sdkgrant.ParseAntigravityRPCError(inBandBody)
 		if !okInBand {
 			t.Fatal("expected in-band RPC error to parse")
 		}
@@ -5223,7 +5223,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		}
 
 		debugInfoBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.DebugInfo","reason":"backend_acl"}]}}`)
-		rpcDebug, okDebug := parseAntigravityGoogleRPCError(debugInfoBody)
+		rpcDebug, okDebug := sdkgrant.ParseAntigravityRPCError(debugInfoBody)
 		if !okDebug || rpcDebug.HasErrorInfo {
 			t.Fatalf("DebugInfo detail wrongly treated as ErrorInfo: %+v", rpcDebug)
 		}
@@ -5234,8 +5234,8 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		// String {"error":"PERMISSION_DENIED"} lacks an explicit JSON object error.status string field
 		// and MUST NOT trigger clean §19.3 fallback.
 		strErrBody := []byte(`{"error":"PERMISSION_DENIED"}`)
-		rpcStr, okStr := parseAntigravityGoogleRPCError(strErrBody)
-		if !okStr || rpcStr.HasExplicitStatusField {
+		rpcStr, okStr := sdkgrant.ParseAntigravityRPCError(strErrBody)
+		if !okStr || rpcStr.RawStatus != "" {
 			t.Fatalf("string error body parsed as (%+v, %v), want ok=true HasExplicitStatusField=false", rpcStr, okStr)
 		}
 		if got := classifyAntigravityAICodeProbeStatus(http.StatusForbidden, rpcStr, okStr, strErrBody); got == antigravityAICodeHTTPStatusBackendPermissionDenied {
@@ -5243,8 +5243,8 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		}
 
 		nonStrStatusBody := []byte(`{"error":{"code":403,"status":123}}`)
-		rpcNonStr, okNonStr := parseAntigravityGoogleRPCError(nonStrStatusBody)
-		if !okNonStr || rpcNonStr.HasExplicitStatusField {
+		rpcNonStr, okNonStr := sdkgrant.ParseAntigravityRPCError(nonStrStatusBody)
+		if !okNonStr || rpcNonStr.RawStatus != "" {
 			t.Fatalf("non-string status parsed as (%+v, %v), want HasExplicitStatusField=false", rpcNonStr, okNonStr)
 		}
 		if got := classifyAntigravityAICodeProbeStatus(http.StatusForbidden, rpcNonStr, okNonStr, nonStrStatusBody); got == antigravityAICodeHTTPStatusBackendPermissionDenied {
@@ -5255,8 +5255,8 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		// string "PERMISSION_DENIED" with no whitespace trimming and no case folding.
 		for _, rawStatus := range []string{" permission_denied ", "permission_denied", " PERMISSION_DENIED "} {
 			body := []byte(fmt.Sprintf(`{"error":{"code":403,"status":%q,"message":"denied"}}`, rawStatus))
-			rpcErr, okRPC := parseAntigravityGoogleRPCError(body)
-			if !okRPC || rpcErr.RawStatusField != rawStatus {
+			rpcErr, okRPC := sdkgrant.ParseAntigravityRPCError(body)
+			if !okRPC || rpcErr.RawStatus != rawStatus {
 				t.Fatalf("rawStatus=%q parsed as (%+v, %v), want ok=true RawStatusField=%q", rawStatus, rpcErr, okRPC, rawStatus)
 			}
 			if got := classifyAntigravityAICodeProbeStatus(http.StatusForbidden, rpcErr, okRPC, body); got == antigravityAICodeHTTPStatusBackendPermissionDenied {
@@ -5409,20 +5409,20 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 	})
 
 	t.Run("Finding 11: X-Goog-User-Project handles trailing DNS dot and unified authMode precedence", func(t *testing.T) {
-		if !agauth.ShouldOmitUserProjectHeader("", "https://businessaicode.googleapis.com./v1alpha:fetchConfig") {
+		if !sdkgrant.ShouldOmitAntigravityUserProjectHeader("", "https://businessaicode.googleapis.com./v1alpha:fetchConfig") {
 			t.Fatal("consumer mode must omit X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
 		}
-		if agauth.ShouldOmitUserProjectHeader("business_licensed_enterprise", "https://businessaicode.googleapis.com./v1alpha:fetchConfig") {
+		if sdkgrant.ShouldOmitAntigravityUserProjectHeader("business_licensed_enterprise", "https://businessaicode.googleapis.com./v1alpha:fetchConfig") {
 			t.Fatal("enterprise mode must keep X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
 		}
-		if agauth.ShouldOmitUserProjectHeader("", "https://custom-proxy.example.com/v1alpha:fetchConfig") {
+		if sdkgrant.ShouldOmitAntigravityUserProjectHeader("", "https://custom-proxy.example.com/v1alpha:fetchConfig") {
 			t.Fatal("consumer mode must keep X-Goog-User-Project for custom proxy")
 		}
 		auth := &coreauth.Auth{
 			Attributes: map[string]string{"auth_mode": "business_licensed_enterprise"},
 			Metadata:   map[string]any{"auth_mode": "business_agent_platform_paygo"},
 		}
-		if got := extractAntigravityAuthMode(auth); got != "business_licensed_enterprise" {
+		if got := sdk.AntigravityAuthMode(auth.AntigravityCredential()); got != "business_licensed_enterprise" {
 			t.Fatalf("extractAntigravityAuthMode attribute precedence = %q, want business_licensed_enterprise", got)
 		}
 	})
@@ -8918,21 +8918,21 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 func TestAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 	t.Run("HTTP 403 non-scope ErrorInfo with scope message text does not classify as scope-insufficient", func(t *testing.T) {
 		otherBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Request had insufficient scopes: ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"OTHER_REASON"}]}}`)
-		rpcOther, okOther := parseAntigravityGoogleRPCError(otherBody)
+		rpcOther, okOther := sdkgrant.ParseAntigravityRPCError(otherBody)
 		if !okOther || !rpcOther.HasErrorInfo || rpcOther.IsScopeInsufficient {
-			t.Fatalf("parseAntigravityGoogleRPCError(OTHER_REASON) = (%+v, %v), want HasErrorInfo=true IsScopeInsufficient=false", rpcOther, okOther)
+			t.Fatalf("sdkgrant.ParseAntigravityRPCError(OTHER_REASON) = (%+v, %v), want HasErrorInfo=true IsScopeInsufficient=false", rpcOther, okOther)
 		}
-		if isAntigravityAICodeScopeError(http.StatusForbidden, otherBody) {
-			t.Fatal("isAntigravityAICodeScopeError(403, OTHER_REASON + scope message) = true, want false")
+		if sdkgrant.IsAntigravityAICodeScopeError(http.StatusForbidden, otherBody) {
+			t.Fatal("sdkgrant.IsAntigravityAICodeScopeError(403, OTHER_REASON + scope message) = true, want false")
 		}
 		if status := classifyAntigravityAICodeProbeStatus(http.StatusForbidden, rpcOther, okOther, otherBody); status != antigravityAICodeHTTPStatusForbidden {
 			t.Fatalf("classifyAntigravityAICodeProbeStatus(OTHER_REASON + scope message) = %v, want Forbidden", status)
 		}
 
 		locBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}`)
-		rpcLoc, okLoc := parseAntigravityGoogleRPCError(locBody)
+		rpcLoc, okLoc := sdkgrant.ParseAntigravityRPCError(locBody)
 		if !okLoc || !rpcLoc.HasErrorInfo || rpcLoc.IsScopeInsufficient || !rpcLoc.IsLocationNotEligible {
-			t.Fatalf("parseAntigravityGoogleRPCError(LOCATION_NOT_ELIGIBLE) = (%+v, %v), want HasErrorInfo=true IsScopeInsufficient=false IsLocationNotEligible=true", rpcLoc, okLoc)
+			t.Fatalf("sdkgrant.ParseAntigravityRPCError(LOCATION_NOT_ELIGIBLE) = (%+v, %v), want HasErrorInfo=true IsScopeInsufficient=false IsLocationNotEligible=true", rpcLoc, okLoc)
 		}
 		if status := classifyAntigravityAICodeProbeStatus(http.StatusForbidden, rpcLoc, okLoc, locBody); status != antigravityAICodeHTTPStatusLocationNotEligible {
 			t.Fatalf("classifyAntigravityAICodeProbeStatus(LOCATION_NOT_ELIGIBLE + scope message) = %v, want LocationNotEligible", status)
@@ -9171,12 +9171,12 @@ func TestAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				raw := []byte(tc.body)
-				rpcErr, okRPC := parseAntigravityGoogleRPCError(raw)
+				rpcErr, okRPC := sdkgrant.ParseAntigravityRPCError(raw)
 				if !okRPC || rpcErr.HasErrorInfo || rpcErr.IsScopeInsufficient {
-					t.Fatalf("parseAntigravityGoogleRPCError(%s) = (%+v, %v), want ok=true HasErrorInfo=false IsScopeInsufficient=false", tc.name, rpcErr, okRPC)
+					t.Fatalf("sdkgrant.ParseAntigravityRPCError(%s) = (%+v, %v), want ok=true HasErrorInfo=false IsScopeInsufficient=false", tc.name, rpcErr, okRPC)
 				}
-				if isAntigravityAICodeScopeError(http.StatusForbidden, raw) {
-					t.Fatalf("isAntigravityAICodeScopeError(403, %s) = true, want false", tc.name)
+				if sdkgrant.IsAntigravityAICodeScopeError(http.StatusForbidden, raw) {
+					t.Fatalf("sdkgrant.IsAntigravityAICodeScopeError(403, %s) = true, want false", tc.name)
 				}
 				if got := classifyAntigravityAICodeProbeStatus(http.StatusForbidden, rpcErr, okRPC, raw); got != antigravityAICodeHTTPStatusBackendPermissionDenied {
 					t.Fatalf("classifyAntigravityAICodeProbeStatus(403, %s) = %v, want BackendPermissionDenied", tc.name, got)
@@ -9284,9 +9284,9 @@ func TestAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 		for _, tc := range unauthCases {
 			t.Run(tc.name, func(t *testing.T) {
 				raw := []byte(tc.body)
-				rpcErr, okRPC := parseAntigravityGoogleRPCError(raw)
+				rpcErr, okRPC := sdkgrant.ParseAntigravityRPCError(raw)
 				if !okRPC || !rpcErr.HasStrictDenial {
-					t.Fatalf("parseAntigravityGoogleRPCError(%s) = (%+v, %v), want ok=true HasStrictDenial=true", tc.name, rpcErr, okRPC)
+					t.Fatalf("sdkgrant.ParseAntigravityRPCError(%s) = (%+v, %v), want ok=true HasStrictDenial=true", tc.name, rpcErr, okRPC)
 				}
 				if got := classifyAntigravityAICodeProbeStatus(tc.status, rpcErr, okRPC, raw); got != antigravityAICodeHTTPStatusUnauthorized {
 					t.Fatalf("classifyAntigravityAICodeProbeStatus(%s) = %v, want Unauthorized", tc.name, got)
@@ -9343,9 +9343,9 @@ func TestAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 		for _, tc := range strictCases {
 			t.Run(tc.name, func(t *testing.T) {
 				raw := []byte(tc.body)
-				rpcErr, okRPC := parseAntigravityGoogleRPCError(raw)
+				rpcErr, okRPC := sdkgrant.ParseAntigravityRPCError(raw)
 				if !okRPC || !rpcErr.HasStrictDenial {
-					t.Fatalf("parseAntigravityGoogleRPCError(%s) = (%+v, %v), want ok=true HasStrictDenial=true", tc.name, rpcErr, okRPC)
+					t.Fatalf("sdkgrant.ParseAntigravityRPCError(%s) = (%+v, %v), want ok=true HasStrictDenial=true", tc.name, rpcErr, okRPC)
 				}
 				if got := classifyAntigravityAICodeProbeStatus(tc.status, rpcErr, okRPC, raw); got != antigravityAICodeHTTPStatusStrictDenial {
 					t.Fatalf("classifyAntigravityAICodeProbeStatus(%s) = %v, want StrictDenial", tc.name, got)
@@ -9568,7 +9568,7 @@ func TestAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 		for _, tc := range nonScopeCases {
 			t.Run(tc.name, func(t *testing.T) {
 				raw := []byte(tc.body)
-				rpcErr, okRPC := parseAntigravityGoogleRPCError(raw)
+				rpcErr, okRPC := sdkgrant.ParseAntigravityRPCError(raw)
 				if got := classifyAntigravityAICodeProbeStatus(tc.status, rpcErr, okRPC, raw); got != tc.wantStatus {
 					t.Fatalf("classifyAntigravityAICodeProbeStatus(%s) = %v, want %v", tc.name, got, tc.wantStatus)
 				}
@@ -9657,7 +9657,7 @@ func TestAntigravityCrossRepoScopeAlignmentRegressions(t *testing.T) {
 		for _, tc := range scopeCases {
 			t.Run(tc.name, func(t *testing.T) {
 				raw := []byte(tc.body)
-				rpcErr, okRPC := parseAntigravityGoogleRPCError(raw)
+				rpcErr, okRPC := sdkgrant.ParseAntigravityRPCError(raw)
 				if got := classifyAntigravityAICodeProbeStatus(tc.status, rpcErr, okRPC, raw); got != antigravityAICodeHTTPStatusScopeInsufficient {
 					t.Fatalf("classifyAntigravityAICodeProbeStatus(%s) = %v, want ScopeInsufficient", tc.name, got)
 				}

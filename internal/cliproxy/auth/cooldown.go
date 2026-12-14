@@ -340,10 +340,7 @@ func hasDisabledCooldownState(auth *Auth, now time.Time) bool {
 		if state.Status == StatusDisabled {
 			continue
 		}
-		status := statusCodeFromResult(state.LastError)
-		legacyRequestError := status == 0 && !state.Quota.Exceeded
-		quotaOwnsRetry := state.Quota.Exceeded && state.NextRetryAfter.Equal(state.Quota.NextRecoverAt)
-		if !state.NextRetryAfter.IsZero() && !quotaOwnsRetry && (legacyRequestError || isRequestErrorCooldownStatus(status)) {
+		if sdk.LegacyRequestCooldown(sdkError(state.LastError), sdkQuota(state.Quota), state.NextRetryAfter) {
 			return true
 		}
 	}
@@ -359,10 +356,7 @@ func hasDisabledCooldownState(auth *Auth, now time.Time) bool {
 	if RefreshBlocksDispatch(auth) {
 		return false
 	}
-	authStatus := statusCodeFromResult(auth.LastError)
-	legacyRequestError := authStatus == 0 && !auth.Quota.Exceeded
-	quotaOwnsRetry := auth.Quota.Exceeded && auth.NextRetryAfter.Equal(auth.Quota.NextRecoverAt)
-	return !auth.NextRetryAfter.IsZero() && !quotaOwnsRetry && (legacyRequestError || isRequestErrorCooldownStatus(authStatus))
+	return sdk.LegacyRequestCooldown(sdkError(auth.LastError), sdkQuota(auth.Quota), auth.NextRetryAfter)
 }
 
 func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
@@ -420,7 +414,7 @@ func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 	disabledQuota := auth.Quota
 	authStatus := statusCodeFromResult(auth.LastError)
 	preserveAuthState := auth.LastError != nil &&
-		!isRequestErrorCooldownStatus(authStatus) &&
+		!sdk.LegacyRequestCooldownStatus(authStatus) &&
 		!authErrorMirroredByModel(auth)
 	preservedUnavailable := auth.Unavailable
 	preservedRetryAfter := auth.NextRetryAfter
@@ -430,10 +424,7 @@ func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 		if state == nil || state.Status == StatusDisabled || isForceCooldownResultError(state.LastError) {
 			continue
 		}
-		status := statusCodeFromResult(state.LastError)
-		legacyRequestError := status == 0 && !state.Quota.Exceeded
-		quotaOwnsRetry := state.Quota.Exceeded && state.NextRetryAfter.Equal(state.Quota.NextRecoverAt)
-		if state.NextRetryAfter.IsZero() || quotaOwnsRetry || (!legacyRequestError && !isRequestErrorCooldownStatus(status)) {
+		if !sdk.LegacyRequestCooldown(sdkError(state.LastError), sdkQuota(state.Quota), state.NextRetryAfter) {
 			continue
 		}
 		if state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) {
@@ -448,10 +439,8 @@ func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 		changed = true
 	}
 
-	legacyAuthRequestError := authStatus == 0 && !auth.Quota.Exceeded
-	quotaOwnsAuthRetry := auth.Quota.Exceeded && auth.NextRetryAfter.Equal(auth.Quota.NextRecoverAt)
-	clearAuthRetry := !wasDisabled && !preserveRefreshAcquisition && !isForceCooldownResultError(auth.LastError) && len(auth.ModelStates) == 0 && !auth.NextRetryAfter.IsZero() &&
-		!quotaOwnsAuthRetry && (legacyAuthRequestError || isRequestErrorCooldownStatus(authStatus))
+	clearAuthRetry := !wasDisabled && !preserveRefreshAcquisition && len(auth.ModelStates) == 0 &&
+		sdk.LegacyRequestCooldown(sdkError(auth.LastError), sdkQuota(auth.Quota), auth.NextRetryAfter)
 	if clearAuthRetry {
 		if auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now) {
 			auth.Unavailable = true
@@ -492,23 +481,6 @@ func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 	}
 	auth.UpdatedAt = now
 	return true
-}
-
-func isRequestErrorCooldownStatus(status int) bool {
-	switch status {
-	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusPaymentRequired,
-		http.StatusForbidden,
-		http.StatusNotFound,
-		http.StatusUnprocessableEntity,
-		http.StatusRequestTimeout,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout, 520, 521, 522, 523, 524, 525, 526:
-		return true
-	default:
-		return false
-	}
 }
 
 func clearQuotaCooldownState(auth *Auth, models []string, now time.Time, clearCredentialQuota bool) cooldownClearTransition {

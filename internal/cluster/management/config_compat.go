@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 )
@@ -541,7 +542,7 @@ func (h *Handler) GetOAuthExcludedModels(c *gin.Context) {
 		return
 	}
 	defer cancel()
-	c.JSON(http.StatusOK, gin.H{"oauth-excluded-models": appconfig.NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)})
+	c.JSON(http.StatusOK, gin.H{"oauth-excluded-models": sdkconfig.NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)})
 }
 
 // PutOAuthExcludedModels replaces an o auth excluded models.
@@ -568,7 +569,7 @@ func (h *Handler) PutOAuthExcludedModels(c *gin.Context) {
 		return
 	}
 	defer cancel()
-	cfg.OAuthExcludedModels = appconfig.NormalizeOAuthExcludedModels(entries)
+	cfg.OAuthExcludedModels = sdkconfig.NormalizeOAuthExcludedModels(entries)
 	h.persistConfigRootKey(c, ctx, cfg, "oauth-excluded-models")
 }
 
@@ -593,7 +594,7 @@ func (h *Handler) PatchOAuthExcludedModels(c *gin.Context) {
 		return
 	}
 	defer cancel()
-	normalized := appconfig.NormalizeExcludedModels(body.Models)
+	normalized := sdkconfig.NormalizeExcludedModels(body.Models)
 	if len(normalized) == 0 {
 		if cfg.OAuthExcludedModels == nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "provider not found"})

@@ -34,6 +34,7 @@ func (e *SchedulerRejectError) Unwrap() error { return &e.cause }
 
 // Error describes an authentication related failure in a provider agnostic format.
 type Error struct {
+	sdk.CredentialBlockingSummary `json:"-"`
 	// Code is a short machine readable identifier.
 	Code string `json:"code,omitempty"`
 	// Message is a human readable description of the failure.
@@ -65,7 +66,7 @@ func (e *Error) Error() string {
 	if e.Code == "" {
 		return e.Message
 	}
-	return e.Code + ": " + e.Message
+	return e.Code + ": " + e.Describe(e.Message)
 }
 
 // Is preserves sentinel matching for structured unsupported-refresh errors.
