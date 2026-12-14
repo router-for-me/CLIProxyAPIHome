@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -561,6 +562,7 @@ func TestCollectorAntigravityV1AlphaDownscopedTokenAndEndpoints(t *testing.T) {
 		"type":          "antigravity",
 		"access_token":  "legacy-access-token",
 		"refresh_token": "ag-refresh-grant",
+		"quota_project": "projects/default-cli-project",
 		"project_id":    "proj-aicode-1",
 	})
 
@@ -615,6 +617,9 @@ func TestCollectorAntigravityV1AlphaDownscopedTokenAndEndpoints(t *testing.T) {
 			}
 			if r.Header.Get("Authorization") != "Bearer aicode-downscoped-tok" {
 				t.Errorf("fetchLicenses Authorization = %q, want downscoped token", r.Header.Get("Authorization"))
+			}
+			if got := r.Header.Get("X-Goog-User-Project"); got != "proj-aicode-1" {
+				t.Errorf("fetchLicenses X-Goog-User-Project = %q, want proj-aicode-1", got)
 			}
 			_, _ = w.Write([]byte(`{"licenses":[{"userTier":"g1-ultra-tier","tierDisplayName":"Google AI Ultra"}]}`))
 		default:
@@ -1710,6 +1715,9 @@ func TestAntigravityQuotaAutoModeFollowsMendelFlagsAndLicenseGating(t *testing.T
 				_, _ = w.Write([]byte(`{"access_token":"shadow-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 			case "/v1alpha:fetchQuotaStatus":
 				shadowQuotaCalls.Add(1)
+				if got := r.Header.Get("X-Goog-User-Project"); got != "proj-shadow" {
+					t.Errorf("shadow X-Goog-User-Project = %q, want proj-shadow", got)
+				}
 				if shadowReturnScopeErr.Load() {
 					w.WriteHeader(http.StatusOK)
 					_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`))
@@ -1753,7 +1761,7 @@ func TestAntigravityQuotaAutoModeFollowsMendelFlagsAndLicenseGating(t *testing.T
 		auth := &coreauth.Auth{
 			ID:       "ag-dark-launch",
 			Provider: "antigravity",
-			Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-shadow", "project_id": "proj-shadow"},
+			Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-shadow", "quota_project": "outside-of-project", "project_id": "proj-shadow"},
 		}
 		res, failure := collector.probeAntigravity(context.Background(), auth)
 		if failure != nil || len(res.windows) != 2 || res.plan == nil || res.plan.Name != "Pro" {
@@ -1974,68 +1982,6 @@ func TestAntigravityQuotaV1AlphaBusinessParentAndFullEligibilityCheck(t *testing
 		}
 	})
 
-	t.Run("invalid nested quota_project and control chars are rejected", func(t *testing.T) {
-		t.Setenv("USE_AICODE", "")
-		t.Setenv("AICODE_ENDPOINT_URL", "")
-		invalidInputs := []string{
-			"projects/projects/p",
-			"PROJECTS/projects/p",
-			"projects/",
-			"projects/a/b",
-			"a/b",
-			"projects/proj a",
-			"proj\r\n",
-			"\r\nproj",
-			"\tproj\t",
-			"proj\x00id",
-		}
-		for _, raw := range invalidInputs {
-			if got := normalizeAntigravityQuotaProjectID(raw); got != "" {
-				t.Fatalf("normalizeAntigravityQuotaProjectID(%q) = %q, want empty", raw, got)
-			}
-		}
-		if got := normalizeAntigravityQuotaProjectID("  projects/my-proj  "); got != "my-proj" {
-			t.Fatalf("normalizeAntigravityQuotaProjectID(valid) = %q, want my-proj", got)
-		}
-
-		var gotHeader, gotParent string
-		now := time.Date(2026, 12, 1, 10, 5, 0, 0, time.UTC)
-		collector := NewCollector(newCollectorTestRepository(t), Options{
-			Owner:                           "home-a",
-			Now:                             func() time.Time { return now },
-			AntigravityAICodeEndpointMode:   "v1alpha",
-			AntigravityAICodeQuotaStatusURL: "https://businessaicode.googleapis.com/v1alpha:fetchQuotaStatus",
-			AntigravityAICodeLicensesURL:    "https://businessaicode.googleapis.com/v1alpha:fetchLicenses",
-			HTTPClient: func(*coreauth.Auth, time.Duration) (*http.Client, error) {
-				return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-					switch r.URL.Path {
-					case "/token":
-						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"access_token":"tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)), Request: r}, nil
-					case "/v1alpha:fetchQuotaStatus":
-						gotHeader = r.Header.Get("X-Goog-User-Project")
-						gotParent = r.URL.Query().Get("parent")
-						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"groups":[{"buckets":[{"bucketId":"biz-1","window":"5h","remainingFraction":0.5}]}],"overageInfo":{"enabled":false}}`)), Request: r}, nil
-					case "/v1alpha:fetchLicenses":
-						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"licenses":[{"userTier":"g1-pro-tier"}]}`)), Request: r}, nil
-					default:
-						return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("not found")), Request: r}, nil
-					}
-				})}, nil
-			},
-		})
-		_, failure := collector.probeAntigravity(context.Background(), &coreauth.Auth{
-			ID:       "ag-bad-qp",
-			Provider: "antigravity",
-			Metadata: map[string]any{"refresh_token": "rt-bad", "quota_project": "projects/projects/p"},
-		})
-		if failure != nil {
-			t.Fatalf("probeAntigravity(invalid quota_project) failure = %+v", failure)
-		}
-		if gotHeader != "" || gotParent != "" {
-			t.Fatalf("invalid quota_project leaked to header=%q parent=%q, want both empty", gotHeader, gotParent)
-		}
-	})
-
 	t.Run("loadCodeAssist body includes FULL_ELIGIBILITY_CHECK", func(t *testing.T) {
 		want := `{"metadata":{"ideType":"ANTIGRAVITY"},"mode":"FULL_ELIGIBILITY_CHECK"}`
 		if string(antigravityCodeAssistRequestBody) != want {
@@ -2168,6 +2114,9 @@ func TestAntigravityQuotaRejectsInsecureCredentialBaseURL(t *testing.T) {
 		"https://user:pass@aicode.googleapis.com",
 		"https://aicode.googleapis.com?foo=bar",
 		"https://aicode.googleapis.com#frag",
+		"https://aicode.googleapis.com#",
+		"https://aicode.googleapis.com?",
+		"https://evil.example.com,https://businessaicode.googleapis.com",
 		"https://aicode.googleapis.com/v1alpha",
 		"https://aicode.googleapis.com:8443",
 		"https://evil.example.com",
@@ -2176,8 +2125,9 @@ func TestAntigravityQuotaRejectsInsecureCredentialBaseURL(t *testing.T) {
 		"https://aicode.googleapis.com.",
 	}
 	for _, raw := range invalidURLs {
-		if got, ok := validateAntigravityCustomAICodeBaseURL(raw); ok || got != "" {
-			t.Fatalf("validateAntigravityCustomAICodeBaseURL(%q) = (%q, %v), want (\"\", false)", raw, got, ok)
+		auth := &coreauth.Auth{Attributes: map[string]string{"base_url": raw}}
+		if got := antigravityCustomAICodeBaseURL(auth); got != "" {
+			t.Fatalf("invalid quota origin %q resolved to %q", raw, got)
 		}
 	}
 
@@ -2190,8 +2140,9 @@ func TestAntigravityQuotaRejectsInsecureCredentialBaseURL(t *testing.T) {
 		{"https://preprod-aicode.sandbox.googleapis.com:443/", "https://preprod-aicode.sandbox.googleapis.com"},
 	}
 	for _, tc := range validCases {
-		if got, ok := validateAntigravityCustomAICodeBaseURL(tc.raw); !ok || got != tc.want {
-			t.Fatalf("validateAntigravityCustomAICodeBaseURL(%q) = (%q, %v), want (%q, true)", tc.raw, got, ok, tc.want)
+		auth := &coreauth.Auth{Attributes: map[string]string{"base_url": tc.raw}}
+		if got := antigravityCustomAICodeBaseURL(auth); got != tc.want {
+			t.Fatalf("quota origin %q resolved to %q, want %q", tc.raw, got, tc.want)
 		}
 	}
 
@@ -2617,6 +2568,9 @@ func TestAntigravityQuotaAutoModeStandaloneFetchLicensesAndFallback(t *testing.T
 				w.WriteHeader(http.StatusInternalServerError)
 			case "/v1alpha:fetchLicenses":
 				v1AlphaLicensesCalls.Add(1)
+				if got := r.Header.Get("X-Goog-User-Project"); got != "proj-lic-only" {
+					t.Errorf("standalone fetchLicenses X-Goog-User-Project = %q, want proj-lic-only", got)
+				}
 				if got := r.Header.Get("Authorization"); got != "Bearer lic-only-tok" {
 					t.Errorf("fetchLicenses Authorization = %q, want Bearer lic-only-tok", got)
 				}
@@ -2654,7 +2608,7 @@ func TestAntigravityQuotaAutoModeStandaloneFetchLicensesAndFallback(t *testing.T
 		res, failure := collector.probeAntigravity(context.Background(), &coreauth.Auth{
 			ID:       "ag-lic-only",
 			Provider: "antigravity",
-			Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-lic-only", "project_id": "proj-lic-only"},
+			Metadata: map[string]any{"access_token": "legacy-tok", "refresh_token": "rt-lic-only", "quota_project": "projects/agy-sobi-project", "project_id": "proj-lic-only"},
 		})
 		if failure != nil || len(res.windows) != 2 || res.plan == nil || res.plan.Name != "Ultra" {
 			t.Fatalf("standalone fetchLicenses probe = (%+v, %+v), want Ultra plan from v1alpha:fetchLicenses", res, failure)
@@ -2888,9 +2842,9 @@ func TestAntigravityQuotaExactJSONInt64GrammarAndCredits(t *testing.T) {
 	for _, tc := range validCases {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
 			res := ojson.Parse(`{"v":` + tc.jsonExpr + `}`).Get("v")
-			got, ok := parseAntigravityExactJSONInt64(res)
+			got, ok := antigravityauth.ParseExactJSONInt64(res)
 			if !ok || got != tc.want {
-				t.Fatalf("parseAntigravityExactJSONInt64(%s) = (%d, %v), want (%d, true)", tc.jsonExpr, got, ok, tc.want)
+				t.Fatalf("antigravityauth.ParseExactJSONInt64(%s) = (%d, %v), want (%d, true)", tc.jsonExpr, got, ok, tc.want)
 			}
 			body := fmt.Sprintf(`{"quotaSummary":{"groups":[]},"availableCredits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":%s}]}`, tc.jsonExpr)
 			parsed, errParse := parseAntigravityV1AlphaQuotaStatusForEndpoint([]byte(body), now, false)
@@ -2921,8 +2875,8 @@ func TestAntigravityQuotaExactJSONInt64GrammarAndCredits(t *testing.T) {
 	for _, tc := range invalidCases {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {
 			res := ojson.Parse(`{"v":` + tc.jsonExpr + `}`).Get("v")
-			if got, ok := parseAntigravityExactJSONInt64(res); ok {
-				t.Fatalf("parseAntigravityExactJSONInt64(%s) = (%d, true), want (0, false)", tc.jsonExpr, got)
+			if got, ok := antigravityauth.ParseExactJSONInt64(res); ok {
+				t.Fatalf("antigravityauth.ParseExactJSONInt64(%s) = (%d, true), want (0, false)", tc.jsonExpr, got)
 			}
 			body := fmt.Sprintf(`{"quotaSummary":{"groups":[]},"availableCredits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":%s}]}`, tc.jsonExpr)
 			if _, errParse := parseAntigravityV1AlphaQuotaStatusForEndpoint([]byte(body), now, false); errParse == nil {
@@ -3453,76 +3407,131 @@ func TestAntigravityQuotaDarkLaunchShadowConcurrentWaitAndStopRaceSafety(t *test
 	}
 }
 
-func TestResolveAntigravityAICodeQuotaProjectPrecedence(t *testing.T) {
-	// Metadata["project_id"] must take precedence over legacy Metadata["quotaProject"]
-	// so quota collection matches Home's model probe and CPA routing 1:1.
-	authBoth := &coreauth.Auth{
-		ID:       "ag-qp-precedence",
-		Provider: "antigravity",
-		Metadata: map[string]any{
-			"project_id":   "proj-canonical",
-			"quotaProject": "proj-alias",
-		},
-	}
-	if got := resolveAntigravityAICodeQuotaProject(authBoth); got != "proj-canonical" {
-		t.Fatalf("resolveAntigravityAICodeQuotaProject(project_id + quotaProject) = %q, want proj-canonical", got)
-	}
+func TestAntigravityAICodeQuotaProjectRequests(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
 
-	// Canonical Metadata["quota_project"] beats Metadata["project_id"].
-	authMetaQP := &coreauth.Auth{
-		ID:       "ag-qp-meta",
-		Provider: "antigravity",
-		Metadata: map[string]any{
-			"quota_project": "projects/qp-meta",
-			"project_id":    "proj-canonical",
-			"quotaProject":  "proj-alias",
+	var quotaRequest, licenseRequest *http.Request
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var body string
+		switch r.URL.Path {
+		case "/token":
+			body = `{"access_token":"tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`
+		case "/v1alpha:fetchQuotaStatus":
+			quotaRequest = r
+			body = `{"groups":[{"buckets":[{"bucketId":"biz-1","window":"5h","remainingFraction":0.5}]}],"overageInfo":{"enabled":false}}`
+		case "/v1alpha:fetchLicenses":
+			licenseRequest = r
+			body = `{"licenses":[{"userTier":"g1-pro-tier"}]}`
+		default:
+			return nil, fmt.Errorf("unexpected request path: %s", r.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	collector := NewCollector(newCollectorTestRepository(t), Options{
+		AntigravityAICodeEndpointMode:   "v1alpha",
+		AntigravityAICodeQuotaStatusURL: "https://businessaicode.googleapis.com/v1alpha:fetchQuotaStatus",
+		AntigravityAICodeLicensesURL:    "https://businessaicode.googleapis.com/v1alpha:fetchLicenses",
+		HTTPClient: func(*coreauth.Auth, time.Duration) (*http.Client, error) {
+			return client, nil
 		},
-	}
-	if got := resolveAntigravityAICodeQuotaProject(authMetaQP); got != "qp-meta" {
-		t.Fatalf("resolveAntigravityAICodeQuotaProject(quota_project + project_id) = %q, want qp-meta", got)
-	}
+	})
+	t.Cleanup(collector.Stop)
 
-	// Attributes["quota_project"] beats Metadata["quota_project"] and Metadata["project_id"].
-	authAttrQP := &coreauth.Auth{
-		ID:         "ag-qp-attr",
-		Provider:   "antigravity",
-		Attributes: map[string]string{"quota_project": "qp-attr"},
-		Metadata: map[string]any{
-			"quota_project": "qp-meta",
-			"project_id":    "proj-canonical",
-			"quotaProject":  "proj-alias",
-		},
+	for _, tc := range []struct {
+		name, attr, quota, project, alias, want string
+	}{
+		{"attribute first", "qp-attr", "qp-meta", "proj-canonical", "proj-alias", "qp-attr"},
+		{"metadata quota first", "", "  projects/qp-meta  ", "proj-canonical", "proj-alias", "qp-meta"},
+		{"project before alias", "", "", "proj-canonical", "proj-alias", "proj-canonical"},
+		{"legacy alias", "", "", "", "proj-legacy", "proj-legacy"},
+		{"invalid fields before alias", "projects/", "invalid\r\n", "projects/", "proj-alias", "proj-alias"},
+		{"placeholder before project", "", "projects/default-cli-project", "fallback-valid", "", "fallback-valid"},
+		{"placeholders before alias", "OUTSIDE-OF-PROJECT", "projects/agy-sobi-project", "default-cli-project", "proj-alias", "proj-alias"},
+		{"only placeholders", "PROJECTS/AGY-SOBI-PROJECT", "outside-of-project", "projects/default-cli-project", "", ""},
+		{"nested prefix", "", "projects/projects/p", "", "", ""},
+		{"mixed case nested prefix", "", "PROJECTS/projects/p", "", "", ""},
+		{"empty project", "", "projects/", "", "", ""},
+		{"nested path", "", "projects/a/b", "", "", ""},
+		{"bare path", "", "a/b", "", "", ""},
+		{"embedded space", "", "projects/proj a", "", "", ""},
+		{"trailing newline", "", "proj\r\n", "", "", ""},
+		{"leading newline", "", "\r\nproj", "", "", ""},
+		{"tabs", "", "\tproj\t", "", "", ""},
+		{"control character", "", "proj\x00id", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quotaRequest, licenseRequest = nil, nil
+			auth := &coreauth.Auth{
+				ID: "ag-qp", Provider: "antigravity",
+				Attributes: map[string]string{"quota_project": tc.attr, "auth_mode": "business_licensed_enterprise"},
+				Metadata:   map[string]any{"refresh_token": "rt", "quota_project": tc.quota, "project_id": tc.project, "quotaProject": tc.alias},
+			}
+			if _, failure := collector.probeAntigravity(t.Context(), auth); failure != nil {
+				t.Fatalf("probeAntigravity() failed: %+v", failure)
+			}
+			if quotaRequest == nil || licenseRequest == nil {
+				t.Fatal("expected both quota and license requests")
+			}
+			var wantHeader []string
+			wantParent := ""
+			if tc.want != "" {
+				wantHeader = []string{tc.want}
+				wantParent = "projects/" + tc.want
+			}
+			for _, req := range []*http.Request{quotaRequest, licenseRequest} {
+				if got := req.Header.Values("X-Goog-User-Project"); !slices.Equal(got, wantHeader) {
+					t.Errorf("%s X-Goog-User-Project = %q, want %q", req.URL.Path, got, wantHeader)
+				}
+			}
+			query := quotaRequest.URL.Query()
+			if got := query.Get("parent"); got != wantParent || query.Has("parent") != (tc.want != "") {
+				t.Errorf("quota parent = %q, want %q", got, wantParent)
+			}
+		})
 	}
-	if got := resolveAntigravityAICodeQuotaProject(authAttrQP); got != "qp-attr" {
-		t.Fatalf("resolveAntigravityAICodeQuotaProject(attr quota_project) = %q, want qp-attr", got)
-	}
+}
 
-	// Credential with ONLY Metadata["quotaProject"] = "proj-legacy" resolves to "proj-legacy"
-	// identically across Home quota collector, Home model probe, and CPA.
-	authOnlyQuotaProject := &coreauth.Auth{
-		ID:       "ag-qp-only-legacy",
-		Provider: "antigravity",
-		Metadata: map[string]any{
-			"quotaProject": "proj-legacy",
-		},
-	}
-	if got := resolveAntigravityAICodeQuotaProject(authOnlyQuotaProject); got != "proj-legacy" {
-		t.Fatalf("resolveAntigravityAICodeQuotaProject(only quotaProject) = %q, want proj-legacy", got)
-	}
-
-	// Legacy aliases still serve as fallback when canonical keys are absent or invalid.
-	authLegacyFallback := &coreauth.Auth{
-		ID:         "ag-qp-legacy",
-		Provider:   "antigravity",
-		Attributes: map[string]string{"quota_project": "projects/"},
-		Metadata: map[string]any{
-			"quota_project": "invalid\r\n",
-			"project_id":    "projects/",
-			"quotaProject":  "proj-alias",
-		},
-	}
-	if got := resolveAntigravityAICodeQuotaProject(authLegacyFallback); got != "proj-alias" {
-		t.Fatalf("resolveAntigravityAICodeQuotaProject(legacy fallback) = %q, want proj-alias", got)
+func TestAntigravityQuotaEndpointPrecedence(t *testing.T) {
+	const (
+		prod     = "https://aicode.googleapis.com"
+		business = "https://businessaicode.googleapis.com"
+		preprod  = "https://preprod-aicode.sandbox.googleapis.com"
+		override = "https://proxy.example.com/custom/quota"
+	)
+	for _, tc := range []struct {
+		name                    string
+		env                     string
+		attrs                   map[string]string
+		meta                    map[string]any
+		quotaOverride           string
+		preprod                 bool
+		wantQuota, wantLicenses string
+	}{
+		{name: "invalid environment falls back to credential", env: "http://proxy.example.com", attrs: map[string]string{"baseUrl": business}, wantQuota: business, wantLicenses: business},
+		{name: "loopback override wins", env: "http://127.0.0.1:9000/", attrs: map[string]string{"base_url": business}, preprod: true, wantQuota: "http://127.0.0.1:9000", wantLicenses: "http://127.0.0.1:9000"},
+		{name: "environment path rejected", env: "https://proxy.example.com/path", preprod: true, wantQuota: preprod, wantLicenses: preprod},
+		{name: "individual metadata before attribute list", attrs: map[string]string{"base_urls": prod}, meta: map[string]any{"baseUrl": business}, wantQuota: business, wantLicenses: business},
+		{name: "attribute list before metadata list", attrs: map[string]string{"baseUrls": "https://evil.example.com," + business}, meta: map[string]any{"base_urls": []string{preprod}}, wantQuota: business, wantLicenses: business},
+		{name: "explicit quota URL disables preprod", quotaOverride: override, preprod: true, wantLicenses: prod},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AICODE_ENDPOINT_URL", tc.env)
+			collector := &Collector{options: Options{AntigravityAICodeQuotaStatusURL: tc.quotaOverride}}
+			auth := &coreauth.Auth{Attributes: tc.attrs, Metadata: tc.meta}
+			before := maps.Clone(auth.Attributes)
+			quotaURL, licensesURL := collector.resolveAntigravityAICodeEndpoints(auth, tc.preprod)
+			if !maps.Equal(auth.Attributes, before) {
+				t.Error("quota endpoint resolution changed the source credential")
+			}
+			wantQuota := tc.quotaOverride
+			if wantQuota == "" {
+				wantQuota = tc.wantQuota + "/v1alpha:fetchQuotaStatus"
+			}
+			if quotaURL != wantQuota || licensesURL != tc.wantLicenses+"/v1alpha:fetchLicenses" {
+				t.Fatalf("quota URL = %q, licenses URL = %q", quotaURL, licensesURL)
+			}
+		})
 	}
 }
 
@@ -3538,12 +3547,14 @@ func TestAntigravityQuotaCustomAICodeBaseURLCandidateScanAndControlChars(t *test
 		"\u00a0https://businessaicode.googleapis.com",
 		"https://businessaicode.googleapis.com\u00a0",
 	} {
-		if got, ok := validateAntigravityCustomAICodeBaseURL(raw); ok || got != "" {
-			t.Fatalf("validateAntigravityCustomAICodeBaseURL(%q) = (%q, %v), want (\"\", false)", raw, got, ok)
+		auth := &coreauth.Auth{Attributes: map[string]string{"base_url": raw}}
+		if got := antigravityCustomAICodeBaseURL(auth); got != "" {
+			t.Fatalf("invalid quota origin %q resolved to %q", raw, got)
 		}
 	}
-	if got, ok := validateAntigravityCustomAICodeBaseURL("  https://businessaicode.googleapis.com/  "); !ok || got != "https://businessaicode.googleapis.com" {
-		t.Fatalf("validateAntigravityCustomAICodeBaseURL(ascii spaces) = (%q, %v), want (https://businessaicode.googleapis.com, true)", got, ok)
+	spaced := &coreauth.Auth{Metadata: map[string]any{"base_url": "  https://businessaicode.googleapis.com/  "}}
+	if got := antigravityCustomAICodeBaseURL(spaced); got != "https://businessaicode.googleapis.com" {
+		t.Fatalf("quota origin with outer spaces = %q", got)
 	}
 
 	// Invalid Attributes["base_url"] (http://) MUST be skipped so valid Metadata["base_url"] (https://) wins.
@@ -4135,8 +4146,8 @@ func TestCollectorAntigravityLoadCodeAssistTwoPassPaidTierAndUserProjectOmission
 			{name: "consumer_omits_rep", authMode: "", url: "https://us-central1.rep.googleapis.com/v1alpha:fetchQuotaStatus", wantOmit: true},
 			{name: "consumer_keeps_aicode", authMode: "", url: "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus", wantOmit: false},
 		} {
-			if got := shouldOmitAntigravityUserProjectHeader(tc.authMode, tc.url); got != tc.wantOmit {
-				t.Fatalf("%s: shouldOmitAntigravityUserProjectHeader(%q, %q) = %v, want %v", tc.name, tc.authMode, tc.url, got, tc.wantOmit)
+			if got := antigravityauth.ShouldOmitUserProjectHeader(tc.authMode, tc.url); got != tc.wantOmit {
+				t.Fatalf("%s: antigravityauth.ShouldOmitUserProjectHeader(%q, %q) = %v, want %v", tc.name, tc.authMode, tc.url, got, tc.wantOmit)
 			}
 		}
 	})
@@ -4569,10 +4580,10 @@ func TestAntigravityReviewFindingsQuotaRegressions(t *testing.T) {
 	})
 
 	t.Run("trailing DNS dot X-Goog-User-Project", func(t *testing.T) {
-		if !shouldOmitAntigravityUserProjectHeader("", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
+		if !antigravityauth.ShouldOmitUserProjectHeader("", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
 			t.Fatal("consumer must omit X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
 		}
-		if shouldOmitAntigravityUserProjectHeader("business_licensed_enterprise", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
+		if antigravityauth.ShouldOmitUserProjectHeader("business_licensed_enterprise", "https://businessaicode.googleapis.com./v1alpha:fetchQuotaStatus") {
 			t.Fatal("enterprise must keep X-Goog-User-Project for trailing-dot businessaicode.googleapis.com.")
 		}
 	})

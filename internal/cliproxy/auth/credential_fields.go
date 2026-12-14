@@ -82,6 +82,19 @@ func (a *Auth) CredentialFields() grants.CredentialFields {
 	return grants.ReadCredentialFields(a.policyCredential())
 }
 
+// AntigravityUserAgent keeps model discovery and quota collection on the
+// same SDK client identity, including credentials with legacy metadata.
+func (a *Auth) AntigravityUserAgent() string {
+	var configured string
+	if a != nil {
+		configured = strings.TrimSpace(a.Attributes["user_agent"])
+		if configured == "" {
+			configured, _ = a.Metadata["user_agent"].(string)
+		}
+	}
+	return grants.AntigravityRequestUserAgent(configured)
+}
+
 // AntigravityCredential supplies the SDK with the same token fields used by
 // Home's refresh policy, without exposing scheduling state to catalog probes.
 func (a *Auth) AntigravityCredential() *sdk.Auth {

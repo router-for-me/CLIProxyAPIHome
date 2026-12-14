@@ -6,10 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"sort"
@@ -73,21 +72,13 @@ func (c *Collector) probeAntigravity(ctx context.Context, auth *coreauth.Auth) (
 		return probeResult{}, &probeError{code: "TOS_VIOLATION_SKIPPED", message: "Antigravity quota probe skipped due to TOS_VIOLATION.", retryable: false}
 	}
 	projectID := quotaMetadataString(auth.Metadata, "project_id", "projectId", "project")
-	// Match the CPA inference User-Agent; outdated clients receive responses without the Gemini quota group.
-	configuredUserAgent := ""
-	if auth.Attributes != nil {
-		configuredUserAgent = strings.TrimSpace(auth.Attributes["user_agent"])
-	}
-	if configuredUserAgent == "" {
-		configuredUserAgent = quotaMetadataString(auth.Metadata, "user_agent")
-	}
-	userAgent := sdkgrant.AntigravityRequestUserAgent(configuredUserAgent)
+	userAgent := auth.AntigravityUserAgent()
 
 	switch mode := c.antigravityAICodeEndpointMode(); mode {
 	case "v1alpha":
 		flags, loaded := c.lookupAntigravityAICodeFlags(ctx, auth)
 		preprod := loaded && flags[antigravityAICodeFlagUsePreprodEndpoint]
-		result, errV1Alpha, scopeMissing := c.probeAntigravityV1Alpha(ctx, auth, projectID, userAgent, mode, preprod, true)
+		result, errV1Alpha, scopeMissing := c.probeAntigravityV1Alpha(ctx, auth, userAgent, mode, preprod, true)
 		if !scopeMissing {
 			return result, errV1Alpha
 		}
@@ -98,7 +89,7 @@ func (c *Collector) probeAntigravity(ctx context.Context, auth *coreauth.Auth) (
 		darkLaunch := loaded && flags[antigravityAICodeFlagDarkLaunchQuotaStatus]
 		fetchLicensesFlag := loaded && flags[antigravityAICodeFlagUseFetchLicenses]
 		if jetski || preprod {
-			result, errV1Alpha, scopeMissing := c.probeAntigravityV1Alpha(ctx, auth, projectID, userAgent, mode, preprod, fetchLicensesFlag)
+			result, errV1Alpha, scopeMissing := c.probeAntigravityV1Alpha(ctx, auth, userAgent, mode, preprod, fetchLicensesFlag)
 			if !scopeMissing {
 				return result, errV1Alpha
 			}
@@ -266,8 +257,9 @@ func (c *Collector) populateAntigravityAICodeLicensesPlan(ctx context.Context, a
 		"Authorization": []string{"Bearer " + downscopedToken},
 		"User-Agent":    []string{userAgent},
 	}
-	if bareQuotaProject := resolveAntigravityAICodeQuotaProject(auth); bareQuotaProject != "" &&
-		!shouldOmitAntigravityUserProjectHeader(antigravityAuthMode(auth), licensesURL) {
+	authMode := antigravityauth.ResolveAuthMode(auth.Attributes, auth.Metadata)
+	bareQuotaProject := sdk.ResolveAntigravityAICodeQuotaProject(auth.AntigravityCredential())
+	if bareQuotaProject != "" && !antigravityauth.ShouldOmitUserProjectHeader(authMode, licensesURL) {
 		headers.Set("X-Goog-User-Project", bareQuotaProject)
 	}
 	licBody, licStatus, licHeaders, errLic := c.probeHTTPRequestRawHTTP11NoALPNNoRedirect(ctx, auth, http.MethodGet, licensesURL, nil, headers)
@@ -831,214 +823,54 @@ func (c *Collector) lookupAntigravityAICodeFlags(ctx context.Context, auth *core
 	return c.antigravityAICodeFlagsProvider(ctx, auth)
 }
 
-// normalizeAntigravityQuotaProjectID extracts the bare Google Cloud project ID from raw,
-// rejecting any control characters before trimming outer ASCII spaces, stripping at most
-// one leading "projects/" prefix without re-trimming, and rejecting empty values,
-// embedded "/" path separators, whitespace, and control characters so normalization is idempotent.
-func normalizeAntigravityQuotaProjectID(raw string) string {
-	if strings.IndexFunc(raw, unicode.IsControl) >= 0 {
-		return ""
-	}
-	trimmed := strings.Trim(raw, " ")
-	if trimmed == "" {
-		return ""
-	}
-	if len(trimmed) >= len("projects/") && strings.EqualFold(trimmed[:len("projects/")], "projects/") {
-		trimmed = trimmed[len("projects/"):]
-	}
-	if trimmed == "" {
-		return ""
-	}
-	for _, r := range trimmed {
-		if r == '/' || unicode.IsSpace(r) || unicode.IsControl(r) {
-			return ""
+// Legacy quota records contain individual URL fields and list elements. Do
+// not let the SDK split a single value or trim away invalid raw characters.
+func antigravityQuotaBaseURLList(values ...string) string {
+	var candidates []string
+	for _, value := range values {
+		value = strings.Trim(value, " ")
+		if value == "" || strings.ContainsAny(value, ",?#") ||
+			strings.IndexFunc(value, unicode.IsSpace) >= 0 || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			continue
 		}
+		candidates = append(candidates, value)
 	}
-	return trimmed
-}
-
-func resolveAntigravityAICodeQuotaProject(auth *coreauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Attributes != nil {
-		if qp := normalizeAntigravityQuotaProjectID(auth.Attributes["quota_project"]); qp != "" {
-			return qp
-		}
-	}
-	if auth.Metadata != nil {
-		// Match Home model probe and CPA precedence 1:1:
-		// Attributes["quota_project"] -> Metadata["quota_project"] ->
-		// Metadata["project_id"] -> Metadata["quotaProject"] ->
-		// Metadata["projectId"] -> Metadata["project"].
-		for _, key := range []string{"quota_project", "project_id", "quotaProject", "projectId", "project"} {
-			if raw, ok := auth.Metadata[key].(string); ok {
-				if qp := normalizeAntigravityQuotaProjectID(raw); qp != "" {
-					return qp
-				}
-			}
-		}
-	}
-	return ""
-}
-
-func isValidAntigravityAICodeHost(host string) bool {
-	if len(host) == 0 || len(host) > 253 {
-		return false
-	}
-	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
-		return false
-	}
-	if _, errIP := netip.ParseAddr(host); errIP == nil {
-		return false
-	}
-	for _, label := range strings.Split(host, ".") {
-		if len(label) == 0 || len(label) > 63 {
-			return false
-		}
-		if label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for i := 0; i < len(label); i++ {
-			ch := label[i]
-			isLower := ch >= 'a' && ch <= 'z'
-			isDigit := ch >= '0' && ch <= '9'
-			if !isLower && !isDigit && ch != '-' {
-				return false
-			}
-		}
-	}
-	switch host {
-	case "aicode.googleapis.com",
-		"businessaicode.googleapis.com",
-		"preprod-aicode.sandbox.googleapis.com":
-		return true
-	}
-	return strings.HasSuffix(host, "-aicode.sandbox.googleapis.com") ||
-		strings.HasSuffix(host, ".aicode.googleapis.com") ||
-		strings.HasSuffix(host, "-businessaicode.sandbox.googleapis.com") ||
-		strings.HasSuffix(host, ".businessaicode.googleapis.com")
-}
-
-// validateAntigravityCustomAICodeBaseURL validates and reconstructs a credential-supplied
-// AICode base URL, strictly requiring HTTPS on a trusted Google AICode host without
-// userinfo, path, query, fragment, or non-443 port.
-func validateAntigravityCustomAICodeBaseURL(rawURL string) (string, bool) {
-	if strings.IndexFunc(rawURL, unicode.IsControl) >= 0 {
-		return "", false
-	}
-	trimmed := strings.Trim(rawURL, " ")
-	if trimmed == "" || strings.IndexFunc(trimmed, unicode.IsSpace) >= 0 || strings.ContainsAny(trimmed, "?#") {
-		return "", false
-	}
-	trimmed = strings.TrimRight(trimmed, "/")
-	parsed, errParse := url.Parse(trimmed)
-	if errParse != nil || parsed == nil {
-		return "", false
-	}
-	if !strings.EqualFold(parsed.Scheme, "https") {
-		return "", false
-	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.RawFragment != "" {
-		return "", false
-	}
-	if parsed.Path != "" || parsed.RawPath != "" || parsed.Opaque != "" {
-		return "", false
-	}
-	if parsed.Host == "" {
-		return "", false
-	}
-	if strings.Contains(parsed.Host, ":") {
-		splitHost, port, errSplit := net.SplitHostPort(parsed.Host)
-		if errSplit != nil || splitHost == "" || port != "443" {
-			return "", false
-		}
-	}
-	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
-	if !isValidAntigravityAICodeHost(host) {
-		return "", false
-	}
-	return "https://" + host, true
-}
-
-func appendAntigravityRawBaseURLCandidates(dst []string, rawValue any) []string {
-	switch typed := rawValue.(type) {
-	case string:
-		for _, part := range strings.Split(typed, ",") {
-			dst = append(dst, part)
-		}
-	case []string:
-		dst = append(dst, typed...)
-	case []any:
-		for _, item := range typed {
-			if s, ok := item.(string); ok {
-				dst = append(dst, s)
-			}
-		}
-	}
-	return dst
+	return strings.Join(candidates, ",")
 }
 
 func antigravityCustomAICodeBaseURL(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
 	}
-	var candidates []string
-	if auth.Attributes != nil {
-		if raw, ok := auth.Attributes["base_url"]; ok {
-			candidates = append(candidates, raw)
-		}
-	}
-	if auth.Metadata != nil {
-		for _, key := range []string{"base_url", "baseUrl"} {
-			if raw, ok := auth.Metadata[key].(string); ok {
-				candidates = append(candidates, raw)
+	// Keep all SDK attributes. Quota alone accepts legacy metadata origins,
+	// after administrator attributes of the same kind (single URL or list).
+	attrs := make(map[string]string, len(auth.Attributes)+2)
+	maps.Copy(attrs, auth.Attributes)
+	base, _ := auth.Metadata["base_url"].(string)
+	alias, _ := auth.Metadata["baseUrl"].(string)
+	attrs["base_url"] = antigravityQuotaBaseURLList(attrs["base_url"])
+	attrs["baseUrl"] = antigravityQuotaBaseURLList(attrs["baseUrl"], base, alias)
+	attrs["base_urls"] = antigravityQuotaBaseURLList(strings.Split(attrs["base_urls"], ",")...)
+	urls := strings.Split(attrs["baseUrls"], ",")
+	switch raw := auth.Metadata["base_urls"].(type) {
+	case string:
+		urls = append(urls, strings.Split(raw, ",")...)
+	case []string:
+		urls = append(urls, raw...)
+	case []any:
+		for _, item := range raw {
+			if value, ok := item.(string); ok {
+				urls = append(urls, value)
 			}
 		}
 	}
-	if auth.Attributes != nil {
-		if raw, ok := auth.Attributes["base_urls"]; ok && raw != "" {
-			candidates = appendAntigravityRawBaseURLCandidates(candidates, raw)
-		}
-	}
-	if auth.Metadata != nil {
-		if raw, ok := auth.Metadata["base_urls"]; ok && raw != nil {
-			candidates = appendAntigravityRawBaseURLCandidates(candidates, raw)
-		}
-	}
-	for _, candidate := range candidates {
-		if normalized, okValid := validateAntigravityCustomAICodeBaseURL(candidate); okValid {
-			return normalized
-		}
-	}
-	return ""
-}
-
-func antigravityAuthMode(auth *coreauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	return antigravityauth.ResolveAuthMode(auth.Attributes, auth.Metadata)
-}
-
-// shouldOmitAntigravityUserProjectHeader delegates to the shared Hub 2.36.0 rule in internal/auth/antigravity.
-func shouldOmitAntigravityUserProjectHeader(authMode, targetURL string) bool {
-	return antigravityauth.ShouldOmitUserProjectHeader(authMode, targetURL)
+	attrs["baseUrls"] = antigravityQuotaBaseURLList(urls...)
+	endpoint, _ := sdk.ResolveAntigravityCustomAICodeBaseURL(&sdk.Auth{Attributes: attrs})
+	return endpoint
 }
 
 func isBusinessAICodeURL(rawURL string) bool {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return false
-	}
-	if !strings.Contains(trimmed, "://") {
-		trimmed = "https://" + trimmed
-	}
-	parsed, errParse := url.Parse(trimmed)
-	if errParse != nil || parsed == nil {
-		return false
-	}
-	return strings.Contains(antigravityauth.NormalizeHost(parsed.Hostname()), "businessaicode")
+	return strings.Contains(antigravityauth.NormalizeHost(rawURL), "businessaicode")
 }
 
 func antigravityAICodeQuotaStatusRequestURL(rawURL, bareQuotaProject string) string {
@@ -1056,27 +888,27 @@ func antigravityAICodeQuotaStatusRequestURL(rawURL, bareQuotaProject string) str
 }
 
 func (c *Collector) resolveAntigravityAICodeEndpoints(auth *coreauth.Auth, usePreprod bool) (string, string) {
-	envBase := strings.TrimRight(strings.TrimSpace(os.Getenv("AICODE_ENDPOINT_URL")), "/")
-	customAuthBase := antigravityCustomAICodeBaseURL(auth)
-	hasExplicitBase := c.aicodeQuotaStatusURLExplicit || c.aicodeLicensesURLExplicit || envBase != "" || customAuthBase != ""
-
-	defaultBase := antigravityAICodeBaseURL
-	switch {
-	case envBase != "":
-		defaultBase = envBase
-	case customAuthBase != "":
-		defaultBase = customAuthBase
-	case usePreprod && !hasExplicitBase:
-		defaultBase = antigravityAICodePreprodBaseURL
+	quotaStatusURL := strings.TrimSpace(c.options.AntigravityAICodeQuotaStatusURL)
+	licensesURL := strings.TrimSpace(c.options.AntigravityAICodeLicensesURL)
+	if quotaStatusURL != "" && licensesURL != "" {
+		return quotaStatusURL, licensesURL
 	}
 
-	quotaStatusURL := defaultBase + antigravityAICodeQuotaStatusPath
-	if c.aicodeQuotaStatusURLExplicit {
-		quotaStatusURL = strings.TrimSpace(c.options.AntigravityAICodeQuotaStatusURL)
+	base := sdk.NormalizeAntigravityAdminEndpoint(os.Getenv("AICODE_ENDPOINT_URL"))
+	if base == "" {
+		base = antigravityCustomAICodeBaseURL(auth)
 	}
-	licensesURL := defaultBase + antigravityAICodeLicensesPath
-	if c.aicodeLicensesURLExplicit {
-		licensesURL = strings.TrimSpace(c.options.AntigravityAICodeLicensesURL)
+	if base == "" {
+		base = sdkgrant.AntigravityAICodeBaseURL
+		if usePreprod && quotaStatusURL == "" && licensesURL == "" {
+			base = antigravityauth.AICodePreprodBaseURL
+		}
+	}
+	if quotaStatusURL == "" {
+		quotaStatusURL = base + antigravityAICodeQuotaStatusPath
+	}
+	if licensesURL == "" {
+		licensesURL = base + antigravityAICodeLicensesPath
 	}
 	return quotaStatusURL, licensesURL
 }
@@ -1243,179 +1075,6 @@ type antigravityGoogleInBandRPCError struct {
 	isScopeInsufficient    bool
 }
 
-// parseAntigravityExactJSONInt64 parses an exact int64 value from a JSON number or a string
-// strictly matching RFC 8259 JSON number grammar (including exact decimal and scientific
-// notation such as 1.5e2/"1.5e2" and 100.0/"100.0", with no surrounding whitespace,
-// leading plus sign, or leading zeros). Fractional values and values outside
-// [math.MinInt64, math.MaxInt64] return (0, false).
-func parseAntigravityExactJSONInt64(res ojson.Result) (int64, bool) {
-	if !res.Exists() || res.Type == ojson.Null {
-		return 0, false
-	}
-	var raw string
-	switch res.Type {
-	case ojson.Number:
-		raw = strings.TrimSpace(res.Raw)
-	case ojson.String:
-		raw = res.Str
-	default:
-		return 0, false
-	}
-	if !isAntigravityStrictJSONNumber(raw) {
-		return 0, false
-	}
-	if n, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil {
-		return n, true
-	}
-	return parseAntigravityExactDecimalInt64(raw)
-}
-
-// isAntigravityStrictJSONNumber validates s against RFC 8259 JSON number grammar:
-// -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
-func isAntigravityStrictJSONNumber(s string) bool {
-	n := len(s)
-	if n == 0 {
-		return false
-	}
-	i := 0
-	if s[i] == '-' {
-		i++
-		if i == n {
-			return false
-		}
-	}
-	if s[i] == '0' {
-		i++
-	} else if s[i] >= '1' && s[i] <= '9' {
-		i++
-		for i < n && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-	} else {
-		return false
-	}
-	if i < n && s[i] == '.' {
-		i++
-		if i == n || s[i] < '0' || s[i] > '9' {
-			return false
-		}
-		for i < n && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-	}
-	if i < n && (s[i] == 'e' || s[i] == 'E') {
-		i++
-		if i < n && (s[i] == '+' || s[i] == '-') {
-			i++
-		}
-		if i == n || s[i] < '0' || s[i] > '9' {
-			return false
-		}
-		for i < n && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-	}
-	return i == n
-}
-
-func parseAntigravityExactDecimalInt64(raw string) (int64, bool) {
-	if !strings.ContainsAny(raw, ".eE") {
-		return 0, false
-	}
-	s := raw
-	neg := false
-	if strings.HasPrefix(s, "-") {
-		neg = true
-		s = s[1:]
-	} else if strings.HasPrefix(s, "+") {
-		return 0, false
-	}
-	if s == "" {
-		return 0, false
-	}
-
-	mantissa := s
-	var exp int64
-	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
-		mantissa = s[:idx]
-		expPart := s[idx+1:]
-		if expPart == "" {
-			return 0, false
-		}
-		parsedExp, errExp := strconv.ParseInt(expPart, 10, 64)
-		if errExp != nil {
-			return 0, false
-		}
-		exp = parsedExp
-	}
-
-	intPart := mantissa
-	fracPart := ""
-	if dot := strings.IndexByte(mantissa, '.'); dot >= 0 {
-		if strings.IndexByte(mantissa[dot+1:], '.') >= 0 {
-			return 0, false
-		}
-		intPart = mantissa[:dot]
-		fracPart = mantissa[dot+1:]
-		if intPart == "" || fracPart == "" {
-			return 0, false
-		}
-	}
-	if intPart == "" {
-		return 0, false
-	}
-	for i := 0; i < len(intPart); i++ {
-		if intPart[i] < '0' || intPart[i] > '9' {
-			return 0, false
-		}
-	}
-	for i := 0; i < len(fracPart); i++ {
-		if fracPart[i] < '0' || fracPart[i] > '9' {
-			return 0, false
-		}
-	}
-
-	digits := strings.TrimLeft(intPart+fracPart, "0")
-	if digits == "" {
-		return 0, true
-	}
-
-	fracLen := int64(len(fracPart))
-	if exp < math.MinInt64+fracLen {
-		return 0, false
-	}
-	shift := exp - fracLen
-	if shift < 0 {
-		if shift < -int64(len(digits)) {
-			return 0, false
-		}
-		cut := len(digits) + int(shift)
-		for i := cut; i < len(digits); i++ {
-			if digits[i] != '0' {
-				return 0, false
-			}
-		}
-		digits = digits[:cut]
-		if digits == "" {
-			return 0, true
-		}
-	} else if shift > 0 {
-		if shift > 19 || int64(len(digits))+shift > 19 {
-			return 0, false
-		}
-		digits += strings.Repeat("0", int(shift))
-	}
-
-	if neg {
-		digits = "-" + digits
-	}
-	n, errParse := strconv.ParseInt(digits, 10, 64)
-	if errParse != nil {
-		return 0, false
-	}
-	return n, true
-}
-
 // parseAntigravityGoogleRPCError inspects an HTTP response payload for either an object
 // ({"error":{...}} / {"response":{"error":{...}}}) or array-wrapped ([{"error":{...}}])
 // Google RPC error envelope.
@@ -1476,7 +1135,7 @@ func parseAntigravityGoogleRPCError(body []byte) (antigravityGoogleInBandRPCErro
 	}
 
 	var out antigravityGoogleInBandRPCError
-	if parsedCode, okCode := parseAntigravityExactJSONInt64(errNode.Get("code")); okCode && parsedCode >= 0 && parsedCode <= math.MaxInt {
+	if parsedCode, okCode := antigravityauth.ParseExactJSONInt64(errNode.Get("code")); okCode && parsedCode >= 0 && parsedCode <= math.MaxInt {
 		out.code = int(parsedCode)
 	}
 	if statusNode := errNode.Get("status"); statusNode.Exists() && statusNode.Type == ojson.String {
@@ -1539,7 +1198,7 @@ func parseAntigravityGoogleRPCError(body []byte) (antigravityGoogleInBandRPCErro
 					out.detectedLocation = strings.TrimSpace(firstOJSONString(detail.Get("metadata"), "detected_location", "detectedLocation"))
 				}
 			default:
-				if isStrictAntigravityAICodeDenialReason(reason) &&
+				if antigravityauth.IsStrictAICodeDenialReason(reason) &&
 					(out.strictDenialReason == "" || out.strictDenialReason == "ACCESS_TOKEN_EXPIRED") {
 					out.strictDenialReason = reason
 				}
@@ -1560,10 +1219,6 @@ func parseAntigravityGoogleRPCError(body []byte) (antigravityGoogleInBandRPCErro
 	return out, true
 }
 
-func isStrictAntigravityAICodeDenialReason(reason string) bool {
-	return antigravityauth.IsStrictAICodeDenialReason(reason)
-}
-
 // shouldEvictAntigravityAICodeTokenOnUnauthorized reports whether an AICode probe
 // failure should evict the cached downscoped token. It returns true only when the
 // effective status is HTTP 401 and no non-ACCESS_TOKEN_EXPIRED strict denial reason
@@ -1574,7 +1229,7 @@ func shouldEvictAntigravityAICodeTokenOnUnauthorized(statusCode int, rpcErr anti
 	}
 	effectiveStatus := statusCode
 	if effectiveStatus == 0 || effectiveStatus == http.StatusOK {
-		effectiveStatus = mapAntigravityGoogleRPCErrorToHTTPCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
+		effectiveStatus = antigravityauth.GoogleRPCStatusCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
 	}
 	if effectiveStatus != http.StatusUnauthorized {
 		return false
@@ -1583,12 +1238,12 @@ func shouldEvictAntigravityAICodeTokenOnUnauthorized(statusCode int, rpcErr anti
 		return false
 	}
 	for _, reason := range rpcErr.errorInfoReasons {
-		if isStrictAntigravityAICodeDenialReason(reason) && reason != "ACCESS_TOKEN_EXPIRED" {
+		if antigravityauth.IsStrictAICodeDenialReason(reason) && reason != "ACCESS_TOKEN_EXPIRED" {
 			return false
 		}
 	}
 	return rpcErr.strictDenialReason == "" ||
-		!isStrictAntigravityAICodeDenialReason(rpcErr.strictDenialReason) ||
+		!antigravityauth.IsStrictAICodeDenialReason(rpcErr.strictDenialReason) ||
 		rpcErr.strictDenialReason == "ACCESS_TOKEN_EXPIRED"
 }
 
@@ -1598,85 +1253,6 @@ func shouldEvictAntigravityAICodeTokenOnHTTPFailure(statusCode int, body []byte)
 	}
 	rpcErr, _ := parseAntigravityGoogleRPCError(body)
 	return shouldEvictAntigravityAICodeTokenOnUnauthorized(statusCode, rpcErr)
-}
-
-func mapAntigravityGoogleRPCErrorToHTTPCode(rpcCode int, rpcStatus string, isScopeInsufficient bool) int {
-	if rpcCode >= http.StatusBadRequest && rpcCode <= 599 {
-		return rpcCode
-	}
-	switch rpcCode {
-	case 1:
-		return 499
-	case 2:
-		return http.StatusInternalServerError
-	case 3:
-		return http.StatusBadRequest
-	case 4:
-		return http.StatusGatewayTimeout
-	case 5:
-		return http.StatusNotFound
-	case 6:
-		return http.StatusConflict
-	case 7:
-		return http.StatusForbidden
-	case 8:
-		return http.StatusTooManyRequests
-	case 9:
-		return http.StatusBadRequest
-	case 10:
-		return http.StatusConflict
-	case 11:
-		return http.StatusBadRequest
-	case 12:
-		return http.StatusNotImplemented
-	case 13:
-		return http.StatusInternalServerError
-	case 14:
-		return http.StatusServiceUnavailable
-	case 15:
-		return http.StatusInternalServerError
-	case 16:
-		return http.StatusUnauthorized
-	}
-	switch strings.ToUpper(strings.TrimSpace(rpcStatus)) {
-	case "CANCELLED":
-		return 499
-	case "UNKNOWN":
-		return http.StatusInternalServerError
-	case "INVALID_ARGUMENT":
-		return http.StatusBadRequest
-	case "DEADLINE_EXCEEDED":
-		return http.StatusGatewayTimeout
-	case "NOT_FOUND":
-		return http.StatusNotFound
-	case "ALREADY_EXISTS":
-		return http.StatusConflict
-	case "PERMISSION_DENIED":
-		return http.StatusForbidden
-	case "RESOURCE_EXHAUSTED":
-		return http.StatusTooManyRequests
-	case "FAILED_PRECONDITION":
-		return http.StatusBadRequest
-	case "ABORTED":
-		return http.StatusConflict
-	case "OUT_OF_RANGE":
-		return http.StatusBadRequest
-	case "UNIMPLEMENTED":
-		return http.StatusNotImplemented
-	case "INTERNAL":
-		return http.StatusInternalServerError
-	case "UNAVAILABLE":
-		return http.StatusServiceUnavailable
-	case "DATA_LOSS":
-		return http.StatusInternalServerError
-	case "UNAUTHENTICATED":
-		return http.StatusUnauthorized
-	default:
-		if isScopeInsufficient {
-			return http.StatusForbidden
-		}
-		return http.StatusBadGateway
-	}
 }
 
 type antigravityV1AlphaFailureAction int
@@ -1766,7 +1342,7 @@ func isAntigravityStrictStopRPCError(rpcErr antigravityGoogleInBandRPCError, sta
 }
 
 func antigravityRPCProbeError(rpcErr antigravityGoogleInBandRPCError, headers http.Header) *probeError {
-	statusCode := mapAntigravityGoogleRPCErrorToHTTPCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
+	statusCode := antigravityauth.GoogleRPCStatusCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
 	if specific := antigravityHub2360SpecificProbeError(rpcErr, statusCode, headers); specific != nil {
 		return specific
 	}
@@ -1774,7 +1350,7 @@ func antigravityRPCProbeError(rpcErr antigravityGoogleInBandRPCError, headers ht
 }
 
 func classifyAntigravityV1InternalRPCFailure(rpcErr antigravityGoogleInBandRPCError, headers http.Header) (*probeError, bool) {
-	statusCode := mapAntigravityGoogleRPCErrorToHTTPCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
+	statusCode := antigravityauth.GoogleRPCStatusCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
 	strictStop := isAntigravityStrictStopRPCError(rpcErr, statusCode)
 	if specific := antigravityHub2360SpecificProbeError(rpcErr, statusCode, headers); specific != nil {
 		return specific, true
@@ -1797,7 +1373,7 @@ func classifyAntigravityV1InternalProbeFailure(statusCode int, body []byte, head
 	if rpcErr, hasRPC := parseAntigravityGoogleRPCError(body); hasRPC {
 		effectiveStatus := statusCode
 		if effectiveStatus == 0 {
-			effectiveStatus = mapAntigravityGoogleRPCErrorToHTTPCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
+			effectiveStatus = antigravityauth.GoogleRPCStatusCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
 		}
 		strictStop := isAntigravityStrictStopRPCError(rpcErr, effectiveStatus)
 		if specific := antigravityHub2360SpecificProbeError(rpcErr, effectiveStatus, headers); specific != nil {
@@ -1843,7 +1419,7 @@ func isAntigravityAICodeScopeError(statusCode int, body []byte) bool {
 			return false
 		}
 		if statusCode == 0 {
-			mappedHTTP := mapAntigravityGoogleRPCErrorToHTTPCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
+			mappedHTTP := antigravityauth.GoogleRPCStatusCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
 			if mappedHTTP != http.StatusBadRequest && mappedHTTP != http.StatusForbidden {
 				return false
 			}
@@ -1860,7 +1436,7 @@ func isAntigravityAICodeScopeError(statusCode int, body []byte) bool {
 // Per strict 06 §19.3, zero-ErrorInfo PERMISSION_DENIED clean fallback requires an actual wire HTTP 403 status
 // and MUST NOT trigger on HTTP 200 in-band RPC error envelopes.
 func classifyAntigravityV1AlphaRPCFailure(rpcErr antigravityGoogleInBandRPCError, headers http.Header) (antigravityV1AlphaFailureAction, *probeError, string) {
-	statusCode := mapAntigravityGoogleRPCErrorToHTTPCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
+	statusCode := antigravityauth.GoogleRPCStatusCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
 	// Priority 1: HTTP 402 and strict denials (TOS_VIOLATION, billing/policy, etc.) never fall back.
 	if specific := antigravityHub2360SpecificProbeError(rpcErr, statusCode, headers); specific != nil {
 		return antigravityV1AlphaActionError, specific, ""
@@ -1888,7 +1464,7 @@ func classifyAntigravityV1AlphaProbeFailure(statusCode int, body []byte, headers
 	if rpcErr, hasRPC := parseAntigravityGoogleRPCError(body); hasRPC {
 		effectiveStatus := statusCode
 		if effectiveStatus == 0 {
-			effectiveStatus = mapAntigravityGoogleRPCErrorToHTTPCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
+			effectiveStatus = antigravityauth.GoogleRPCStatusCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
 		}
 		// Priority 1: Specific Hub 2.36.0 billing/policy errors and strict denials.
 		if specific := antigravityHub2360SpecificProbeError(rpcErr, effectiveStatus, headers); specific != nil {
@@ -1962,7 +1538,7 @@ func (c *Collector) ensureAntigravityAICodeAccessToken(ctx context.Context, auth
 		return "", failure, false
 	}
 	if rpcErr, hasRPC := parseAntigravityGoogleRPCError(rawBody); hasRPC {
-		mappedHTTP := mapAntigravityGoogleRPCErrorToHTTPCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
+		mappedHTTP := antigravityauth.GoogleRPCStatusCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
 		if (mappedHTTP == http.StatusBadRequest || mappedHTTP == http.StatusForbidden) &&
 			rpcErr.strictDenialReason == "" && rpcErr.isScopeInsufficient {
 			c.markAntigravityAICodeScopeMissing(cacheKey, c.options.Now().UTC())
@@ -1991,8 +1567,7 @@ func (c *Collector) ensureAntigravityAICodeAccessToken(ctx context.Context, auth
 	return token, nil, false
 }
 
-func (c *Collector) probeAntigravityV1Alpha(ctx context.Context, auth *coreauth.Auth, projectID, userAgent, mode string, usePreprod, fetchLicensesFlag bool) (probeResult, *probeError, bool) {
-	_ = projectID
+func (c *Collector) probeAntigravityV1Alpha(ctx context.Context, auth *coreauth.Auth, userAgent, mode string, usePreprod, fetchLicensesFlag bool) (probeResult, *probeError, bool) {
 	downscopedToken, errToken, scopeMissing := c.ensureAntigravityAICodeAccessToken(ctx, auth)
 	if scopeMissing {
 		return probeResult{}, nil, true
@@ -2002,8 +1577,8 @@ func (c *Collector) probeAntigravityV1Alpha(ctx context.Context, auth *coreauth.
 	}
 
 	cacheKey := antigravityAICodeCacheKey(auth)
-	authMode := antigravityAuthMode(auth)
-	bareQuotaProject := resolveAntigravityAICodeQuotaProject(auth)
+	authMode := antigravityauth.ResolveAuthMode(auth.Attributes, auth.Metadata)
+	bareQuotaProject := sdk.ResolveAntigravityAICodeQuotaProject(auth.AntigravityCredential())
 
 	quotaStatusURL, licensesURL := c.resolveAntigravityAICodeEndpoints(auth, usePreprod)
 	targetQuotaURL := antigravityAICodeQuotaStatusRequestURL(quotaStatusURL, bareQuotaProject)
@@ -2013,7 +1588,7 @@ func (c *Collector) probeAntigravityV1Alpha(ctx context.Context, auth *coreauth.
 		"Authorization": []string{"Bearer " + downscopedToken},
 		"User-Agent":    []string{userAgent},
 	}
-	if bareQuotaProject != "" && !shouldOmitAntigravityUserProjectHeader(authMode, targetQuotaURL) {
+	if bareQuotaProject != "" && !antigravityauth.ShouldOmitUserProjectHeader(authMode, targetQuotaURL) {
 		quotaHeaders.Set("X-Goog-User-Project", bareQuotaProject)
 	}
 
@@ -2073,7 +1648,7 @@ func (c *Collector) probeAntigravityV1Alpha(ctx context.Context, auth *coreauth.
 				"Authorization": []string{"Bearer " + downscopedToken},
 				"User-Agent":    []string{userAgent},
 			}
-			if bareQuotaProject != "" && !shouldOmitAntigravityUserProjectHeader(authMode, licensesURL) {
+			if bareQuotaProject != "" && !antigravityauth.ShouldOmitUserProjectHeader(authMode, licensesURL) {
 				licReqHeaders.Set("X-Goog-User-Project", bareQuotaProject)
 			}
 			licBody, licStatus, licHeaders, errLic := c.probeHTTPRequestRawHTTP11NoALPNNoRedirect(ctx, auth, http.MethodGet, licensesURL, nil, licReqHeaders)
@@ -2229,10 +1804,11 @@ func (c *Collector) runAntigravityAICodeQuotaShadowEval(ctx context.Context, aut
 		"Authorization": []string{"Bearer " + downscopedToken},
 		"User-Agent":    []string{userAgent},
 	}
-	bareQuotaProject := resolveAntigravityAICodeQuotaProject(auth)
+	bareQuotaProject := sdk.ResolveAntigravityAICodeQuotaProject(auth.AntigravityCredential())
 	quotaStatusURL, _ := c.resolveAntigravityAICodeEndpoints(auth, false)
 	targetQuotaURL := antigravityAICodeQuotaStatusRequestURL(quotaStatusURL, bareQuotaProject)
-	if bareQuotaProject != "" && !shouldOmitAntigravityUserProjectHeader(antigravityAuthMode(auth), targetQuotaURL) {
+	authMode := antigravityauth.ResolveAuthMode(auth.Attributes, auth.Metadata)
+	if bareQuotaProject != "" && !antigravityauth.ShouldOmitUserProjectHeader(authMode, targetQuotaURL) {
 		headers.Set("X-Goog-User-Project", bareQuotaProject)
 	}
 	rawBody, statusCode, _, errQuota := c.probeHTTPRequestRawHTTP11NoALPNNoRedirectNoTimeout(ctx, auth, http.MethodGet, targetQuotaURL, nil, headers)
@@ -2250,7 +1826,7 @@ func (c *Collector) runAntigravityAICodeQuotaShadowEval(ctx context.Context, aut
 		return
 	}
 	if rpcErr, hasRPC := parseAntigravityGoogleRPCError(rawBody); hasRPC {
-		mappedHTTP := mapAntigravityGoogleRPCErrorToHTTPCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
+		mappedHTTP := antigravityauth.GoogleRPCStatusCode(rpcErr.code, rpcErr.status, rpcErr.isScopeInsufficient)
 		if (mappedHTTP == http.StatusBadRequest || mappedHTTP == http.StatusForbidden) && rpcErr.isScopeInsufficient {
 			c.markAntigravityAICodeScopeMissing(cacheKey, c.options.Now().UTC())
 			log.WithField("credential_id", auth.ID).Debug("quota collector: antigravity dark-launch shadow in-band scope error entered cooldown")
@@ -2336,7 +1912,7 @@ func parseOptionalAntigravityExactJSONInt64(node ojson.Result, keys ...string) (
 		if !res.Exists() || res.Type == ojson.Null {
 			continue
 		}
-		return parseAntigravityExactJSONInt64(res)
+		return antigravityauth.ParseExactJSONInt64(res)
 	}
 	return 0, true
 }
@@ -2585,7 +2161,7 @@ func parseAntigravityV1AlphaOJSONGroups(groupsNode ojson.Result, observedAt time
 					}
 				case "remainingAmount", "remaining_amount":
 					amountPresent = true
-					if amt, okAmt := parseAntigravityExactJSONInt64(val); okAmt && amt >= 0 {
+					if amt, okAmt := antigravityauth.ParseExactJSONInt64(val); okAmt && amt >= 0 {
 						amountVal = amt
 						amountValid = true
 						lastValidArm = "amount"
@@ -2717,55 +2293,43 @@ func parseAntigravityV1AlphaWindows(body []byte, observedAt time.Time) ([]cluste
 }
 
 func parseAntigravityAICodeLicensesPlan(body []byte) (*cluster.QuotaPlan, error) {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
-		return nil, fmt.Errorf("decode antigravity licenses response: invalid JSON")
-	}
-	top := ojson.ParseBytes(trimmed)
-	if !top.IsObject() {
-		return nil, fmt.Errorf("decode antigravity licenses response: top-level value is not an object")
-	}
-	if errNode := top.Get("error"); errNode.Exists() && errNode.Type != ojson.Null {
+	if errNode := ojson.GetBytes(body, "error"); errNode.Exists() && errNode.Type != ojson.Null {
 		return nil, fmt.Errorf("antigravity licenses response contains an error")
 	}
-	licensesNode := top.Get("licenses")
-	if !licensesNode.Exists() || licensesNode.Type == ojson.Null {
-		return nil, fmt.Errorf("%w: missing licenses array", errAntigravityInvalidLicensesUserTier)
+	licenses, ok := sdkgrant.ParseAICodeLicenses(body)
+	if ok {
+		tier := licenses.PrimaryUserTier()
+		for _, license := range licenses.Licenses {
+			if strings.TrimSpace(license.UserTier) == tier {
+				return antigravityQuotaPlanFromTier(tier, license.TierDisplayName), nil
+			}
+		}
+		return antigravityQuotaPlanFromTier(tier, ""), nil
 	}
-	if !licensesNode.IsArray() {
+
+	// Only a missing or unusable tier permits fallback to loadCodeAssist.
+	// Structural errors must preserve the previously collected plan.
+	if !ojson.ValidBytes(body) || !ojson.ParseBytes(body).IsObject() {
+		return nil, fmt.Errorf("decode antigravity licenses response: invalid JSON object")
+	}
+	items := ojson.GetBytes(body, "licenses")
+	if items.Type == ojson.Null || licenses != nil {
+		return nil, errAntigravityInvalidLicensesUserTier
+	}
+	if !items.IsArray() {
 		return nil, fmt.Errorf("antigravity licenses response has non-array licenses field")
 	}
-	for _, lic := range licensesNode.Array() {
-		if !lic.IsObject() {
+	for _, item := range items.Array() {
+		if !item.IsObject() {
 			return nil, fmt.Errorf("antigravity licenses entry is not a JSON object")
 		}
-		tierNode := lic.Get("userTier")
-		if !tierNode.Exists() || tierNode.Type == ojson.Null {
-			tierNode = lic.Get("user_tier")
-		}
-		if !tierNode.Exists() || tierNode.Type == ojson.Null {
-			continue
-		}
-		if tierNode.Type != ojson.String {
-			return nil, fmt.Errorf("%w: non-string userTier", errAntigravityInvalidLicensesUserTier)
-		}
-		userTier := strings.TrimSpace(tierNode.Str)
-		if userTier == "" {
-			continue
-		}
-		displayName := ""
-		dnNode := lic.Get("tierDisplayName")
-		if !dnNode.Exists() || dnNode.Type == ojson.Null {
-			dnNode = lic.Get("tier_display_name")
-		}
-		if dnNode.Type == ojson.String {
-			displayName = strings.TrimSpace(dnNode.Str)
-		}
-		if plan := antigravityQuotaPlanFromTier(userTier, displayName); plan != nil {
-			return plan, nil
+		for _, key := range []string{"userTier", "user_tier"} {
+			if tier := item.Get(key); tier.Type != ojson.Null && tier.Type != ojson.String {
+				return nil, errAntigravityInvalidLicensesUserTier
+			}
 		}
 	}
-	return nil, errAntigravityInvalidLicensesUserTier
+	return nil, fmt.Errorf("decode antigravity licenses response: invalid license fields")
 }
 
 func antigravityQuotaGroupsComplete(windows []cluster.QuotaWindow) bool {

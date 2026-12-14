@@ -17,7 +17,7 @@ func TestAntigravityModelEnumProbeCompatibility(t *testing.T) {
 		t.Error("null web search model ID was accepted")
 	}
 	hints, ok := parseAntigravityModelCapabilityHints([]byte(`{"models":{"id":{"MODEL":"WRONG"},"gemini-2.5-pro":{"model":"MODEL_GOOGLE_GEMINI_2_5_PRO"}}}`))
-	if !ok || hints.modelEnums["id"] != "" || hints.modelEnums["gemini-2.5-pro"] != "MODEL_GOOGLE_GEMINI_2_5_PRO" {
+	if !ok || hints.ModelEnums["id"] != "" || hints.ModelEnums["gemini-2.5-pro"] != "MODEL_GOOGLE_GEMINI_2_5_PRO" {
 		t.Error("model enum parsing did not respect the exact field name")
 	}
 	request := make(chan string, 1)

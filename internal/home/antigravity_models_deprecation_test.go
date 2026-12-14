@@ -37,18 +37,18 @@ func TestParseAntigravityDeprecatedModelReroutesAndPersistenceRoundTrip(t *testi
 	}
 
 	// Verify deprecated reroute resolution (direct, transitive, self-loop, cycle).
-	newID, newEnum, resolved := hints.resolveDeprecatedModel("GEMINI-3.8-FLASH")
+	newID, newEnum, resolved := hints.ResolveDeprecatedModel("GEMINI-3.8-FLASH")
 	if !resolved || newID != "gemini-4-hydrogen-high" || newEnum != "MODEL_PLACEHOLDER_M401" {
 		t.Fatalf("resolveDeprecatedModel(gemini-3.8-flash) = (%q, %q, %v), want (gemini-4-hydrogen-high, MODEL_PLACEHOLDER_M401, true)", newID, newEnum, resolved)
 	}
-	chainID, chainEnum, chainOK := hints.resolveDeprecatedModel("gemini-3.5-flash")
+	chainID, chainEnum, chainOK := hints.ResolveDeprecatedModel("gemini-3.5-flash")
 	if !chainOK || chainID != "gemini-4-hydrogen-high" || chainEnum != "MODEL_PLACEHOLDER_M401" {
 		t.Fatalf("resolveDeprecatedModel(gemini-3.5-flash) = (%q, %q, %v), want (gemini-4-hydrogen-high, MODEL_PLACEHOLDER_M401, true)", chainID, chainEnum, chainOK)
 	}
-	if _, _, okSelf := hints.resolveDeprecatedModel("self-loop"); okSelf {
+	if _, _, okSelf := hints.ResolveDeprecatedModel("self-loop"); okSelf {
 		t.Fatal("self-loop resolved, want false")
 	}
-	if _, _, okCycle := hints.resolveDeprecatedModel("cycle-a"); okCycle {
+	if _, _, okCycle := hints.ResolveDeprecatedModel("cycle-a"); okCycle {
 		t.Fatal("cycle-a resolved, want false")
 	}
 
@@ -67,7 +67,7 @@ func TestParseAntigravityDeprecatedModelReroutesAndPersistenceRoundTrip(t *testi
 	if !okRestore {
 		t.Fatal("parsePersistedAntigravityCapabilityHints() ok = false")
 	}
-	rID, rEnum, rOK := restored.resolveDeprecatedModel("gemini-3.8-flash")
+	rID, rEnum, rOK := restored.ResolveDeprecatedModel("gemini-3.8-flash")
 	if !rOK || rID != "gemini-4-hydrogen-high" || rEnum != "MODEL_PLACEHOLDER_M401" {
 		t.Fatalf("restored resolveDeprecatedModel = (%q, %q, %v), want (gemini-4-hydrogen-high, MODEL_PLACEHOLDER_M401, true)", rID, rEnum, rOK)
 	}
@@ -231,15 +231,28 @@ func TestAntigravityModelEnumPublicationIncludesAuthorizedCatalogCapabilities(t 
 }
 
 func TestAntigravityProbeUsesSDKUserAgent(t *testing.T) {
-	for _, configured := range []string{"", "antigravity/hub/1.23.2 windows/amd64 google-api-nodejs-client/10.3.0"} {
-		auth := &coreauth.Auth{Metadata: map[string]any{"user_agent": configured}}
-		got := resolveAntigravityModelUserAgent(auth)
-		if want := sdkgrant.AntigravityRequestUserAgent(configured); got != want {
-			t.Fatalf("probe User-Agent = %q, SDK = %q", got, want)
-		}
-		if configured == "" && (!strings.HasPrefix(got, "antigravity/hub/") || !strings.Contains(got, "; cl=")) {
-			t.Fatalf("default Hub User-Agent lost its version or changelist: %q", got)
-		}
+	const custom = "antigravity/hub/1.23.2 windows/amd64 google-api-nodejs-client/10.3.0"
+	for _, tc := range []struct {
+		name, attr, meta, want string
+	}{
+		{"default", "", "", ""},
+		{"metadata", "", custom, custom},
+		{"attribute first", " " + custom + " ", "legacy", custom},
+		{"blank attribute", " ", " " + custom + " ", custom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := &coreauth.Auth{
+				Attributes: map[string]string{"user_agent": tc.attr},
+				Metadata:   map[string]any{"user_agent": tc.meta},
+			}
+			got := auth.AntigravityUserAgent()
+			if want := sdkgrant.AntigravityRequestUserAgent(tc.want); got != want {
+				t.Fatalf("probe User-Agent = %q, SDK = %q", got, want)
+			}
+			if tc.want == "" && (!strings.HasPrefix(got, "antigravity/hub/") || !strings.Contains(got, "; cl=")) {
+				t.Fatalf("default Hub User-Agent lost its version or changelist: %q", got)
+			}
+		})
 	}
 }
 
@@ -396,7 +409,61 @@ func TestAntigravityModelDetailsField48AndThinkingLevelMax(t *testing.T) {
 	if got := kvLevels["gemini-4-neon-xhigh"]; got != "xhigh" {
 		t.Fatalf("KV snapshot modelThinkingLevels[gemini-4-neon-xhigh] = %q, want xhigh (raw=%s)", got, adapter.raw)
 	}
-	if got := canonicalizeAntigravityAICodeThinkingLevelEnum(6); got != "XHIGH" {
-		t.Fatalf("canonicalizeAntigravityAICodeThinkingLevelEnum(6) = %q, want XHIGH", got)
+	// Numeric level 6 has a different meaning in the v1alpha schema.
+	alpha, okAlpha := parseAntigravityAICodeConfig([]byte(`{"availableModels":[{"modelId":"m","supportedThinkingLevels":[6]}]}`))
+	if !okAlpha || len(alpha.AvailableModels) != 1 || len(alpha.AvailableModels[0].SupportedThinkingLevels) != 1 || alpha.AvailableModels[0].SupportedThinkingLevels[0] != "XHIGH" {
+		t.Fatal("v1alpha thinking level 6 did not resolve to XHIGH")
+	}
+}
+
+func TestAntigravityCatalogFollowsSDKAndRetainsHomeFilters(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		ok         bool
+	}{
+		{"invalid only", `{"models":{"bad id":{"model":"MODEL_BAD"},"other":false}}`, false},
+		{"explicitly empty", `{"models":{}}`, true},
+		{"disabled only", `{"models":{"ignored":{"enabled":false}}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseAntigravityModelCapabilityHints([]byte(tc.body))
+			if ok != tc.ok || (ok && (got.ModelIDs == nil || len(got.ModelIDs) != 0)) {
+				t.Fatalf("catalog ok=%v ids=%v", ok, got.ModelIDs)
+			}
+		})
+	}
+	body := []byte(`{
+        "models":{
+            "gemini-active":{"model":"MODEL_ACTIVE","thinkingLevel":100,"supports_adaptive_thinking":true,"supports_thought_circulation":true,"supports_deferred_tool_loading":true},
+            "gemini-disabled":{"is_enabled":false,"model":"MODEL_DISABLED"},
+            "gemini-private":{"visibility":false,"model":"MODEL_PRIVATE"},
+            "bad id":{"model":"MODEL_BAD","supportsAdaptiveThinking":true},
+            "malformed":42
+        },
+        "deprecatedModelIds":{"old":{"newModelId":"gemini-disabled"}},
+        "tieredModelIds":{"flash":["gemini-disabled","bad id","gemini-active"]},
+        "webSearchModelIds":["gemini-disabled","gemini-active"]
+    }`)
+	got, ok := parseAntigravityModelCapabilityHints(body)
+	if !ok || len(got.ModelIDs) != 1 || got.ModelThinkingLevels["gemini-active"] != "xhigh" ||
+		len(got.DeprecatedModelReroutes) != 0 || len(got.WebSearchModelIDs) != 1 {
+		t.Fatalf("unexpected models=%v levels=%v aliases=%v search=%v", got.ModelIDs, got.ModelThinkingLevels, got.DeprecatedModelReroutes, got.WebSearchModelIDs)
+	}
+	for _, set := range []map[string]struct{}{got.ModelIDs, got.AdaptiveThinkingModelIDs, got.ThoughtCirculationModelIDs, got.DeferredToolLoadingModelIDs} {
+		if _, has := set["gemini-active"]; !has || len(set) != 1 {
+			t.Errorf("wrong capability set: %v", set)
+		}
+	}
+	persisted := buildPersistedAntigravityCapabilityHintsValue("project", "endpoint", got)
+	fromSDK, okSDK := sdkgrant.ParsePersistedAntigravityCapabilityHints(map[string]any{antigravityPersistedHintsMetaKey: persisted}, "project", "endpoint")
+	if !okSDK || fromSDK.TieredModelIDs == nil || len(fromSDK.TieredModelIDs.Flash) != 1 || fromSDK.TieredModelIDs.Flash[0] != "gemini-active" || fromSDK.ModelThinkingLevels["gemini-active"] != "xhigh" {
+		t.Fatalf("SDK could not restore the Home catalog: tiers=%v levels=%v", fromSDK.TieredModelIDs, fromSDK.ModelThinkingLevels)
+	}
+	persisted["modelThinkingLevels"] = map[string]any{"gemini-active": float64(100)}
+	persisted["aicode_kv_version"] = int64(9)
+	persisted["aicode_user_tier_endpoint"] = "https://aicode.googleapis.com"
+	restored, okRestore := parsePersistedAntigravityCapabilityHints(map[string]any{antigravityPersistedHintsMetaKey: persisted}, "project", "endpoint")
+	if !okRestore || restored.ModelThinkingLevels["gemini-active"] != "xhigh" || restored.AICodeUserTierEndpoint != "" || restored.aicodeKVVersion != 0 {
+		t.Fatal("legacy levels or orphaned AICode metadata were restored incorrectly")
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	antigravityauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
@@ -52,17 +53,15 @@ const (
 	metaAPIVersionHeader                       = "x-api-version"
 	metaAPIVersionValue                        = "1.0.0"
 	metaMuseUserAgent                          = "muse-code/1.0.2"
-	antigravityCodeAssistURL                   = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
-	antigravityOAuthTokenURL                   = "https://oauth2.googleapis.com/token"
-	antigravityAICodeScope                     = "https://www.googleapis.com/auth/aicode"
-	antigravityAICodeBaseURL                   = "https://aicode.googleapis.com"
-	antigravityAICodePreprodBaseURL            = "https://preprod-aicode.sandbox.googleapis.com"
-	antigravityAICodeQuotaStatusPath           = "/v1alpha:fetchQuotaStatus"
-	antigravityAICodeLicensesPath              = "/v1alpha:fetchLicenses"
-	antigravityAICodeFlagUseJetskiEndpoint     = "use-aicode-jetski-endpoint"
-	antigravityAICodeFlagUsePreprodEndpoint    = "use-aicode-preprod-endpoint"
-	antigravityAICodeFlagUseFetchLicenses      = "use-aicode-fetch-licenses"
-	antigravityAICodeFlagDarkLaunchQuotaStatus = "dark-launch-aicode-quota-status"
+	antigravityCodeAssistURL                   = sdkgrant.AntigravityModelBaseURLDaily + "/v1internal:loadCodeAssist"
+	antigravityOAuthTokenURL                   = antigravityauth.OAuthTokenURL
+	antigravityAICodeScope                     = antigravityauth.AICodeScope
+	antigravityAICodeQuotaStatusPath           = sdkgrant.AntigravityAICodeFetchQuotaStatusPath
+	antigravityAICodeLicensesPath              = sdkgrant.AntigravityAICodeFetchLicensesPath
+	antigravityAICodeFlagUseJetskiEndpoint     = sdk.AntigravityAICodeFlagUseJetskiEndpoint
+	antigravityAICodeFlagUsePreprodEndpoint    = sdk.AntigravityAICodeFlagUsePreprodEndpoint
+	antigravityAICodeFlagUseFetchLicenses      = sdk.AntigravityAICodeFlagUseFetchLicenses
+	antigravityAICodeFlagDarkLaunchQuotaStatus = sdk.AntigravityAICodeFlagDarkLaunchQuotaStatus
 	antigravityAICodeTokenSafetyWindow         = 5 * time.Minute
 	antigravityAICodeScopeCooldownPeriod       = antigravityauth.AICodeScopeCooldown
 	antigravityAICodeCacheCapacity             = 1024
@@ -70,7 +69,7 @@ const (
 )
 
 var defaultAntigravityURLs = []string{
-	"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+	sdkgrant.AntigravityModelBaseURLDaily + "/v1internal:retrieveUserQuotaSummary",
 	"https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
 	"https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
 }
@@ -119,8 +118,6 @@ type Collector struct {
 	repo                           *cluster.Repository
 	options                        Options
 	antigravityAICodeFlagsProvider func(context.Context, *coreauth.Auth) (map[string]bool, bool)
-	aicodeQuotaStatusURLExplicit   bool
-	aicodeLicensesURLExplicit      bool
 	globalSem                      chan struct{}
 	providerSemMu                  sync.Mutex
 	providerSem                    map[string]chan struct{}
@@ -201,18 +198,6 @@ func NewCollector(repo *cluster.Repository, options Options) *Collector {
 	if strings.TrimSpace(options.AntigravityOAuthTokenURL) == "" {
 		options.AntigravityOAuthTokenURL = antigravityOAuthTokenURL
 	}
-	hasExplicitAICodeQuotaStatusURL := strings.TrimSpace(options.AntigravityAICodeQuotaStatusURL) != ""
-	hasExplicitAICodeLicensesURL := strings.TrimSpace(options.AntigravityAICodeLicensesURL) != ""
-	aicodeBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("AICODE_ENDPOINT_URL")), "/")
-	if aicodeBaseURL == "" {
-		aicodeBaseURL = antigravityAICodeBaseURL
-	}
-	if !hasExplicitAICodeQuotaStatusURL {
-		options.AntigravityAICodeQuotaStatusURL = aicodeBaseURL + antigravityAICodeQuotaStatusPath
-	}
-	if !hasExplicitAICodeLicensesURL {
-		options.AntigravityAICodeLicensesURL = aicodeBaseURL + antigravityAICodeLicensesPath
-	}
 	if options.Now == nil {
 		options.Now = func() time.Time { return time.Now().UTC() }
 	}
@@ -230,8 +215,6 @@ func NewCollector(repo *cluster.Repository, options Options) *Collector {
 		repo:                           repo,
 		options:                        options,
 		antigravityAICodeFlagsProvider: options.AntigravityAICodeFlagsProvider,
-		aicodeQuotaStatusURLExplicit:   hasExplicitAICodeQuotaStatusURL,
-		aicodeLicensesURLExplicit:      hasExplicitAICodeLicensesURL,
 		providerSem:                    make(map[string]chan struct{}),
 		onDemandJobs:                   make(map[string]struct{}),
 		aicodeTokenCache:               make(map[string]antigravityAICodeTokenEntry),

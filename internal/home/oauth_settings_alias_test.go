@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdkpluginhost "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginhost"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -118,7 +119,7 @@ func TestOAuthSettingsDiscoveredAliasIdentity(t *testing.T) {
 	cfg.ForceModelPrefix = true
 	runtime := &Runtime{cfg: cfg}
 	auth := &coreauth.Auth{ID: "oauth-discovered-alias-context", Provider: "antigravity", Prefix: "team"}
-	hints := antigravityModelCapabilityHints{ModelIDs: map[string]struct{}{normalizeAntigravityFetchedModelID(upstream): {}}}
+	hints := antigravityModelCapabilityHints{AntigravityModelCapabilityHints: sdkgrant.AntigravityModelCapabilityHints{ModelIDs: map[string]struct{}{sdkgrant.NormalizeAntigravityModelID(upstream): {}}}}
 	models, candidates := runtime.antigravityModelsAndCandidatesForHintsWithConfig(auth, hints, cfg)
 	runtime.registerResolvedModelsForAuth(auth, "antigravity", models, candidates)
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })

@@ -103,7 +103,7 @@ func TestHomeAntigravityAuthKindAndRefreshTokenRespectEffectiveAPIKey(t *testing
 	if got := pluginSetupAPIKey.AuthKind(); got != coreauth.AuthKindAPIKey {
 		t.Fatalf("AuthKind(setup_token attr + apikey meta) = %q, want %q", got, coreauth.AuthKindAPIKey)
 	}
-	if extractAntigravityRefreshToken(pluginSetupAPIKey) != "" {
+	if sdk.AntigravityRefreshGrant(pluginSetupAPIKey.AntigravityCredential()) != "" {
 		t.Fatal("API-key credential retained an OAuth refresh grant")
 	}
 
@@ -117,7 +117,7 @@ func TestHomeAntigravityAuthKindAndRefreshTokenRespectEffectiveAPIKey(t *testing
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			auth := &coreauth.Auth{ID: "ag-static", Provider: "antigravity", Attributes: tc.attributes, Metadata: tc.metadata}
-			if extractAccessToken(auth) != "key" || extractAntigravityRefreshToken(auth) != "" {
+			if extractAccessToken(auth) != "key" || sdk.AntigravityRefreshGrant(auth.AntigravityCredential()) != "" {
 				t.Fatal("incorrect catalog credential for a static API key")
 			}
 			dispatched, err := SanitizeAuthForDownstream(auth, nil)
@@ -197,10 +197,11 @@ func TestHomeAntigravityCredentialFields(t *testing.T) {
 			if extractAccessToken(auth) != tc.access {
 				t.Error("unexpected access token")
 			}
-			if extractAntigravityRefreshToken(auth) != tc.refresh {
+			credential := auth.AntigravityCredential()
+			if sdk.AntigravityRefreshGrant(credential) != tc.refresh {
 				t.Error("unexpected refresh grant")
 			}
-			if antigravityAuthGrantFingerprint(auth) != sdk.AntigravityCredentialGrantFingerprint(tc.refresh, tc.access) {
+			if sdk.AntigravityAuthGrantFingerprint(credential) != sdk.AntigravityCredentialGrantFingerprint(tc.refresh, tc.access) {
 				t.Error("grant fingerprint differs from CPA")
 			}
 			if !reflect.DeepEqual(auth.Metadata, before) {
