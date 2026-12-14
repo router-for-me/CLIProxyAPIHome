@@ -874,7 +874,16 @@ func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 			granted, _ := value.(bool)
 			metadata["aicode_scope_granted"] = granted
 		}
-		for _, key := range []string{"project_id", "projectId", "project", "base_url", "user_agent", "auth_mode", "authMode"} {
+		if project := sdk.ResolveAntigravityAICodeQuotaProject(auth.AntigravityCredential()); project != "" {
+			metadata["quota_project"] = project
+		}
+		// Trimming control characters could turn an invalid SDK fallback into a valid quota project.
+		for _, key := range []string{"project_id", "projectId", "project"} {
+			if s, ok := auth.Metadata[key].(string); ok && s != "" {
+				metadata[key] = s
+			}
+		}
+		for _, key := range []string{"base_url", "user_agent", "auth_mode", "authMode"} {
 			if s, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(s) != "" {
 				metadata[key] = strings.TrimSpace(s)
 			}
