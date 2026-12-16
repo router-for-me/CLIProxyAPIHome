@@ -3,8 +3,10 @@ package cluster
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gorm.io/gorm"
@@ -168,8 +170,101 @@ func TestFollowerCannotRenewAnotherHomesLease(t *testing.T) {
 	}
 }
 
+func TestDemotionInvalidatesOutstandingElections(t *testing.T) {
+	for _, backend := range []struct {
+		name string
+		repo func(*testing.T) *Repository
+	}{{"sqlite", newCredentialFoundationTestRepository}, {"postgres", newPostgresQuiescenceRepository}} {
+		t.Run(backend.name, func(t *testing.T) {
+			f := seedRebalanceFixture(t, backend.repo(t), 0)
+			c := f.coordinators[0]
+			request := electionRequest{home: f.homes[0], epoch: c.currentElectionEpoch()}
+			var once sync.Once
+			if errRegister := f.repo.db.Callback().Update().After("gorm:update").Register("test:demote-during-election", func(tx *gorm.DB) {
+				if tx.Statement.Table == "cluster" {
+					once.Do(func() { c.setMaster(false) })
+				}
+			}); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			for _, phase := range []string{"in flight", "queued"} {
+				if errElect := c.elect(t.Context(), request); errElect != nil || c.IsMaster() {
+					t.Fatalf("%s request restored leadership: %v", phase, errElect)
+				}
+			}
+			if errBeat := c.heartbeatAndElect(t.Context(), request.home); errBeat != nil || !c.IsMaster() {
+				t.Fatalf("fresh heartbeat did not restore leadership: %v", errBeat)
+			}
+		})
+	}
+}
+
+func TestMasterDeadlineEnforcedWithoutTimer(t *testing.T) {
+	c := NewCoordinator(&Repository{}, NodeIdentity{}, CoordinatorOptions{})
+	c.mu.Lock()
+	_, promoted := c.updateMasterLocked(time.Now().Add(-time.Millisecond))
+	c.isMaster = true // Simulate a delayed timer callback.
+	c.mu.Unlock()
+	if promoted || c.IsMaster() {
+		t.Fatal("expired absolute deadline permitted leadership")
+	}
+}
+
+func TestSQLiteLocalLeaseAccountsForClockPrecision(t *testing.T) {
+	f := newRebalanceFixture(t, 0)
+	c := f.coordinators[0]
+	var gate ClusterMasterGateRecord
+	if errRead := f.repo.db.First(&gate, 1).Error; errRead != nil {
+		t.Fatal(errRead)
+	}
+	// Less than one SQLite clock tick remains, so the actual lease may already be over.
+	now := gate.LeaseUntil.Add(-500 * time.Microsecond)
+	setSQLiteLifecycleTestClock(t, f.repo, &now)
+	if errElect := c.elect(t.Context(), electionRequest{home: f.homes[0], epoch: c.currentElectionEpoch()}); errElect != nil {
+		t.Fatal(errElect)
+	}
+	if c.IsMaster() {
+		t.Fatal("local leadership extended into the clock uncertainty window")
+	}
+}
+
+func TestMasterLookupRechecksSnapshotAge(t *testing.T) {
+	f := newRebalanceFixture(t, 0)
+	now, errNow := DatabaseNow(t.Context(), f.repo.db)
+	if errNow != nil {
+		t.Fatal(errNow)
+	}
+	setSQLiteLifecycleTestClock(t, f.repo, &now)
+	if errUpdate := f.repo.db.Model(&ClusterMasterGateRecord{}).Where("id = ?", 1).Update("lease_until", now.Add(time.Second)).Error; errUpdate != nil {
+		t.Fatal(errUpdate)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		if errRegister := f.repo.db.Callback().Row().After("gorm:row").Register("test:slow-master-read", func(tx *gorm.DB) {
+			if strings.Contains(tx.Statement.SQL.String(), "process_seen_at") {
+				<-time.After(2 * time.Second)
+			}
+		}); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		master, errLookup := f.coordinators[1].CurrentMaster(t.Context())
+		if errLookup != nil || master != nil {
+			t.Fatalf("expired master returned after slow lookup: %v, %v", master != nil, errLookup)
+		}
+	})
+}
+
 func TestReplacedCoordinatorCannotOverwriteNewProcess(t *testing.T) {
-	repo := newCredentialFoundationTestRepository(t)
+	for _, backend := range []struct {
+		name string
+		repo func(*testing.T) *Repository
+	}{{"sqlite", newCredentialFoundationTestRepository}, {"postgres", newPostgresQuiescenceRepository}} {
+		t.Run(backend.name, func(t *testing.T) {
+			testCoordinatorReplacement(t, backend.repo(t))
+		})
+	}
+}
+
+func testCoordinatorReplacement(t *testing.T, repo *Repository) {
 	node := NodeIdentity{IP: "home-a", Port: 8327}
 	old := NewCoordinator(repo, node, CoordinatorOptions{HeartbeatInterval: 10 * time.Millisecond})
 	replacement := NewCoordinator(repo, node, CoordinatorOptions{})
@@ -179,6 +274,9 @@ func TestReplacedCoordinatorCannotOverwriteNewProcess(t *testing.T) {
 		}
 		defer c.setMaster(false)
 	}
+	if replacement.IsMaster() || !old.IsMaster() {
+		t.Fatal("replacement preempted a live process at the same address")
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	if errStart := old.Start(ctx); !errors.Is(errStart, ErrHomeIncarnationInactive) || old.IsMaster() {
@@ -187,7 +285,13 @@ func TestReplacedCoordinatorCannotOverwriteNewProcess(t *testing.T) {
 	if errCount := old.UpdateClientCount(ctx, 42); errCount != nil {
 		t.Fatal(errCount)
 	}
+	if errRetire := old.RetireHomeIncarnation(ctx); errRetire != nil {
+		t.Fatal(errRetire)
+	}
 	home, _ := replacement.HomeIncarnation()
+	if errBeat := replacement.heartbeatAndElect(ctx, home); errBeat != nil || !replacement.IsMaster() {
+		t.Fatalf("retired owner blocked replacement: %v", errBeat)
+	}
 	master, errMaster := replacement.CurrentMaster(ctx)
 	if errMaster != nil || master == nil || !master.matches(home) || master.ClientCount == 42 {
 		t.Fatalf("old Home overwrote its replacement: %v", errMaster)

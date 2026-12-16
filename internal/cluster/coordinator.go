@@ -42,6 +42,11 @@ type CoordinatorOptions struct {
 	StartupRecovery   StartupRecovery
 }
 
+type electionRequest struct {
+	home  HomeIncarnationID
+	epoch uint64
+}
+
 type Coordinator struct {
 	repo              *Repository
 	node              NodeIdentity
@@ -56,6 +61,8 @@ type Coordinator struct {
 	isMaster            bool
 	masterKnown         bool
 	masterLease         uint64
+	masterDeadline      time.Time
+	electionEpoch       uint64
 	masterTimer         *time.Timer
 	lastElectionSuccess time.Time
 	electionFailures    int
@@ -278,7 +285,7 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	// prevent the next process heartbeat or spawn overlapping elections.
 	defer c.setMaster(false)
 	workers, runCtx := errgroup.WithContext(ctx)
-	elections := make(chan HomeIncarnationID, 1)
+	elections := make(chan electionRequest, 1)
 	workers.Go(func() error {
 		return c.runHeartbeatLoop(runCtx, elections)
 	})
@@ -287,8 +294,8 @@ func (c *Coordinator) Start(ctx context.Context) error {
 			select {
 			case <-runCtx.Done():
 				return nil
-			case home := <-elections:
-				if errElect := c.elect(runCtx, home); errElect != nil && runCtx.Err() == nil {
+			case request := <-elections:
+				if errElect := c.elect(runCtx, request); errElect != nil && runCtx.Err() == nil {
 					return errElect
 				}
 			}
@@ -297,7 +304,7 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	return workers.Wait()
 }
 
-func (c *Coordinator) runHeartbeatLoop(ctx context.Context, elections chan<- HomeIncarnationID) error {
+func (c *Coordinator) runHeartbeatLoop(ctx context.Context, elections chan<- electionRequest) error {
 	ticker := time.NewTicker(c.heartbeatInterval)
 	defer ticker.Stop()
 	for {
@@ -305,21 +312,22 @@ func (c *Coordinator) runHeartbeatLoop(ctx context.Context, elections chan<- Hom
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+			epoch := c.currentElectionEpoch()
 			home, errHeartbeat := c.heartbeatHomeIncarnation(ctx)
 			if ctx.Err() != nil {
 				return nil
 			}
 			if errHeartbeat != nil {
+				c.setMaster(false)
 				if !retryableCoordinatorError(errHeartbeat) {
 					return errHeartbeat
 				}
-				c.setMaster(false)
 				log.Warn("cluster heartbeat unavailable, retrying on the next tick")
 				continue
 			}
 			c.requestCPANodeSnapshotRefresh()
 			select {
-			case elections <- home:
+			case elections <- electionRequest{home: home, epoch: epoch}:
 			default:
 			}
 		}
@@ -391,7 +399,7 @@ func (c *Coordinator) IsMaster() bool {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.isMaster
+	return c.isMaster && time.Now().Before(c.masterDeadline)
 }
 
 // NodeSecret handles a node secret.
@@ -458,6 +466,7 @@ func (r *Repository) CurrentMasterLease(ctx context.Context, timeout time.Durati
 	if errDB != nil {
 		return nil, time.Time{}, errDB
 	}
+	started := time.Now()
 	now, errNow := DatabaseNow(ctx, db)
 	if errNow != nil {
 		return nil, time.Time{}, errNow
@@ -465,20 +474,24 @@ func (r *Repository) CurrentMasterLease(ctx context.Context, timeout time.Durati
 	var records []struct {
 		ClusterNodeRecord
 		ClusterMasterGateRecord
-		ProcessActive bool
+		ProcessSeenAt *time.Time
 	}
 	errFind := liveHomeQuery(db.WithContext(contextOrBackground(ctx)), now.Add(-timeout)).
-		Select("node.*, gate.term, gate.master_key, gate.lease_until, process.home_ip IS NOT NULL AS process_active").
+		Select("node.*, gate.term, gate.master_key, gate.lease_until, process.last_seen_at AS process_seen_at").
 		Joins("JOIN cluster_master_gate AS gate ON gate.id = ?", 1).
 		Where("node.is_master = ?", true).Limit(2).Scan(&records).Error
 	if errFind != nil {
 		return nil, time.Time{}, errFind
 	}
-	if len(records) != 1 || !records[0].ProcessActive {
+	if len(records) != 1 || records[0].ProcessSeenAt == nil {
 		return nil, time.Time{}, nil
 	}
 	master := records[0]
-	if !master.validFor(rebalanceHomeKey(master.incarnation()), now) {
+	// Include the clock query and snapshot read without another round trip.
+	now = now.Add(time.Since(started) + databaseTimestampStep(db))
+	cutoff := now.Add(-timeout)
+	if !master.validFor(rebalanceHomeKey(master.incarnation()), now) ||
+		!master.LastSeenAt.After(cutoff) || !master.ProcessSeenAt.After(cutoff) {
 		return nil, time.Time{}, nil
 	}
 	return &master.ClusterNodeRecord, master.LeaseUntil, nil
@@ -494,10 +507,12 @@ func (node ClusterNodeRecord) matches(home HomeIncarnationID) bool {
 
 // heartbeatAndElect publishes the initial heartbeat before attempting election.
 func (c *Coordinator) heartbeatAndElect(ctx context.Context, home HomeIncarnationID) error {
+	request := electionRequest{home: home, epoch: c.currentElectionEpoch()}
 	if errHeartbeat := c.publishHeartbeat(ctx, home); errHeartbeat != nil {
+		c.setMaster(false)
 		return errHeartbeat
 	}
-	return c.elect(ctx, home)
+	return c.elect(ctx, request)
 }
 
 func (c *Coordinator) publishHeartbeat(ctx context.Context, home HomeIncarnationID) error {
@@ -506,7 +521,17 @@ func (c *Coordinator) publishHeartbeat(ctx context.Context, home HomeIncarnation
 	})
 }
 
-func (c *Coordinator) elect(ctx context.Context, home HomeIncarnationID) error {
+func (c *Coordinator) currentElectionEpoch() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.electionEpoch
+}
+
+func (c *Coordinator) elect(ctx context.Context, request electionRequest) error {
+	if request.epoch != c.currentElectionEpoch() {
+		return nil
+	}
+	home := request.home
 	db, errDB := c.repo.database()
 	if errDB != nil {
 		return errDB
@@ -547,10 +572,27 @@ func (c *Coordinator) elect(ctx context.Context, home HomeIncarnationID) error {
 		if self == nil {
 			return ErrHomeIncarnationInactive
 		}
-		if leasedElsewhere {
+		if leasedElsewhere || request.epoch != c.currentElectionEpoch() {
 			return nil
 		}
 		masterKey := rebalanceHomeKey(home)
+		if gate.MasterKey != masterKey && gate.validFor(gate.MasterKey, now) {
+			// An address upsert can hide a still-live lease holder. Check only
+			// displaced identities, not stale nodes or retired/fenced processes.
+			var displaced []HomeProcessIncarnationRecord
+			if errFind := tx.Table("home_process_incarnation AS p").
+				Select("p.home_ip, p.home_port, p.started_at").
+				Joins("LEFT JOIN cluster AS n ON n.ip = p.home_ip AND n.port = p.home_port AND n.started_at = p.started_at").
+				Where("n.ip IS NULL AND p.state = ? AND p.last_seen_at > ?", HomeIncarnationActive, cutoff).
+				Scan(&displaced).Error; errFind != nil {
+				return errFind
+			}
+			for _, p := range displaced {
+				if gate.MasterKey == rebalanceHomeKey(HomeIncarnationID{IP: p.HomeIP, Port: p.HomePort, StartedAt: p.StartedAt}) {
+					return nil
+				}
+			}
+		}
 		updates := make(map[string]any)
 		if !gate.validFor(masterKey, now) {
 			updates["term"] = gate.Term + 1
@@ -558,7 +600,8 @@ func (c *Coordinator) elect(ctx context.Context, home HomeIncarnationID) error {
 			updates["last_balance_at"] = time.Time{}
 		}
 		leaseUntil := self.LastSeenAt.Add(c.heartbeatTimeout)
-		localDeadline = leaseStart.Add(leaseUntil.Sub(now))
+		// The sampled clock can lag by one database timestamp tick.
+		localDeadline = leaseStart.Add(leaseUntil.Sub(now) - databaseTimestampStep(tx))
 		if !gate.LeaseUntil.Equal(leaseUntil) {
 			updates["lease_until"] = leaseUntil
 		}
@@ -590,10 +633,17 @@ func (c *Coordinator) elect(ctx context.Context, home HomeIncarnationID) error {
 		return errTransaction
 	}
 	c.mu.Lock()
+	if request.epoch != c.electionEpoch || ctx.Err() != nil {
+		c.mu.Unlock()
+		return nil
+	}
 	c.electionFailures = 0
 	c.lastElectionSuccess = time.Now().UTC()
+	changed, master := c.updateMasterLocked(localDeadline)
 	c.mu.Unlock()
-	c.setMasterFor(!localDeadline.IsZero() && ctx.Err() == nil, time.Until(localDeadline))
+	if changed {
+		c.notifyMasterChanged(master)
+	}
 	return nil
 }
 
@@ -629,12 +679,24 @@ func cpaNodeSnapshotRetention(heartbeatTimeout time.Duration) time.Duration {
 }
 
 func (c *Coordinator) setMaster(next bool) {
-	c.setMasterFor(next, c.heartbeatTimeout)
+	c.mu.Lock()
+	var deadline time.Time
+	if next {
+		deadline = time.Now().Add(c.heartbeatTimeout)
+	} else {
+		// Invalidate both queued requests and transactions already in flight.
+		c.electionEpoch++
+	}
+	changed, master := c.updateMasterLocked(deadline)
+	c.mu.Unlock()
+	if changed {
+		c.notifyMasterChanged(master)
+	}
 }
 
-func (c *Coordinator) setMasterFor(next bool, remaining time.Duration) {
-	next = next && remaining > 0
-	c.mu.Lock()
+func (c *Coordinator) updateMasterLocked(deadline time.Time) (bool, bool) {
+	next := time.Now().Before(deadline)
+	c.masterDeadline = deadline
 	changed := !c.masterKnown || c.isMaster != next
 	c.isMaster = next
 	c.masterKnown = true
@@ -645,15 +707,11 @@ func (c *Coordinator) setMasterFor(next bool, remaining time.Duration) {
 		c.masterTimer = nil
 	}
 	if next {
-		c.masterTimer = time.AfterFunc(remaining, func() {
+		c.masterTimer = time.AfterFunc(time.Until(deadline), func() {
 			c.expireMasterLease(lease)
 		})
 	}
-	c.mu.Unlock()
-
-	if changed {
-		c.notifyMasterChanged(next)
-	}
+	return changed, next
 }
 
 func (c *Coordinator) expireMasterLease(lease uint64) {
@@ -663,6 +721,7 @@ func (c *Coordinator) expireMasterLease(lease uint64) {
 		return
 	}
 	c.isMaster = false
+	c.electionEpoch++
 	c.masterKnown = true
 	c.masterTimer = nil
 	c.mu.Unlock()
@@ -674,7 +733,7 @@ func (c *Coordinator) notifyMasterChanged(master bool) {
 	defer c.masterCallbackMu.Unlock()
 
 	c.mu.RLock()
-	if c.isMaster != master {
+	if c.isMaster != master || (master && !time.Now().Before(c.masterDeadline)) {
 		c.mu.RUnlock()
 		return
 	}

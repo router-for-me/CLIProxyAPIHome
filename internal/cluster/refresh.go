@@ -104,6 +104,8 @@ func (c *RefreshController) CanAutoRefresh() bool {
 	return c.coordinator.IsMaster()
 }
 
+var errRefreshMasterUnavailable = errors.New("cluster refresh master is unavailable")
+
 // RefreshNow refreshes refresh now.
 func (c *RefreshController) RefreshNow(ctx context.Context, authIndex string) ([]byte, error) {
 	return c.RefreshNowObserved(ctx, authIndex, "")
@@ -127,6 +129,9 @@ func (c *RefreshController) RefreshNowObserved(ctx context.Context, authIndex, o
 		return nil, fmt.Errorf("cluster refresh master lookup: %w", errMaster)
 	}
 	if c.isSelf(master) {
+		if !c.coordinator.IsMaster() {
+			return nil, errRefreshMasterUnavailable
+		}
 		return c.refreshLocalWithLock(refreshCtx, authIndex, observedAccessTokenSHA256)
 	}
 
@@ -167,7 +172,7 @@ func (c *RefreshController) RefreshNowObserved(ctx context.Context, authIndex, o
 			return nil, fmt.Errorf("cluster refresh forward to master: %w", errForward)
 		}
 	}
-	return nil, fmt.Errorf("cluster refresh master is unavailable")
+	return nil, errRefreshMasterUnavailable
 }
 
 // syncForwardedAuth applies the state already persisted by the master without
@@ -309,6 +314,10 @@ func (c *RefreshController) refreshLocal(ctx context.Context, authIndex, observe
 	}
 	defer refreshLock.Unlock()
 
+	// A queued refresh can outlive local leadership.
+	if c.coordinator != nil && !c.coordinator.IsMaster() {
+		return nil, errRefreshMasterUnavailable
+	}
 	now := time.Now().UTC()
 	leaseID := newRefreshLeaseID()
 	var refreshErr error

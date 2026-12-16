@@ -1250,6 +1250,31 @@ func TestWithAuthRefreshLockSerializesSeparateSQLiteConnections(t *testing.T) {
 	}
 }
 
+func TestDemotedMasterRejectsLocalRefresh(t *testing.T) {
+	repo := newRefreshTestRepository(t)
+	auth := newInvalidGrantRefreshAuth("demoted-master")
+	if _, errUpsert := repo.UpsertAuth(t.Context(), auth, "register"); errUpsert != nil {
+		t.Fatal(errUpsert)
+	}
+	var calls atomic.Int32
+	runtime := newRefreshTestRuntime(t, repo, auth, refreshRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return nil, context.Canceled
+	}))
+	c := NewCoordinator(repo, NodeIdentity{IP: "127.0.0.1", Port: 9305}, CoordinatorOptions{})
+	markRefreshTestMaster(t, repo, c)
+	controller := NewRefreshController(c, runtime, repo, nil)
+	c.setMaster(false)
+	master, errLookup := c.CurrentMaster(t.Context())
+	if errLookup != nil || !controller.isSelf(master) {
+		t.Fatalf("missing persisted owner: %v", errLookup)
+	}
+	_, errRefresh := controller.RefreshNowObserved(t.Context(), auth.ID, coreauth.AccessTokenSHA256(auth))
+	if !errors.Is(errRefresh, errRefreshMasterUnavailable) || calls.Load() != 0 {
+		t.Fatalf("demoted refresh: calls=%d error=%v", calls.Load(), errRefresh)
+	}
+}
+
 func TestRefreshControllerSerializesConcurrentSQLiteRotations(t *testing.T) {
 	const authID = "antigravity-concurrent"
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
