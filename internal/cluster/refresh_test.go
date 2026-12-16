@@ -27,17 +27,10 @@ func markRefreshTestMaster(t *testing.T, repo *Repository, coordinator *Coordina
 	if repo == nil || coordinator == nil {
 		t.Fatal("refresh test master is unavailable")
 	}
-	now := time.Now().UTC()
-	if errCreate := repo.db.Create(&ClusterNodeRecord{
-		IP:         coordinator.node.IP,
-		Port:       coordinator.node.Port,
-		IsMaster:   true,
-		StartedAt:  coordinator.node.StartedAt,
-		LastSeenAt: now,
-	}).Error; errCreate != nil {
-		t.Fatalf("create refresh test master: %v", errCreate)
+	if errInit := coordinator.Initialize(t.Context()); errInit != nil {
+		t.Fatal(errInit)
 	}
-	coordinator.setMaster(true)
+	t.Cleanup(func() { coordinator.setMaster(false) })
 }
 
 func TestNewRefreshControllerStoresForwardTLSConfig(t *testing.T) {
@@ -1254,6 +1247,31 @@ func TestWithAuthRefreshLockSerializesSeparateSQLiteConnections(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("SQLite refresh locks did not finish: %v", ctx.Err())
 		}
+	}
+}
+
+func TestDemotedMasterRejectsLocalRefresh(t *testing.T) {
+	repo := newRefreshTestRepository(t)
+	auth := newInvalidGrantRefreshAuth("demoted-master")
+	if _, errUpsert := repo.UpsertAuth(t.Context(), auth, "register"); errUpsert != nil {
+		t.Fatal(errUpsert)
+	}
+	var calls atomic.Int32
+	runtime := newRefreshTestRuntime(t, repo, auth, refreshRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return nil, context.Canceled
+	}))
+	c := NewCoordinator(repo, NodeIdentity{IP: "127.0.0.1", Port: 9305}, CoordinatorOptions{})
+	markRefreshTestMaster(t, repo, c)
+	controller := NewRefreshController(c, runtime, repo, nil)
+	c.setMaster(false)
+	master, errLookup := c.CurrentMaster(t.Context())
+	if errLookup != nil || !controller.isSelf(master) {
+		t.Fatalf("missing persisted owner: %v", errLookup)
+	}
+	_, errRefresh := controller.RefreshNowObserved(t.Context(), auth.ID, coreauth.AccessTokenSHA256(auth))
+	if !errors.Is(errRefresh, errRefreshMasterUnavailable) || calls.Load() != 0 {
+		t.Fatalf("demoted refresh: calls=%d error=%v", calls.Load(), errRefresh)
 	}
 }
 

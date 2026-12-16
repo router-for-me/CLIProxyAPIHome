@@ -327,9 +327,10 @@ func TestRebalanceStageOneElectionSQLAndFlags(t *testing.T) {
 			}
 			recorder := &rebalanceSQLRecorder{Interface: f.repo.db.Logger}
 			f.repo.db.Logger = recorder
-			for index, wantSQL := range []int{6, 5} {
+			// The owner renews the lease and repairs flags; followers only read.
+			for index, wantSQL := range []int{6, 4} {
 				recorder.statements, recorder.rows = nil, nil
-				if errBeat := f.coordinators[index].heartbeatAndElect(t.Context(), f.homes[index]); errBeat != nil {
+				if errBeat := f.coordinators[index].elect(t.Context(), electionRequest{home: f.homes[index], epoch: f.coordinators[index].currentElectionEpoch()}); errBeat != nil {
 					t.Fatal(errBeat)
 				}
 				if len(recorder.statements) != wantSQL {

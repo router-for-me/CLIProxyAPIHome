@@ -10,8 +10,15 @@ import (
 	"github.com/router-for-me/CLIProxyAPIHome/internal/respserver/dispatch"
 )
 
-// handleConfig handles a config.
+// ClientHeartbeatV1 is both the subscription opt-in and the heartbeat PING payload.
+const ClientHeartbeatV1 = "home-heartbeat/1"
+
+// handleConfig preserves the membership arguments and ACK for older clients.
 func handleConfig(ctx context.Context, env dispatch.Env, args []string) dispatch.Reply {
+	clientHeartbeat := len(args) >= 3 && args[len(args)-1] == ClientHeartbeatV1
+	if clientHeartbeat {
+		args = args[:len(args)-1]
+	}
 	if len(args) < 2 || len(args) > 5 {
 		return dispatch.Err("wrong number of arguments for 'subscribe' command")
 	}
@@ -55,7 +62,8 @@ func handleConfig(ctx context.Context, env dispatch.Env, args []string) dispatch
 	}
 
 	var lifetimeMetadata *cluster.ConnectionLifetime
-	if env.Conn.IsSubscribed != nil && env.Conn.IsSubscribed() {
+	subscribed := env.Conn.IsSubscribed != nil && env.Conn.IsSubscribed()
+	if subscribed {
 		if lifetime, attached := env.Conn.SubscriptionLifetime(); attached {
 			lifetimeMetadata = &lifetime
 		}
@@ -70,6 +78,9 @@ func handleConfig(ctx context.Context, env dispatch.Env, args []string) dispatch
 	count, errSub := env.Conn.SubscribeConfigYAML()
 	if errSub != nil {
 		return dispatch.Err(errSub.Error())
+	}
+	if !subscribed {
+		env.Conn.ClientHeartbeat = clientHeartbeat
 	}
 
 	return dispatch.Reply{

@@ -52,7 +52,7 @@ func (r *Repository) RegisterHomeIncarnation(ctx context.Context, ip string, por
 	}
 
 	var id HomeIncarnationID
-	errTransaction := db.WithContext(contextOrBackground(ctx)).Transaction(func(tx *gorm.DB) error {
+	errTransaction := runLifecycleTransaction(ctx, db, func(tx *gorm.DB) error {
 		gate := ConcurrencyActivationGateRecord{ID: 1}
 		if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&gate).Error; errCreate != nil {
 			return errCreate
@@ -65,11 +65,11 @@ func (r *Repository) RegisterHomeIncarnation(ctx context.Context, ip string, por
 		if errLifecycle != nil {
 			return errLifecycle
 		}
-		now, errNow := DatabaseNow(ctx, tx)
+		now, errNow := DatabaseNow(tx.Statement.Context, tx)
 		if errNow != nil {
 			return errNow
 		}
-		if errExpire := expireStaleHomeIncarnations(ctx, tx, lifecycle.NodeHeartbeatTimeout); errExpire != nil {
+		if errExpire := expireStaleHomeIncarnations(tx.Statement.Context, tx, lifecycle.NodeHeartbeatTimeout); errExpire != nil {
 			return errExpire
 		}
 		if gate.ActivePolicyCount > 0 && !slices.Contains(capabilities, credentialConcurrencyLimitsCapability) {
@@ -119,11 +119,17 @@ func (r *Repository) RegisterHomeIncarnation(ctx context.Context, ip string, por
 
 // HeartbeatHomeIncarnation refreshes an active incarnation with database time.
 func (r *Repository) HeartbeatHomeIncarnation(ctx context.Context, id HomeIncarnationID) error {
+	return r.heartbeatHomeIncarnation(ctx, id, nil)
+}
+
+// Publish the node only after the exact process has passed its fencing check.
+// Neither heartbeat needs the master gate.
+func (r *Repository) heartbeatHomeIncarnation(ctx context.Context, id HomeIncarnationID, node *ClusterNodeRecord) error {
 	db, errDB := r.database()
 	if errDB != nil {
 		return errDB
 	}
-	errHeartbeat := db.WithContext(contextOrBackground(ctx)).Transaction(func(tx *gorm.DB) error {
+	return runLifecycleTransaction(ctx, db, func(tx *gorm.DB) error {
 		// Acquire the liveness writer lock before evaluating database time. It remains compatible
 		// with lifecycle KEY SHARE readers, but serializes heartbeats and state transitions.
 		var record HomeProcessIncarnationRecord
@@ -144,19 +150,34 @@ func (r *Repository) HeartbeatHomeIncarnation(ctx context.Context, id HomeIncarn
 		var lastSeenAt any = gorm.Expr(strings.TrimPrefix(databaseNowQuery(tx), "SELECT "))
 		if tx.Dialector.Name() == "sqlite" {
 			// Bind UTC time.Time like lifecycle cutoffs; bare CURRENT_TIMESTAMP has a different text representation.
-			now, errNow := DatabaseNow(ctx, tx)
+			now, errNow := DatabaseNow(tx.Statement.Context, tx)
 			if errNow != nil {
 				return errNow
 			}
 			lastSeenAt = now
 		}
-		return tx.Model(&record).Update("last_seen_at", lastSeenAt).Error
+		update := tx.Model(&record)
+		if node != nil {
+			update = update.Clauses(clause.Returning{Columns: []clause.Column{{Name: "last_seen_at"}}})
+		}
+		if errUpdate := update.Update("last_seen_at", lastSeenAt).Error; errUpdate != nil || node == nil {
+			return errUpdate
+		}
+		node.IP, node.Port, node.StartedAt = record.HomeIP, record.HomePort, record.StartedAt
+		node.LastSeenAt = record.LastSeenAt
+		result := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "ip"}, {Name: "port"}},
+			DoUpdates: clause.AssignmentColumns([]string{"started_at", "last_seen_at", "secret_hash", "client_count"}),
+			Where:     clause.Where{Exprs: []clause.Expression{gorm.Expr("cluster.started_at IS NULL OR cluster.started_at <= excluded.started_at")}},
+		}).Create(node)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrHomeIncarnationInactive
+		}
+		return nil
 	})
-	if errHeartbeat != nil {
-		// GORM may combine cancellation and rollback errors without preserving the cancellation cause.
-		return errors.Join(errHeartbeat, contextOrBackground(ctx).Err())
-	}
-	return nil
 }
 
 // RetireHomeIncarnation permanently retires an active incarnation.
@@ -237,7 +258,7 @@ func (r *Repository) updateHomeIncarnation(ctx context.Context, id HomeIncarnati
 	if errDB != nil {
 		return errDB
 	}
-	return db.WithContext(contextOrBackground(ctx)).Transaction(func(tx *gorm.DB) error {
+	return runLifecycleTransaction(ctx, db, func(tx *gorm.DB) error {
 		record := HomeProcessIncarnationRecord{}
 		errFirst := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&record, "home_ip = ? AND home_port = ? AND started_at = ?", strings.TrimSpace(id.IP), id.Port, id.StartedAt).Error
 		if errors.Is(errFirst, gorm.ErrRecordNotFound) {
@@ -246,7 +267,7 @@ func (r *Repository) updateHomeIncarnation(ctx context.Context, id HomeIncarnati
 		if errFirst != nil {
 			return errFirst
 		}
-		now, errNow := DatabaseNow(ctx, tx)
+		now, errNow := DatabaseNow(tx.Statement.Context, tx)
 		if errNow != nil {
 			return errNow
 		}

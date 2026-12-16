@@ -18,6 +18,10 @@ func (ClusterRebalanceGateRecord) TableName() string { return "cluster_rebalance
 
 var errRebalanceStale = errors.New("rebalance leadership or snapshot changed")
 
+func (gate ClusterMasterGateRecord) validFor(key string, now time.Time) bool {
+	return gate.Term > 0 && now.Before(gate.LeaseUntil) && key != "" && key == gate.MasterKey
+}
+
 // lockMasterGate excludes election writers only for election itself or the final
 // rebalance fence. NO KEY UPDATE remains compatible with the legacy guard below.
 func lockMasterGate(tx *gorm.DB) (ClusterMasterGateRecord, time.Time, error) {
@@ -89,7 +93,7 @@ func fenceRebalanceLeadership(tx *gorm.DB, expected ClusterMasterGateRecord, sna
 	if errGate != nil {
 		return errGate
 	}
-	if gate.Term != expected.Term || gate.MasterKey != expected.MasterKey || gate.Term <= 0 || !now.Before(gate.LeaseUntil) || !now.Before(validUntil) {
+	if gate.Term != expected.Term || !gate.validFor(expected.MasterKey, now) || !now.Before(validUntil) {
 		return errRebalanceStale
 	}
 	current, errHomes := loadRebalanceHomes(tx, now, timeout)

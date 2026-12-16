@@ -3,7 +3,6 @@ package management
 import (
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 
@@ -122,10 +121,12 @@ func (h *Handler) GetTopology(c *gin.Context) {
 		}
 		health := topologyCPASnapshotHealth(state, membership, homeHealth[homeKey], now)
 		healthy := health == topologyHealthHealthy
+		var lastHeartbeat *time.Time
 		if stats := homeStats[homeKey]; stats != nil && state == topologyCPAActive {
 			stats.ActiveCPA++
 		}
 		if state == topologyCPAActive {
+			lastHeartbeat = &membership.LastSeenAt
 			if healthy {
 				healthyCPACount++
 			} else if health == topologyHealthStale {
@@ -163,6 +164,7 @@ func (h *Handler) GetTopology(c *gin.Context) {
 			"ip":                     cpaRecord.ClientIP,
 			"connected_time":         cpaRecord.ConnectedAt,
 			"last_seen_at":           cpaRecord.LastSeenAt,
+			"last_heartbeat_at":      lastHeartbeat,
 			"client_count":           cpaRecord.ClientCount,
 			"state":                  state,
 			"health":                 health,
@@ -175,7 +177,11 @@ func (h *Handler) GetTopology(c *gin.Context) {
 		})
 	}
 
-	masterHomeID := topologyCurrentMasterHomeID(homeRecords, cutoff)
+	master, leaseUntil, errMaster := h.repo.CurrentMasterLease(ctx, heartbeatTimeout)
+	if errMaster != nil {
+		respondError(c, http.StatusInternalServerError, "master_load_failed", errMaster)
+		return
+	}
 	homeItems := make([]gin.H, 0, len(homeRecords))
 	healthyHomeCount := 0
 	staleHomeCount := 0
@@ -195,7 +201,7 @@ func (h *Handler) GetTopology(c *gin.Context) {
 		}
 		role := topologyRoleUnknown
 		if healthy {
-			if homeID == masterHomeID {
+			if master != nil && master.IP == homeRecord.IP && master.Port == homeRecord.Port && master.StartedAt.Equal(homeRecord.StartedAt) {
 				role = topologyRoleMaster
 			} else {
 				role = topologyRoleFollower
@@ -222,13 +228,14 @@ func (h *Handler) GetTopology(c *gin.Context) {
 			"stale_cpa_count":   stats.StaleCPA,
 			"unknown_cpa_count": stats.UnknownCPA,
 		}
-		if homeID == masterHomeID {
+		if role == topologyRoleMaster {
+			item["lease_until"] = leaseUntil
 			masterHome = item
 		}
 		homeItems = append(homeItems, item)
 	}
 
-	missingMaster := masterHomeID == ""
+	missingMaster := masterHome == nil
 	attentionCount := staleHomeCount + unknownHomeCount + cpaAttentionCount
 	if missingMaster {
 		attentionCount++
@@ -356,25 +363,6 @@ func topologyLogicalCPAKey(record cluster.CPANodeRecord) string {
 		return "ip:" + clientIP
 	}
 	return ""
-}
-
-func topologyCurrentMasterHomeID(records []cluster.ClusterNodeRecord, cutoff time.Time) string {
-	live := make([]cluster.ClusterNodeRecord, 0, len(records))
-	for _, record := range records {
-		if topologyHealth(record.LastSeenAt, cutoff) == topologyHealthHealthy {
-			live = append(live, record)
-		}
-	}
-	if len(live) == 0 {
-		return ""
-	}
-	sort.Slice(live, func(i, j int) bool {
-		if !live[i].StartedAt.Equal(live[j].StartedAt) {
-			return live[i].StartedAt.Before(live[j].StartedAt)
-		}
-		return topologyHomeID(live[i].IP, live[i].Port) < topologyHomeID(live[j].IP, live[j].Port)
-	})
-	return topologyHomeID(live[0].IP, live[0].Port)
 }
 
 func topologyPluginNeedsAttention(state string) bool {

@@ -22,6 +22,60 @@ func (h *deadlineLivenessHandler) RefreshCPALiveness(ctx context.Context, _ clus
 	return h.refresh(ctx)
 }
 
+func TestClientHeartbeatFencesSilentSubscriberDespiteSuccessfulWrites(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := newSubscriptionTestConnCommands(
+			[]string{"SUBSCRIBE", "config", "1", "550e8400-e29b-41d4-a716-446655440000", "home-heartbeat/1"},
+			[]string{"PING", "home-heartbeat/1"},
+			[]string{"PING", "home-heartbeat/1"},
+			[]string{"PING"},
+			[]string{"PING", "home-rtt/probe"},
+			[]string{"PING", "other"},
+			[]string{"PING", "home-heartbeat/1", "extra"},
+		)
+		lifetime := cluster.ConnectionLifetime{
+			Fingerprint: peerCertificateFingerprint(conn), ConnectedAt: time.Unix(70, 0),
+			Subscription: true, HeartbeatTimeout: 3 * time.Second,
+		}
+		var refreshes atomic.Int32
+		rt := newSubscriptionTestRuntime(t, &blockingConfigAdapter{payload: []byte("host: localhost\n"), loadStarted: make(chan struct{})})
+		server := New("", rt)
+		server.SetClusterHandler(&deadlineLivenessHandler{
+			blockingClusterHandler: blockingClusterHandler{lifetime: lifetime},
+			refresh: func(context.Context) error {
+				if refreshes.Add(1) > 1 {
+					return context.DeadlineExceeded
+				}
+				return nil
+			},
+		})
+		defer func() {
+			if errClose := conn.Close(); errClose != nil {
+				t.Error(errClose)
+			}
+		}()
+		go server.HandleConn(t.Context(), conn)
+		synctest.Wait()
+		if refreshes.Load() != 2 || strings.Count(conn.Output(), "home-heartbeat/1") != 1 {
+			t.Fatalf("only the persisted heartbeat should be acknowledged, got %d attempts: %q", refreshes.Load(), conn.Output())
+		}
+		// The simulated socket keeps accepting writes, but never returns another byte.
+		<-time.After(2 * time.Second)
+		rt.PublishConfigYAML([]byte("test-marker: still-writable\n"))
+		synctest.Wait()
+		if !strings.Contains(conn.Output(), "still-writable") || refreshes.Load() != 2 {
+			t.Fatal("outbound traffic renewed liveness or the subscription closed early")
+		}
+		<-time.After(time.Second)
+		synctest.Wait()
+		select {
+		case <-conn.closed:
+		default:
+			t.Fatal("silent subscriber survived its heartbeat deadline")
+		}
+	})
+}
+
 func TestSubscriptionLivenessExpiresDespiteOrdinaryTraffic(t *testing.T) {
 	for _, mode := range []string{"periodic timeout", "PING timeout", "blocked database"} {
 		t.Run(mode, func(t *testing.T) {

@@ -458,7 +458,9 @@ The `credentials.concurrency` object is included in both config responses. Home 
 
 All durations must be positive. Home also requires `node.heartbeat-timeout + reclaim-grace > cpa-heartbeat-timeout + cpa-cancel-bound`, rejecting duration-sum overflow as invalid. While any CPA membership is `active` or `canceling`, changes to `cpa-heartbeat-timeout`, `cpa-cancel-bound`, `reclaim-grace`, or `cleanup-interval` are rejected with `lifecycle configuration is in use`. An identical configuration is accepted as unchanged, and non-safety tuning fields may still be updated.
 
-A subscription renews its heartbeat deadline only after Home successfully persists its liveness. A transient database timeout withholds PONG without immediately fencing the subscription, but Home independently fences the exact lifetime once its membership `cpa-heartbeat-timeout` elapses without successful persistence. The deadline belongs to the lifetime: subscription disconnect or unsubscribe cannot cancel it, and it is registered before client-count synchronization or initial delivery. Expiry also cancels associated command connections and local tasks, even while the database is unavailable. Configuration/cluster messages and RTT echoes do not extend this deadline. Explicit membership invalidation or Home fencing still causes immediate fencing. This Home-side protection also applies to existing CPA clients; updated CPA clients likewise renew their receive deadline only on valid heartbeat PONGs.
+Home advertises `home-heartbeat-protocol: 1` in the downstream config. A compatible CPA appends `home-heartbeat/1` to its config subscription and sends `PING home-heartbeat/1` once per second by default. Home validates the membership and persists its heartbeat before echoing the payload in a PONG. Only this PONG extends CPA's receive deadline. Config updates, cluster messages and RTT probes do not renew either deadline. If either peer lacks support, the connection uses the legacy Home-driven heartbeat. Upgrade both peers to detect silent CPA connections reliably.
+
+A transient database timeout withholds PONG. Home fences the exact connection lifetime if persistence fails to advance within `cpa-heartbeat-timeout`. The deadline starts before client-count synchronization and initial delivery, survives disconnect or unsubscribe, and cancels associated command connections and local tasks even during a database outage. Invalid membership or Home fencing still causes immediate isolation.
 
 ## Nodes, Version, and Certificates
 
@@ -497,6 +499,7 @@ Example response:
       "node_name": "primary-cpa",
       "connected_time": "2026-05-27T10:30:00Z",
       "last_seen_at": "2026-05-27T10:30:02Z",
+      "last_heartbeat_at": "2026-05-27T10:30:03Z",
       "client_count": 1,
       "healthy": true,
       "home_id": "10.0.0.10:8327",
@@ -526,6 +529,7 @@ Example response:
 | `nodes[].ip` | string | Node IP address. |
 | `nodes[].connected_time` | string | First connection time for the active node entry. |
 | `nodes[].last_seen_at` | string | Time when the serving Home last refreshed the derived `cpa_node` snapshot. |
+| `nodes[].last_heartbeat_at` | string | Last persisted heartbeat for the active membership. On legacy connections Home can refresh it without receiving CPA traffic. |
 | `nodes[].client_count` | integer | Active RESP subscription connection count from this IP. |
 | `nodes[].healthy` | boolean | Whether the CPA membership heartbeat and its exact serving Home incarnation are both healthy. Plugin reports do not affect this field. |
 | `nodes[].home_id` | string | Home node identity serving this CPA node, formatted as `home_ip:home_port`. |
@@ -542,7 +546,9 @@ Example response:
 
 ### GET `/topology`
 
-Returns a Home + CPA topology snapshot for the database-backed Home runtime. Active ownership comes from `cpa_node_membership`; `cpa_node` is a derived diagnostic snapshot. Subscription snapshots that do not match the membership fingerprint and complete `(HomeIP, HomePort, HomeStartedAt)` owner are shown as `draining`, not as active CPAs.
+Returns a Home and CPA topology snapshot from the shared database. Active ownership comes from `cpa_node_membership`. The `cpa_node` table holds diagnostic snapshots. A subscription snapshot is `draining` if its fingerprint or full `(HomeIP, HomePort, HomeStartedAt)` owner differs from the active membership.
+
+The topology reports the elected master only while its process is active and its lease is valid. A returning Home joins as a follower while another process holds a valid lease. Only the lease holder can renew its lease. When no eligible process holds a valid lease, the first eligible Home to acquire the election lock and commit the election becomes master.
 
 Input: none.
 
@@ -582,6 +588,7 @@ Example response:
     "client_count": 1,
     "started_at": "2026-05-27T10:00:00Z",
     "last_seen_at": "2026-05-27T10:30:02Z",
+    "lease_until": "2026-05-27T10:30:22Z",
     "cpa_count": 1,
     "healthy_cpa_count": 1,
     "stale_cpa_count": 0,
@@ -600,6 +607,7 @@ Example response:
       "client_count": 1,
       "started_at": "2026-05-27T10:00:00Z",
       "last_seen_at": "2026-05-27T10:30:02Z",
+      "lease_until": "2026-05-27T10:30:22Z",
       "cpa_count": 1,
       "healthy_cpa_count": 1,
       "stale_cpa_count": 0,
@@ -613,6 +621,7 @@ Example response:
       "ip": "192.0.2.10",
       "connected_time": "2026-05-27T10:05:00Z",
       "last_seen_at": "2026-05-27T10:30:02Z",
+      "last_heartbeat_at": "2026-05-27T10:30:03Z",
       "client_count": 1,
       "state": "active",
       "health": "healthy",
@@ -639,20 +648,21 @@ Example response:
 | `summary.unknown_cpa_count` | integer | Active CPAs whose exact serving Home incarnation cannot be determined. |
 | `summary.plugin_attention_count` | integer | CPA nodes with missing, partial, or failed plugin reports when plugin reports are required. |
 | `summary.attention_count` | integer | Combined operational attention count: stale/unknown Home nodes, CPA nodes needing attention counted once each, plus missing master. |
-| `summary.missing_master` | boolean | Whether no healthy Home can currently be selected as master. |
-| `summary.stale_after_seconds` | integer | Home heartbeat timeout used to classify Home health and select the current master. CPA health additionally uses each membership's CPA heartbeat timeout. |
+| `summary.missing_master` | boolean | True when no live Home process holds a valid master lease, even if other Homes are healthy. |
+| `summary.stale_after_seconds` | integer | Home heartbeat timeout used for health and lease validation. Each CPA membership has its own heartbeat timeout. |
 | `summary.retention_after_seconds` | integer | Topology snapshot retention window. Records older than this are omitted from `homes[]` and `cpas[]`. |
 | `management.home_id` | string | Current Management runtime Home identity, formatted as `home_ip:home_port`. |
 | `management.home_ip` | string | Current Management runtime Home IP or advertised cluster identity. |
 | `management.home_port` | integer | Current Management runtime Home port. |
-| `master` | object/null | Currently selected healthy Home master, or `null` if no healthy master is available. |
+| `master` | object/null | Home with a valid term, unexpired lease and matching active process identity, or `null` if none qualifies. |
 | `homes[]` | array | Home nodes as first-class topology resources. |
 | `homes[].id` | string | Home identity formatted as `ip:port`. |
 | `homes[].ip` | string | Home IP or advertised cluster identity. |
 | `homes[].port` | integer | Home cluster/RESP port. |
 | `homes[].role` | string | `master`, `follower`, or `unknown`. |
-| `homes[].is_master` | boolean | Whether this Home is the currently selected healthy master. Stale Home nodes are never marked current master. |
-| `homes[].reported_master` | boolean | Last master flag reported by that Home heartbeat. |
+| `homes[].is_master` | boolean | Whether this Home holds the current valid master lease. |
+| `homes[].reported_master` | boolean | Stored `cluster.is_master` flag. This flag alone can outlive the lease. |
+| `homes[].lease_until` | string | Lease expiry, present only on the current master and also returned as `master.lease_until`. |
 | `homes[].health` | string | `healthy`, `stale`, or `unknown`. |
 | `homes[].healthy` | boolean | Whether `homes[].health` is `healthy`. |
 | `homes[].client_count` | integer | Total active CPA config subscriptions reported by that Home. |
@@ -668,6 +678,7 @@ Example response:
 | `cpas[].ip` | string | CPA node IP address observed by its serving Home. |
 | `cpas[].connected_time` | string | First observed active connection time for this CPA snapshot on its serving Home. |
 | `cpas[].last_seen_at` | string | Last time the serving Home refreshed this derived snapshot. |
+| `cpas[].last_heartbeat_at` | string/null | Same as `nodes[].last_heartbeat_at` for an active membership. A draining snapshot returns `null`. |
 | `cpas[].client_count` | integer | Active RESP subscription count represented by this CPA snapshot. |
 | `cpas[].state` | string | `active` when the subscription and authoritative membership owner match; otherwise `draining`. |
 | `cpas[].health` | string | `healthy`, `stale`, or `unknown`. |

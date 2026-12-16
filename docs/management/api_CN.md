@@ -457,7 +457,9 @@ Home 在数据库和下发配置中保留兼容的
 
 所有 duration 必须为正数。Home 还要求 `node.heartbeat-timeout + reclaim-grace > cpa-heartbeat-timeout + cpa-cancel-bound`，duration 求和溢出也会被视为无效。存在状态为 `active` 或 `canceling` 的 CPA membership 时，仅对 `cpa-heartbeat-timeout`、`cpa-cancel-bound`、`reclaim-grace` 或 `cleanup-interval` 的变更返回 `lifecycle configuration is in use`；完全相同的配置会按未变更接受，非安全时序调优字段仍可更新。
 
-订阅仅在 Home 成功持久化存活状态后续期心跳期限。临时数据库超时会跳过 PONG，不立即隔离订阅；但如果在该 membership 的 `cpa-heartbeat-timeout` 内始终未能成功持久化，Home 会独立计时并隔离该精确 lifetime。期限由 lifetime 持有：订阅断线或退订不能取消期限，且期限在客户端数量同步或初始消息发送之前注册。即使数据库不可用，到期也会取消关联命令连接和本地任务。配置/集群消息和 RTT 回显均不能延长期限；明确的 membership 失效或 Home fencing 仍立即触发隔离。此 Home 侧保护兼容现有 CPA 客户端；更新后的 CPA 客户端同样仅允许有效心跳 PONG 续期接收期限。
+Home 在下发的配置中声明 `home-heartbeat-protocol: 1`。支持该协议的 CPA 在配置订阅参数末尾追加 `home-heartbeat/1`，默认每秒发送一次 `PING home-heartbeat/1`。Home 校验 membership 并成功持久化心跳后才返回带相同载荷的 PONG。CPA 仅在收到该 PONG 后延长接收期限。配置推送、集群消息和 RTT 探测均不能为任一端续期。任一端不支持该协议时，连接沿用由 Home 定时发起的旧心跳。双方均升级后才能可靠识别静默失联的 CPA。
+
+临时数据库超时时，Home 跳过本次 PONG。若在 `cpa-heartbeat-timeout` 内一直未能成功持久化心跳，Home 会隔离该连接对应的 lifetime。计时在同步客户端数量与发送初始消息之前开始，断线或退订不会取消计时。即使数据库不可用，到期也会取消关联命令连接和本地任务。明确的 membership 失效或 Home 被隔离仍立即触发连接隔离。
 
 ## 节点、版本和证书
 
@@ -496,6 +498,7 @@ Home 在数据库和下发配置中保留兼容的
       "node_name": "primary-cpa",
       "connected_time": "2026-05-27T10:30:00Z",
       "last_seen_at": "2026-05-27T10:30:02Z",
+      "last_heartbeat_at": "2026-05-27T10:30:03Z",
       "client_count": 1,
       "healthy": true,
       "home_id": "10.0.0.10:8327",
@@ -525,6 +528,7 @@ Home 在数据库和下发配置中保留兼容的
 | `nodes[].ip` | string | 节点 IP 地址。 |
 | `nodes[].connected_time` | string | 当前活跃节点条目的首次连接时间。 |
 | `nodes[].last_seen_at` | string | 服务 Home 最近一次刷新派生 `cpa_node` 快照的时间。 |
+| `nodes[].last_heartbeat_at` | string | 活动 membership 最近一次持久化的心跳时间。使用旧协议时，即使没有收到 CPA 消息，Home 也可能刷新该时间。 |
 | `nodes[].client_count` | integer | 当前 IP 下活跃 RESP 订阅连接数。 |
 | `nodes[].healthy` | boolean | CPA membership heartbeat 与精确服务 Home incarnation 是否都健康；插件上报不影响此字段。 |
 | `nodes[].home_id` | string | 当前服务此 CPA 的 Home 节点身份，格式为 `home_ip:home_port`。 |
@@ -541,7 +545,9 @@ Home 在数据库和下发配置中保留兼容的
 
 ### GET `/topology`
 
-返回数据库态 Home runtime 的 Home + CPA 拓扑快照。活动 owner 以 `cpa_node_membership` 为准，`cpa_node` 仅是派生诊断快照。subscription 快照若没有同时匹配 membership fingerprint 和完整 `(HomeIP, HomePort, HomeStartedAt)` owner，只会显示为 `draining`，不会计为活动 CPA。
+返回共享数据库中的 Home 和 CPA 拓扑快照。活动连接的归属以 `cpa_node_membership` 为准，`cpa_node` 保存用于诊断的快照。订阅快照的证书指纹或完整的 `(HomeIP, HomePort, HomeStartedAt)` 归属信息与活动 membership 不匹配时，快照显示为 `draining`。
+
+只有当选主进程仍然活跃且租约有效时，拓扑才会显示当前 master。其他进程持有有效租约期间，恢复通信的 Home 以从节点身份加入。只有持有租约的进程可以续租。没有合格进程持有有效租约时，最先获得选主锁并成功提交选举事务的合格 Home 成为主节点。
 
 输入：无。
 
@@ -581,6 +587,7 @@ Home 在数据库和下发配置中保留兼容的
     "client_count": 1,
     "started_at": "2026-05-27T10:00:00Z",
     "last_seen_at": "2026-05-27T10:30:02Z",
+    "lease_until": "2026-05-27T10:30:22Z",
     "cpa_count": 1,
     "healthy_cpa_count": 1,
     "stale_cpa_count": 0,
@@ -599,6 +606,7 @@ Home 在数据库和下发配置中保留兼容的
       "client_count": 1,
       "started_at": "2026-05-27T10:00:00Z",
       "last_seen_at": "2026-05-27T10:30:02Z",
+      "lease_until": "2026-05-27T10:30:22Z",
       "cpa_count": 1,
       "healthy_cpa_count": 1,
       "stale_cpa_count": 0,
@@ -612,6 +620,7 @@ Home 在数据库和下发配置中保留兼容的
       "ip": "192.0.2.10",
       "connected_time": "2026-05-27T10:05:00Z",
       "last_seen_at": "2026-05-27T10:30:02Z",
+      "last_heartbeat_at": "2026-05-27T10:30:03Z",
       "client_count": 1,
       "state": "active",
       "health": "healthy",
@@ -638,20 +647,21 @@ Home 在数据库和下发配置中保留兼容的
 | `summary.unknown_cpa_count` | integer | 无法确认精确服务 Home incarnation 的活动 CPA 数。 |
 | `summary.plugin_attention_count` | integer | 插件上报为必需时，插件状态缺失、部分上报或失败的 CPA 节点数量。 |
 | `summary.attention_count` | integer | 合计关注数量：stale/unknown Home 节点、需要关注的 CPA 节点各计一次，再加缺失 master。 |
-| `summary.missing_master` | boolean | 当前是否无法选出健康 Home master。 |
-| `summary.stale_after_seconds` | integer | 用于判断 Home 节点健康状态及选择当前 master 的 heartbeat timeout；CPA 健康状态还会使用各 membership 自身的 CPA heartbeat timeout。 |
+| `summary.missing_master` | boolean | 没有存活的 Home 进程持有有效主租约时为 true，即使其他 Home 健康。 |
+| `summary.stale_after_seconds` | integer | 判定 Home 健康状态和校验租约所用的心跳超时时间。各 CPA membership 有独立的心跳超时时间。 |
 | `summary.retention_after_seconds` | integer | 拓扑快照保留窗口；早于该窗口的记录不会出现在 `homes[]` 和 `cpas[]` 中。 |
 | `management.home_id` | string | 当前 Management runtime 的 Home 身份，格式为 `home_ip:home_port`。 |
 | `management.home_ip` | string | 当前 Management runtime 的 Home IP 或集群广播身份。 |
 | `management.home_port` | integer | 当前 Management runtime 的 Home 端口。 |
-| `master` | object/null | 当前选出的健康 Home master；没有健康 master 时为 `null`。 |
+| `master` | object/null | 任期有效、租约未过期且精确匹配活动进程身份的 Home，没有符合条件的节点时为 `null`。 |
 | `homes[]` | array | Home 节点一等拓扑资源。 |
 | `homes[].id` | string | Home 身份，格式为 `ip:port`。 |
 | `homes[].ip` | string | Home IP 或集群广播身份。 |
 | `homes[].port` | integer | Home cluster/RESP 端口。 |
 | `homes[].role` | string | `master`、`follower` 或 `unknown`。 |
-| `homes[].is_master` | boolean | 此 Home 是否为当前选出的健康 master；stale Home 不会被标记为当前 master。 |
-| `homes[].reported_master` | boolean | 此 Home 最近一次 heartbeat 上报的 master 标记。 |
+| `homes[].is_master` | boolean | 此 Home 是否持有当前有效的主租约。 |
+| `homes[].reported_master` | boolean | 数据库中的 `cluster.is_master` 标记。租约到期后该标记仍可能为真。 |
+| `homes[].lease_until` | string | 主租约到期时间，仅当前 master 返回该字段，同时见 `master.lease_until`。 |
 | `homes[].health` | string | `healthy`、`stale` 或 `unknown`。 |
 | `homes[].healthy` | boolean | `homes[].health` 是否为 `healthy`。 |
 | `homes[].client_count` | integer | 此 Home 上报的活跃 CPA config subscription 总数。 |
@@ -667,6 +677,7 @@ Home 在数据库和下发配置中保留兼容的
 | `cpas[].ip` | string | 服务它的 Home 观测到的 CPA 节点 IP。 |
 | `cpas[].connected_time` | string | 此 CPA 快照在服务它的 Home 上首次观测到活跃连接的时间。 |
 | `cpas[].last_seen_at` | string | 服务 Home 最近一次刷新此派生快照的时间。 |
+| `cpas[].last_heartbeat_at` | string/null | 活动 membership 的含义同 `nodes[].last_heartbeat_at`。正在清理的快照（`draining`）返回 `null`。 |
 | `cpas[].client_count` | integer | 此 CPA 快照代表的活跃 RESP 订阅数。 |
 | `cpas[].state` | string | subscription 与权威 membership owner 匹配时为 `active`，否则为 `draining`。 |
 | `cpas[].health` | string | `healthy`、`stale` 或 `unknown`。 |
