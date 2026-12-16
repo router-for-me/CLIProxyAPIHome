@@ -548,7 +548,7 @@ Example response:
 
 Returns a Home and CPA topology snapshot from the shared database. Active ownership comes from `cpa_node_membership`. The `cpa_node` table holds diagnostic snapshots. A subscription snapshot is `draining` if its fingerprint or full `(HomeIP, HomePort, HomeStartedAt)` owner differs from the active membership.
 
-The topology reports the elected master only while its process is active and its lease is valid. A returning Home joins as a follower while another process holds a valid lease. If a new election is needed, Home selects the earliest started eligible process and breaks ties by address.
+The topology reports the elected master only while its process is active and its lease is valid. A returning Home joins as a follower while another process holds a valid lease. Only the lease holder can renew its lease. When no eligible process holds a valid lease, the first eligible Home to acquire the election lock and commit the election becomes master.
 
 Input: none.
 

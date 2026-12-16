@@ -42,9 +42,7 @@ func (t *gateTransactionTrace) transaction(ctx context.Context, db *gorm.DB, fn 
 	// immutable values since the transaction is still updating the trace.
 	operation, startedAt := t.operation, t.startedAt
 	pending := time.AfterFunc(2*lifecycleLockTimeout, func() {
-		log.WithFields(log.Fields{
-			"operation": operation, "elapsed_ms": time.Since(startedAt).Milliseconds(),
-		}).Warn("cluster transaction still running")
+		log.Warnf("cluster transaction still running | operation=%s elapsed_ms=%d", operation, time.Since(startedAt).Milliseconds())
 	})
 	defer pending.Stop()
 	errTransaction := t.observeTransaction(ctx, db, func(tx *gorm.DB) error {

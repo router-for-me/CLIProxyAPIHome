@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -513,7 +512,6 @@ func (c *Coordinator) elect(ctx context.Context, home HomeIncarnationID) error {
 		return errDB
 	}
 	var localDeadline time.Time
-	var elected ClusterNodeRecord
 	trace := gateTransactionTrace{Interface: db.Logger, operation: "election", startedAt: time.Now()}
 	errTransaction := trace.transaction(ctx, db, func(tx *gorm.DB) error {
 		// Only pin our own identity. Locking every candidate would let a
@@ -534,32 +532,32 @@ func (c *Coordinator) elect(ctx context.Context, home HomeIncarnationID) error {
 			Find(&liveNodes).Error; errFind != nil {
 			return errFind
 		}
-		// A returning older process must not preempt a valid lease. Use the
-		// deterministic startup order only when a new master is needed.
-		selfLive := false
-		for _, candidate := range liveNodes {
+		// Heartbeats establish eligibility, not leadership. Only the holder
+		// can renew its lease; otherwise the first eligible contender claims it.
+		var self *ClusterNodeRecord
+		leasedElsewhere := false
+		for i := range liveNodes {
+			candidate := &liveNodes[i]
 			if candidate.matches(home) {
-				selfLive = true
-			}
-			if candidate.IsMaster && gate.validFor(rebalanceHomeKey(candidate.incarnation()), now) {
-				elected = candidate
+				self = candidate
+			} else if gate.validFor(rebalanceHomeKey(candidate.incarnation()), now) {
+				leasedElsewhere = true
 			}
 		}
-		if !selfLive {
+		if self == nil {
 			return ErrHomeIncarnationInactive
 		}
-		if !elected.IsMaster {
-			sortClusterNodes(liveNodes)
-			elected = liveNodes[0]
+		if leasedElsewhere {
+			return nil
 		}
-		masterKey := rebalanceHomeKey(elected.incarnation())
+		masterKey := rebalanceHomeKey(home)
 		updates := make(map[string]any)
 		if !gate.validFor(masterKey, now) {
 			updates["term"] = gate.Term + 1
 			updates["master_key"] = masterKey
 			updates["last_balance_at"] = time.Time{}
 		}
-		leaseUntil := elected.LastSeenAt.Add(c.heartbeatTimeout)
+		leaseUntil := self.LastSeenAt.Add(c.heartbeatTimeout)
 		localDeadline = leaseStart.Add(leaseUntil.Sub(now))
 		if !gate.LeaseUntil.Equal(leaseUntil) {
 			updates["lease_until"] = leaseUntil
@@ -571,8 +569,8 @@ func (c *Coordinator) elect(ctx context.Context, home HomeIncarnationID) error {
 		}
 		// Preserve the incumbent flag without a clear/set write on every heartbeat.
 		return tx.Model(&ClusterNodeRecord{}).
-			Where("COALESCE(is_master, FALSE) <> (ip = ? AND port = ? AND started_at = ?)", elected.IP, elected.Port, elected.StartedAt).
-			Update("is_master", gorm.Expr("ip = ? AND port = ? AND started_at = ?", elected.IP, elected.Port, elected.StartedAt)).Error
+			Where("COALESCE(is_master, FALSE) <> (ip = ? AND port = ? AND started_at = ?)", home.IP, home.Port, home.StartedAt).
+			Update("is_master", gorm.Expr("ip = ? AND port = ? AND started_at = ?", home.IP, home.Port, home.StartedAt)).Error
 	})
 	trace.logResult(errTransaction)
 	if errTransaction != nil {
@@ -582,11 +580,11 @@ func (c *Coordinator) elect(ctx context.Context, home HomeIncarnationID) error {
 			c.electionFailures++
 			failures, lastSuccess := c.electionFailures, c.lastElectionSuccess
 			c.mu.Unlock()
-			entry := log.WithField("consecutive_failures", failures)
+			lastSuccessAt := "never"
 			if !lastSuccess.IsZero() {
-				entry = entry.WithField("last_success_at", lastSuccess)
+				lastSuccessAt = lastSuccess.Format(time.RFC3339Nano)
 			}
-			entry.Warn("cluster election unavailable, retrying after the next heartbeat")
+			log.Warnf("cluster election unavailable, retrying after the next heartbeat | consecutive_failures=%d last_success_at=%s", failures, lastSuccessAt)
 			return nil
 		}
 		return errTransaction
@@ -595,8 +593,7 @@ func (c *Coordinator) elect(ctx context.Context, home HomeIncarnationID) error {
 	c.electionFailures = 0
 	c.lastElectionSuccess = time.Now().UTC()
 	c.mu.Unlock()
-	self := elected.matches(home)
-	c.setMasterFor(self && ctx.Err() == nil, time.Until(localDeadline))
+	c.setMasterFor(!localDeadline.IsZero() && ctx.Err() == nil, time.Until(localDeadline))
 	return nil
 }
 
@@ -686,16 +683,6 @@ func (c *Coordinator) notifyMasterChanged(master bool) {
 	if callback != nil {
 		callback(master)
 	}
-}
-
-// sortClusterNodes sorts a cluster nodes.
-func sortClusterNodes(nodes []ClusterNodeRecord) {
-	sort.Slice(nodes, func(i, j int) bool {
-		if !nodes[i].StartedAt.Equal(nodes[j].StartedAt) {
-			return nodes[i].StartedAt.Before(nodes[j].StartedAt)
-		}
-		return nodeSortKey(nodes[i]) < nodeSortKey(nodes[j])
-	})
 }
 
 // nodeSortKey handles a node sort key.

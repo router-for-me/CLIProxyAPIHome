@@ -111,6 +111,63 @@ func TestCoordinatorRecoversFromElectionTimeoutButStopsWhenFenced(t *testing.T) 
 	}
 }
 
+func TestFollowerCannotRenewAnotherHomesLease(t *testing.T) {
+	for _, backend := range []struct {
+		name string
+		repo func(*testing.T) *Repository
+	}{{"sqlite", newCredentialFoundationTestRepository}, {"postgres", newPostgresQuiescenceRepository}} {
+		t.Run(backend.name, func(t *testing.T) {
+			f := seedRebalanceFixture(t, backend.repo(t), 0)
+			ctx := t.Context()
+			owner, follower := f.coordinators[0], f.coordinators[1]
+			var gate ClusterMasterGateRecord
+			if errRead := f.repo.db.First(&gate, 1).Error; errRead != nil {
+				t.Fatal(errRead)
+			}
+			// The owner's process heartbeat succeeds but its election times out.
+			var once sync.Once
+			if errRegister := f.repo.db.Callback().Query().Before("gorm:query").Register("test:owner-election-timeout", func(tx *gorm.DB) {
+				if tx.Statement.Table == "cluster_master_gate" {
+					once.Do(func() { tx.AddError(context.DeadlineExceeded) })
+				}
+			}); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			if errBeat := owner.heartbeatAndElect(ctx, f.homes[0]); errBeat != nil || owner.IsMaster() {
+				t.Fatalf("owner did not demote on timeout: %v", errBeat)
+			}
+			// Shorten the lease without making the owner's heartbeat stale.
+			until := gate.LeaseUntil.Add(-5 * time.Second)
+			if errUpdate := f.repo.db.Model(&gate).Update("lease_until", until).Error; errUpdate != nil {
+				t.Fatal(errUpdate)
+			}
+			if errBeat := follower.heartbeatAndElect(ctx, f.homes[1]); errBeat != nil {
+				t.Fatal(errBeat)
+			}
+			master, lease, errLease := f.repo.CurrentMasterLease(ctx, defaultHeartbeatTimeout)
+			if errLease != nil || master == nil || !master.matches(f.homes[0]) || !lease.Equal(until) || follower.IsMaster() {
+				t.Fatalf("follower extended or preempted the incumbent lease: %v, %v", lease, errLease)
+			}
+			if errExpire := f.repo.db.Model(&gate).Update("lease_until", time.Unix(1, 0)).Error; errExpire != nil {
+				t.Fatal(errExpire)
+			}
+			if errBeat := follower.heartbeatAndElect(ctx, f.homes[1]); errBeat != nil {
+				t.Fatal(errBeat)
+			}
+			var after ClusterMasterGateRecord
+			if errRead := f.repo.db.First(&after, 1).Error; errRead != nil {
+				t.Fatal(errRead)
+			}
+			if !follower.IsMaster() || after.Term != gate.Term+1 || after.MasterKey != rebalanceHomeKey(f.homes[1]) {
+				t.Fatal("follower failed to claim the expired lease for itself")
+			}
+			if errBeat := owner.heartbeatAndElect(ctx, f.homes[0]); errBeat != nil || owner.IsMaster() {
+				t.Fatalf("recovered owner preempted the new master: %v", errBeat)
+			}
+		})
+	}
+}
+
 func TestReplacedCoordinatorCannotOverwriteNewProcess(t *testing.T) {
 	repo := newCredentialFoundationTestRepository(t)
 	node := NodeIdentity{IP: "home-a", Port: 8327}
