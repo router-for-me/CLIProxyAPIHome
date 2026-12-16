@@ -365,6 +365,8 @@ Home 将 `observability.usage.usage-statistics-enabled` 规范化为 `true`。�
 
 Home 会加载全部三类目录，并将完整 `models` 子树下发给 CPA 节点，节点通过 `codex-catalog` 选择 Codex 客户端目录。Home 模式的 CPA 节点从 Home 获取通用及 Devin 模型列表，忽略节点自身的 `catalog` 和 `devin-catalog` 来源。通过现有 v8 配置或配置子树接口（例如 `/config/models`）修改这些字段。
 
+对于 Codex OAuth 套餐，只有上游模型 ID 与 `codex-catalog` 中的模板 slug 完全匹配，且模板声明 `supports_reasoning_effort_updates: true` 时，`/models` 和 `/routing/model-definitions/:channel` 才返回 `support_configuration_update: true`，否则省略该字段。通用目录中的旧标记不再生效。Codex API Key 模型仍使用各自的 `support-configuration-update` 配置。
+
 ### Payload 和 OAuth Provider 子树
 
 Payload 规则使用 `/config/requests/payload`，Antigravity OAuth 配置使用 `/config/oauth/providers/antigravity`。二者都遵循上述配置树规则：直接返回值、对象递归合并、数组整体替换、保留 `null`。

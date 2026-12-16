@@ -9,7 +9,7 @@ require (
 	github.com/go-webauthn/webauthn v0.17.4
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.9.2
-	github.com/router-for-me/CLIProxyAPI/v8 v8.1.27
+	github.com/router-for-me/CLIProxyAPI/v8 v8.1.28-0.20261216005820-365b0e92952e
 	github.com/sirupsen/logrus v1.9.3
 	github.com/tidwall/gjson v1.18.0
 	github.com/tidwall/sjson v1.2.5

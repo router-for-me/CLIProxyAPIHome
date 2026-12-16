@@ -1,10 +1,66 @@
 package registry
 
 import (
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/MoeForge/moego/ojson"
 )
+
+func TestCodexEffortUpdatesFollowClientCatalog(t *testing.T) {
+	original := GetCodexClientModelsJSON()
+	t.Cleanup(func() {
+		if _, err := codexCatalogUpdater.publish(original); err != nil {
+			t.Error(err)
+		}
+		if _, err := publishCatalogBytes(embeddedModelsJSON); err != nil {
+			t.Error(err)
+		}
+	})
+	const id = "gpt-6.3-astra"
+	assertPlan := func(channel, model string, want bool) {
+		t.Helper()
+		info := LookupStaticModelInfoByChannel(model, channel)
+		if info == nil || info.SupportConfigurationUpdate != want {
+			t.Fatalf("%s/%s = %+v, want support %t", channel, model, info, want)
+		}
+	}
+	assertPlan("codex-team", id, true)
+	assertPlan("codex-plus", id, true)
+	assertPlan("codex-free", "gpt-6-chat-thinking", false)
+	before := getModels()
+	// Removing the template revokes support across all plans.
+	doc := ojson.NewDoc(slices.Clone(original))
+	for i, entry := range doc.Get("models").Array() {
+		if entry.Get("slug").String() == id {
+			if err := doc.Delete(fmt.Sprintf("models.%d", i)); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	providers, err := codexCatalogUpdater.publish(doc.Bytes())
+	if err != nil || !slices.Equal(providers, []string{"codex"}) {
+		t.Fatalf("client refresh = (%v, %v)", providers, err)
+	}
+	assertPlan("codex-team", id, false)
+	assertPlan("codex-plus", id, false)
+	if providers, err = publishCatalogBytes(embeddedModelsJSON); err != nil || len(providers) != 0 {
+		t.Fatalf("reloading plan definitions changed support: %v, %v", providers, err)
+	}
+	assertPlan("codex-free", "gpt-6-chat-thinking", false)
+	if old := findStaticModel(before.CodexPlus, id); old == nil || !old.SupportConfigurationUpdate {
+		t.Fatal("client refresh changed the previous snapshot")
+	}
+	if providers, err = codexCatalogUpdater.publish(original); err != nil || !slices.Equal(providers, []string{"codex"}) {
+		t.Fatalf("restoring client catalog = (%v, %v)", providers, err)
+	}
+	assertPlan("codex-plus", id, true)
+	assertPlan("codex-team", id, true)
+}
 
 func TestCodexModeOnlyCatalogChange(t *testing.T) {
 	model := &ModelInfo{ID: "test", Thinking: &ThinkingSupport{Levels: []string{"high"}, Modes: []string{"ultra"}}}
@@ -13,8 +69,9 @@ func TestCodexModeOnlyCatalogChange(t *testing.T) {
 	if model.Thinking.Modes[0] != "ultra" {
 		t.Fatal("cloned modes share storage with the catalog")
 	}
-	before := &staticModelsJSON{CodexPlus: []*ModelInfo{model}}
-	after := &staticModelsJSON{CodexPlus: []*ModelInfo{updated}}
+	before, after := &staticModelsJSON{}, &staticModelsJSON{}
+	before.CodexPlus = []*ModelInfo{model}
+	after.CodexPlus = []*ModelInfo{updated}
 	if got := detectChangedProviders(before, after); !reflect.DeepEqual(got, []string{"codex"}) {
 		t.Fatalf("changed providers = %v, want [codex]", got)
 	}

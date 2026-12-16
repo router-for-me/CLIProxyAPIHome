@@ -3,6 +3,7 @@ package home
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -112,10 +113,13 @@ func (r *Runtime) loadClusterAuths(ctx context.Context, adapter ClusterAdapter) 
 	return nil
 }
 
-// registerModelRefreshCallback handles a register model refresh callback.
 func (r *Runtime) registerModelRefreshCallback() {
-	// Resolve credential context before calling upstream OAuth services.
+	// Independent catalog updaters must not register an older snapshot last.
+	var refreshMu sync.Mutex
 	registry.SetModelRefreshCallback(func(changedProviders []string) {
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
+
 		if r == nil || r.coreManager == nil || len(changedProviders) == 0 {
 			return
 		}

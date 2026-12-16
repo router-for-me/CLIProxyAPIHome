@@ -365,6 +365,8 @@ The `models` configuration subtree accepts `catalog`, `codex-catalog`, and `devi
 
 All three catalogs are loaded by Home. The complete `models` subtree is also distributed to CPA nodes, where `codex-catalog` selects the Codex client catalog. Home-mode CPA nodes obtain their general and Devin model lists from Home and ignore their `catalog` and `devin-catalog` sources. Update these fields through the existing v8 config or config-subtree endpoints (for example, `/config/models`).
 
+For Codex OAuth plans, `/models` and `/routing/model-definitions/:channel` report `support_configuration_update: true` only when the exact upstream model ID matches a `codex-catalog` template with `supports_reasoning_effort_updates: true`. Otherwise the field is omitted. This overrides legacy flags in the general catalog. Codex API-key models still use their own `support-configuration-update` setting.
+
 ### Payload and OAuth Provider Subtrees
 
 Use `/config/requests/payload` for payload rules and `/config/oauth/providers/antigravity` for Antigravity OAuth options. Both follow the tree rules above, including raw responses, recursive object patching, whole-list replacement, and retained `null` values.
