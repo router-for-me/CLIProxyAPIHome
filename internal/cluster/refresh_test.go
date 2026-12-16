@@ -27,17 +27,10 @@ func markRefreshTestMaster(t *testing.T, repo *Repository, coordinator *Coordina
 	if repo == nil || coordinator == nil {
 		t.Fatal("refresh test master is unavailable")
 	}
-	now := time.Now().UTC()
-	if errCreate := repo.db.Create(&ClusterNodeRecord{
-		IP:         coordinator.node.IP,
-		Port:       coordinator.node.Port,
-		IsMaster:   true,
-		StartedAt:  coordinator.node.StartedAt,
-		LastSeenAt: now,
-	}).Error; errCreate != nil {
-		t.Fatalf("create refresh test master: %v", errCreate)
+	if errInit := coordinator.Initialize(t.Context()); errInit != nil {
+		t.Fatal(errInit)
 	}
-	coordinator.setMaster(true)
+	t.Cleanup(func() { coordinator.setMaster(false) })
 }
 
 func TestNewRefreshControllerStoresForwardTLSConfig(t *testing.T) {

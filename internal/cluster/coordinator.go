@@ -4,16 +4,21 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/node"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -47,14 +52,16 @@ type Coordinator struct {
 	startupRecovery   StartupRecovery
 	snapshotRefresh   chan struct{}
 
-	mu               sync.RWMutex
-	masterCallbackMu sync.Mutex
-	isMaster         bool
-	masterKnown      bool
-	masterLease      uint64
-	masterTimer      *time.Timer
-	initialized      bool
-	homeIncarnation  HomeIncarnationID
+	mu                  sync.RWMutex
+	masterCallbackMu    sync.Mutex
+	isMaster            bool
+	masterKnown         bool
+	masterLease         uint64
+	masterTimer         *time.Timer
+	lastElectionSuccess time.Time
+	electionFailures    int
+	initialized         bool
+	homeIncarnation     HomeIncarnationID
 }
 
 type NodeIdentity struct {
@@ -117,11 +124,13 @@ func (c *Coordinator) Initialize(ctx context.Context) error {
 	if _, errEnsure := c.repo.EnsureLifecycleConfig(ctx, c.heartbeatTimeout); errEnsure != nil {
 		return errEnsure
 	}
-	if errCreate := db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&ClusterMasterGateRecord{ID: 1}).Error; errCreate != nil {
-		return errCreate
-	}
-	if errCreate := db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&ClusterRebalanceGateRecord{ID: 1}).Error; errCreate != nil {
-		return errCreate
+	if errSeed := runLifecycleTransaction(ctx, db, func(tx *gorm.DB) error {
+		if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ClusterMasterGateRecord{ID: 1}).Error; errCreate != nil {
+			return errCreate
+		}
+		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ClusterRebalanceGateRecord{ID: 1}).Error
+	}); errSeed != nil {
+		return errSeed
 	}
 	incarnation, errRegister := c.repo.RegisterHomeIncarnation(ctx, c.node.IP, c.node.Port, []string{"credential_concurrency_foundation_v1", "credential_concurrency_limits_v2", rebalanceCapability, rebalanceLatencyCapability})
 	if errRegister != nil {
@@ -266,36 +275,77 @@ func (c *Coordinator) Start(ctx context.Context) error {
 		<-snapshotDone
 	}()
 
-	heartbeatTicker := time.NewTicker(c.heartbeatInterval)
-	defer heartbeatTicker.Stop()
+	// Keep at most one pending election. A slow or failed election must never
+	// prevent the next process heartbeat or spawn overlapping elections.
+	defer c.setMaster(false)
+	workers, runCtx := errgroup.WithContext(ctx)
+	elections := make(chan HomeIncarnationID, 1)
+	workers.Go(func() error {
+		return c.runHeartbeatLoop(runCtx, elections)
+	})
+	workers.Go(func() error {
+		for {
+			select {
+			case <-runCtx.Done():
+				return nil
+			case home := <-elections:
+				if errElect := c.elect(runCtx, home); errElect != nil && runCtx.Err() == nil {
+					return errElect
+				}
+			}
+		}
+	})
+	return workers.Wait()
+}
+
+func (c *Coordinator) runHeartbeatLoop(ctx context.Context, elections chan<- HomeIncarnationID) error {
+	ticker := time.NewTicker(c.heartbeatInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			c.setMaster(false)
 			return nil
-		case <-heartbeatTicker.C:
+		case <-ticker.C:
+			home, errHeartbeat := c.heartbeatHomeIncarnation(ctx)
 			if ctx.Err() != nil {
-				c.setMaster(false)
 				return nil
 			}
-			incarnation, errHeartbeat := c.heartbeatHomeIncarnation(ctx)
 			if errHeartbeat != nil {
-				c.setMaster(false)
-				if ctx.Err() != nil {
-					return nil
+				if !retryableCoordinatorError(errHeartbeat) {
+					return errHeartbeat
 				}
-				return errHeartbeat
-			}
-			if errBeat := c.heartbeatAndElect(ctx, incarnation); errBeat != nil {
 				c.setMaster(false)
-				if ctx.Err() != nil {
-					return nil
-				}
-				return errBeat
+				log.Warn("cluster heartbeat unavailable, retrying on the next tick")
+				continue
 			}
 			c.requestCPANodeSnapshotRefresh()
+			select {
+			case elections <- home:
+			default:
+			}
 		}
 	}
+}
+
+// Only retry known transient failures. Invalid identities and fencing are final.
+func retryableCoordinatorError(err error) bool {
+	if errors.Is(err, ErrHomeIncarnationFenced) || errors.Is(err, ErrHomeIncarnationInactive) || errors.Is(err, ErrHomeIncarnationNotFound) {
+		return false
+	}
+	if IsLifecycleTimeout(err) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "40001", "40P01", "53300", "57P01", "57P02", "57P03":
+			return true
+		}
+		return strings.HasPrefix(pgErr.Code, "08")
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) || errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func (c *Coordinator) runLifecycleCleanupLoop(ctx context.Context) {
@@ -364,18 +414,20 @@ func (c *Coordinator) UpdateClientCount(ctx context.Context, clientCount int) er
 	if clientCount < 0 {
 		clientCount = 0
 	}
+	home, initialized := c.HomeIncarnation()
+	if !initialized {
+		return fmt.Errorf("cluster coordinator is not initialized")
+	}
 	db, errDB := c.repo.database()
 	if errDB != nil {
 		return errDB
 	}
-	if errUpdate := db.WithContext(contextOrBackground(ctx)).
-		Model(&ClusterNodeRecord{}).
-		Where("ip = ? AND port = ?", c.node.IP, c.node.Port).
-		Update("client_count", clientCount).Error; errUpdate != nil {
+	if errUpdate := runLifecycleTransaction(ctx, db, func(tx *gorm.DB) error {
+		return tx.Model(&ClusterNodeRecord{}).
+			Where("ip = ? AND port = ? AND started_at = ?", home.IP, home.Port, home.StartedAt).
+			Update("client_count", clientCount).Error
+	}); errUpdate != nil {
 		return errUpdate
-	}
-	if _, initialized := c.HomeIncarnation(); !initialized {
-		return fmt.Errorf("cluster coordinator is not initialized")
 	}
 	c.requestCPANodeSnapshotRefresh()
 	return nil
@@ -391,90 +443,124 @@ func (c *Coordinator) SetOnMasterChanged(callback func(bool)) {
 	c.mu.Unlock()
 }
 
-// CurrentMaster returns a current master.
+// CurrentMaster returns the node holding a valid lease for its exact process.
 func (c *Coordinator) CurrentMaster(ctx context.Context) (*ClusterNodeRecord, error) {
-	// Keep validation before state changes so failures leave existing data intact.
 	if c == nil {
 		return nil, fmt.Errorf("cluster coordinator is nil")
 	}
-	if c.repo == nil {
-		return nil, fmt.Errorf("cluster coordinator repository is nil")
-	}
-	db, errDB := c.repo.database()
-	if errDB != nil {
-		return nil, errDB
-	}
-
-	now, errNow := DatabaseNow(ctx, db)
-	if errNow != nil {
-		return nil, errNow
-	}
-	record := ClusterNodeRecord{}
-	errFirst := db.WithContext(contextOrBackground(ctx)).
-		Where("is_master = ? AND last_seen_at >= ?", true, now.Add(-c.heartbeatTimeout)).
-		Order("started_at ASC, ip ASC, port ASC").
-		First(&record).Error
-	if errors.Is(errFirst, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-	if errFirst != nil {
-		return nil, errFirst
-	}
-	return &record, nil
+	master, _, errMaster := c.repo.CurrentMasterLease(ctx, c.heartbeatTimeout)
+	return master, errMaster
 }
 
-// heartbeatAndElect handles a heartbeat and elect.
+// CurrentMasterLease reads the gate, node and process in one snapshot. A stale
+// flag, conflicting flags, or a replacement at the same address cannot lead.
+func (r *Repository) CurrentMasterLease(ctx context.Context, timeout time.Duration) (*ClusterNodeRecord, time.Time, error) {
+	db, errDB := r.database()
+	if errDB != nil {
+		return nil, time.Time{}, errDB
+	}
+	now, errNow := DatabaseNow(ctx, db)
+	if errNow != nil {
+		return nil, time.Time{}, errNow
+	}
+	var records []struct {
+		ClusterNodeRecord
+		ClusterMasterGateRecord
+		ProcessActive bool
+	}
+	errFind := liveHomeQuery(db.WithContext(contextOrBackground(ctx)), now.Add(-timeout)).
+		Select("node.*, gate.term, gate.master_key, gate.lease_until, process.home_ip IS NOT NULL AS process_active").
+		Joins("JOIN cluster_master_gate AS gate ON gate.id = ?", 1).
+		Where("node.is_master = ?", true).Limit(2).Scan(&records).Error
+	if errFind != nil {
+		return nil, time.Time{}, errFind
+	}
+	if len(records) != 1 || !records[0].ProcessActive {
+		return nil, time.Time{}, nil
+	}
+	master := records[0]
+	if !master.validFor(rebalanceHomeKey(master.incarnation()), now) {
+		return nil, time.Time{}, nil
+	}
+	return &master.ClusterNodeRecord, master.LeaseUntil, nil
+}
+
+func (node ClusterNodeRecord) incarnation() HomeIncarnationID {
+	return HomeIncarnationID{IP: node.IP, Port: node.Port, StartedAt: node.StartedAt}
+}
+
+func (node ClusterNodeRecord) matches(home HomeIncarnationID) bool {
+	return strings.TrimSpace(node.IP) == strings.TrimSpace(home.IP) && node.Port == home.Port && node.StartedAt.Equal(home.StartedAt)
+}
+
+// heartbeatAndElect publishes the initial heartbeat before attempting election.
 func (c *Coordinator) heartbeatAndElect(ctx context.Context, home HomeIncarnationID) error {
-	// Keep validation before state changes so failures leave existing data intact.
+	if errHeartbeat := c.publishHeartbeat(ctx, home); errHeartbeat != nil {
+		return errHeartbeat
+	}
+	return c.elect(ctx, home)
+}
+
+func (c *Coordinator) publishHeartbeat(ctx context.Context, home HomeIncarnationID) error {
+	return c.repo.heartbeatHomeIncarnation(ctx, home, &ClusterNodeRecord{
+		SecretHash: nodeSecretHash(c.node.Secret), ClientCount: node.GlobalRegistry().TotalCount(),
+	})
+}
+
+func (c *Coordinator) elect(ctx context.Context, home HomeIncarnationID) error {
 	db, errDB := c.repo.database()
 	if errDB != nil {
 		return errDB
 	}
-
+	var localDeadline time.Time
 	var elected ClusterNodeRecord
 	trace := gateTransactionTrace{Interface: db.Logger, operation: "election", startedAt: time.Now()}
 	errTransaction := trace.transaction(ctx, db, func(tx *gorm.DB) error {
+		// Only pin our own identity. Locking every candidate would let a
+		// follower's local lifecycle work block the whole election.
+		if errHome := verifyActiveHomeIncarnation(tx, home); errHome != nil {
+			return errHome
+		}
+		// Anchor the local timer before asking for database time. Lock waits,
+		// network latency and commit time must never extend the lease.
+		leaseStart := time.Now()
 		gate, now, errGate := lockMasterGate(tx)
 		if errGate != nil {
 			return errGate
 		}
-		record := ClusterNodeRecord{
-			IP:          c.node.IP,
-			Port:        c.node.Port,
-			SecretHash:  nodeSecretHash(c.node.Secret),
-			ClientCount: node.GlobalRegistry().TotalCount(),
-			StartedAt:   c.node.StartedAt,
-			LastSeenAt:  now,
-		}
-		if errUpsert := tx.Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "ip"}, {Name: "port"}},
-			DoUpdates: clause.Assignments(map[string]any{
-				"started_at":   record.StartedAt,
-				"last_seen_at": record.LastSeenAt,
-				"secret_hash":  record.SecretHash,
-				"client_count": record.ClientCount,
-			}),
-		}).Create(&record).Error; errUpsert != nil {
-			return errUpsert
-		}
-
+		cutoff := now.Add(-c.heartbeatTimeout)
 		var liveNodes []ClusterNodeRecord
-		if errFind := tx.Where("last_seen_at >= ?", now.Add(-c.heartbeatTimeout)).Find(&liveNodes).Error; errFind != nil {
+		if errFind := liveHomeQuery(tx, cutoff).Select("node.*").Where("process.home_ip IS NOT NULL").
+			Find(&liveNodes).Error; errFind != nil {
 			return errFind
 		}
-		if len(liveNodes) == 0 {
-			return fmt.Errorf("cluster election found no live nodes")
+		// A returning older process must not preempt a valid lease. Use the
+		// deterministic startup order only when a new master is needed.
+		selfLive := false
+		for _, candidate := range liveNodes {
+			if candidate.matches(home) {
+				selfLive = true
+			}
+			if candidate.IsMaster && gate.validFor(rebalanceHomeKey(candidate.incarnation()), now) {
+				elected = candidate
+			}
 		}
-		sortClusterNodes(liveNodes)
-		elected = liveNodes[0]
-		masterKey := rebalanceHomeKey(HomeIncarnationID{IP: elected.IP, Port: elected.Port, StartedAt: elected.StartedAt})
+		if !selfLive {
+			return ErrHomeIncarnationInactive
+		}
+		if !elected.IsMaster {
+			sortClusterNodes(liveNodes)
+			elected = liveNodes[0]
+		}
+		masterKey := rebalanceHomeKey(elected.incarnation())
 		updates := make(map[string]any)
-		if gate.MasterKey != masterKey || !now.Before(gate.LeaseUntil) {
+		if !gate.validFor(masterKey, now) {
 			updates["term"] = gate.Term + 1
 			updates["master_key"] = masterKey
 			updates["last_balance_at"] = time.Time{}
 		}
 		leaseUntil := elected.LastSeenAt.Add(c.heartbeatTimeout)
+		localDeadline = leaseStart.Add(leaseUntil.Sub(now))
 		if !gate.LeaseUntil.Equal(leaseUntil) {
 			updates["lease_until"] = leaseUntil
 		}
@@ -490,24 +576,36 @@ func (c *Coordinator) heartbeatAndElect(ctx context.Context, home HomeIncarnatio
 	})
 	trace.logResult(errTransaction)
 	if errTransaction != nil {
+		c.setMaster(false)
+		if ctx.Err() == nil && retryableCoordinatorError(errTransaction) {
+			c.mu.Lock()
+			c.electionFailures++
+			failures, lastSuccess := c.electionFailures, c.lastElectionSuccess
+			c.mu.Unlock()
+			entry := log.WithField("consecutive_failures", failures)
+			if !lastSuccess.IsZero() {
+				entry = entry.WithField("last_success_at", lastSuccess)
+			}
+			entry.Warn("cluster election unavailable, retrying after the next heartbeat")
+			return nil
+		}
 		return errTransaction
 	}
-	c.setMaster(clusterNodeMatches(elected, c.node.IP, c.node.Port))
+	c.mu.Lock()
+	c.electionFailures = 0
+	c.lastElectionSuccess = time.Now().UTC()
+	c.mu.Unlock()
+	self := elected.matches(home)
+	c.setMasterFor(self && ctx.Err() == nil, time.Until(localDeadline))
 	return nil
 }
 
 func (c *Coordinator) heartbeatHomeIncarnation(ctx context.Context) (HomeIncarnationID, error) {
-	c.mu.RLock()
-	incarnation := c.homeIncarnation
-	initialized := c.initialized
-	c.mu.RUnlock()
+	home, initialized := c.HomeIncarnation()
 	if !initialized {
 		return HomeIncarnationID{}, fmt.Errorf("cluster coordinator is not initialized")
 	}
-	if errHeartbeat := c.repo.HeartbeatHomeIncarnation(ctx, incarnation); errHeartbeat != nil {
-		return HomeIncarnationID{}, errHeartbeat
-	}
-	return incarnation, nil
+	return home, c.publishHeartbeat(ctx, home)
 }
 
 func (c *Coordinator) validate() error {
@@ -533,8 +631,12 @@ func cpaNodeSnapshotRetention(heartbeatTimeout time.Duration) time.Duration {
 	return heartbeatTimeout * 6
 }
 
-// setMaster sets a master.
 func (c *Coordinator) setMaster(next bool) {
+	c.setMasterFor(next, c.heartbeatTimeout)
+}
+
+func (c *Coordinator) setMasterFor(next bool, remaining time.Duration) {
+	next = next && remaining > 0
 	c.mu.Lock()
 	changed := !c.masterKnown || c.isMaster != next
 	c.isMaster = next
@@ -546,7 +648,7 @@ func (c *Coordinator) setMaster(next bool) {
 		c.masterTimer = nil
 	}
 	if next {
-		c.masterTimer = time.AfterFunc(c.heartbeatTimeout, func() {
+		c.masterTimer = time.AfterFunc(remaining, func() {
 			c.expireMasterLease(lease)
 		})
 	}
@@ -599,10 +701,6 @@ func sortClusterNodes(nodes []ClusterNodeRecord) {
 // nodeSortKey handles a node sort key.
 func nodeSortKey(node ClusterNodeRecord) string {
 	return fmt.Sprintf("%s:%d", strings.TrimSpace(node.IP), node.Port)
-}
-
-func clusterNodeMatches(node ClusterNodeRecord, ip string, port int) bool {
-	return strings.TrimSpace(node.IP) == strings.TrimSpace(ip) && node.Port == port
 }
 
 // generateNodeSecret generates a node secret.

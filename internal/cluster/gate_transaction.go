@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -29,10 +30,39 @@ type gateTransactionTrace struct {
 	planCount         int
 }
 
-// transaction observes startup without taking over database/sql connection retries.
+// Bound acquisition, execution and completion, including transactions on external
+// pools that do not install the server-side limits as part of BEGIN.
+func (t *gateTransactionTrace) transaction(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {
+	if db.Dialector.Name() != "postgres" {
+		return t.observeTransaction(ctx, db, fn)
+	}
+	ctx, cancel := lifecycleContextWithTimeout(ctx, db.DefaultTransactionTimeout)
+	defer cancel()
+	// Report a stalled transaction before the overall deadline. Only capture
+	// immutable values since the transaction is still updating the trace.
+	operation, startedAt := t.operation, t.startedAt
+	pending := time.AfterFunc(2*lifecycleLockTimeout, func() {
+		log.WithFields(log.Fields{
+			"operation": operation, "elapsed_ms": time.Since(startedAt).Milliseconds(),
+		}).Warn("cluster transaction still running")
+	})
+	defer pending.Stop()
+	errTransaction := t.observeTransaction(ctx, db, func(tx *gorm.DB) error {
+		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
+			return errConfigure
+		}
+		return fn(tx)
+	})
+	if errTransaction != nil && ctx.Err() != nil {
+		return errors.Join(errTransaction, ctx.Err())
+	}
+	return errTransaction
+}
+
+// observeTransaction observes startup without taking over database/sql connection retries.
 // PostgreSQL's query tracer measures BEGIN; the remaining startup time includes
 // acquisition, dialing/authentication and framework overhead. GORM owns completion.
-func (t *gateTransactionTrace) transaction(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {
+func (t *gateTransactionTrace) observeTransaction(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {
 	if t.nowFunc == nil {
 		t.nowFunc = time.Now
 	}

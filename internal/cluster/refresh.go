@@ -269,7 +269,8 @@ func (c *RefreshController) isSelf(node *ClusterNodeRecord) bool {
 	if c == nil || c.coordinator == nil || node == nil {
 		return false
 	}
-	return strings.TrimSpace(node.IP) == strings.TrimSpace(c.coordinator.node.IP) && node.Port == c.coordinator.node.Port
+	home, initialized := c.coordinator.HomeIncarnation()
+	return initialized && node.matches(home)
 }
 
 func (c *RefreshController) refreshLocalWithLock(ctx context.Context, authIndex, observedAccessTokenSHA256 string) ([]byte, error) {

@@ -151,24 +151,14 @@ func (r *Repository) ClusterCAKeyPair(ctx context.Context) (*x509.Certificate, *
 	return cert, key, nil
 }
 
-// CurrentMasterNode returns the current master node if one is recorded.
+// CurrentMasterNode returns the current leased node for certificate enrollment.
 func (r *Repository) CurrentMasterNode(ctx context.Context) (*ClusterNodeRecord, error) {
-	db, errDB := r.database()
-	if errDB != nil {
-		return nil, errDB
+	timeout, errTimeout := r.lifecycleConfigNodeHeartbeatTimeout(ctx)
+	if errTimeout != nil {
+		return nil, errTimeout
 	}
-	record := &ClusterNodeRecord{}
-	errFirst := db.WithContext(contextOrBackground(ctx)).
-		Where("is_master = ?", true).
-		Order("last_seen_at DESC, started_at ASC, ip ASC, port ASC").
-		First(record).Error
-	if errFirst == nil {
-		return record, nil
-	}
-	if errFirst == gorm.ErrRecordNotFound {
-		return nil, nil
-	}
-	return nil, errFirst
+	master, _, errMaster := r.CurrentMasterLease(ctx, timeout)
+	return master, errMaster
 }
 
 // CreateHomeJWT creates a signed Home JWT with the client certificate id and target node.

@@ -15,8 +15,10 @@ const (
 	lifecycleLockTimeout       = time.Second
 
 	// PostgreSQL SQLSTATE codes raised when a bounded lifecycle wait expires.
-	postgresLockNotAvailable = "55P03"
-	postgresQueryCanceled    = "57014"
+	postgresLockNotAvailable       = "55P03"
+	postgresQueryCanceled          = "57014"
+	postgresIdleTransactionTimeout = "25P03"
+	postgresTransactionTimeout     = "25P04"
 )
 
 // current_setting includes units (for example, 100ms or 1min). Convert to
@@ -24,7 +26,8 @@ const (
 // Zero disables a timeout, so treat it as unbounded before applying our limit.
 var lifecycleTimeoutSQL = fmt.Sprintf(`SELECT set_config(name,
 	LEAST(NULLIF(EXTRACT(EPOCH FROM current_setting(name)::interval) * 1000, 0), budget)::bigint::text, true)
-	FROM (VALUES ('lock_timeout', %d), ('statement_timeout', %d)) AS limits(name, budget)`,
+	FROM (VALUES ('lock_timeout', %[1]d), ('statement_timeout', %[2]d),
+		('idle_in_transaction_session_timeout', %[2]d)) AS limits(name, budget)`,
 	lifecycleLockTimeout.Milliseconds(), lifecycleTransactionBudget.Milliseconds())
 
 type lifecycleTransactionKey struct{}
@@ -33,14 +36,45 @@ type lifecycleTransactionState struct{ configured bool }
 // lifecycleTransactionContext gives each operation its own budget and BEGIN marker.
 // A fresh marker also lets nested transactions configure their own savepoint scope.
 func lifecycleTransactionContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(contextOrBackground(ctx), lifecycleTransactionBudget)
+	return lifecycleContextWithTimeout(ctx, lifecycleTransactionBudget)
+}
+
+// GORM only applies its default transaction timeout if the context has no
+// deadline. Preserve a shorter default when installing our own budget.
+func lifecycleContextWithTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 || timeout > lifecycleTransactionBudget {
+		timeout = lifecycleTransactionBudget
+	}
+	ctx, cancel := context.WithTimeout(contextOrBackground(ctx), timeout)
 	return context.WithValue(ctx, lifecycleTransactionKey{}, &lifecycleTransactionState{}), cancel
+}
+
+// runLifecycleTransaction bounds writers of the Home identity and gate rows,
+// including startup and retirement. Use tx.Statement.Context for nested calls.
+func runLifecycleTransaction(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {
+	ctx = contextOrBackground(ctx)
+	if db.Dialector.Name() == "postgres" {
+		var cancel context.CancelFunc
+		ctx, cancel = lifecycleContextWithTimeout(ctx, db.DefaultTransactionTimeout)
+		defer cancel()
+	}
+	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
+			return errConfigure
+		}
+		return fn(tx)
+	})
+	if errTransaction != nil && ctx.Err() != nil {
+		// GORM can lose the cancellation cause when reporting a rollback failure.
+		return errors.Join(errTransaction, ctx.Err())
+	}
+	return errTransaction
 }
 
 // configureLifecycleTransaction bounds server-side waits without changing pooled session defaults.
 // Home's PostgreSQL connector sends these settings with BEGIN. Nested transactions and
 // externally supplied pools retain the separate statement when no batched BEGIN ran.
-// Shorter caller/session limits are preserved; idle transaction recovery is separate.
+// The idle limit releases locks even if the client disappears between statements.
 func configureLifecycleTransaction(tx *gorm.DB) error {
 	if tx.Dialector.Name() != "postgres" {
 		return nil
@@ -56,8 +90,11 @@ func configureLifecycleTransaction(tx *gorm.DB) error {
 // error of a single operation: a joined error matches as soon as any branch timed out.
 func IsLifecycleTimeout(err error) bool {
 	var pgError *pgconn.PgError
-	if errors.As(err, &pgError) && (pgError.Code == postgresLockNotAvailable || pgError.Code == postgresQueryCanceled) {
-		return true
+	if errors.As(err, &pgError) {
+		switch pgError.Code {
+		case postgresLockNotAvailable, postgresQueryCanceled, postgresIdleTransactionTimeout, postgresTransactionTimeout:
+			return true
+		}
 	}
 	return errors.Is(err, context.DeadlineExceeded)
 }

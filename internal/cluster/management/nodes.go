@@ -21,15 +21,16 @@ const (
 )
 
 type activeCPANode struct {
-	NodeID      string
-	NodeName    string
-	IP          string
-	Connected   time.Time
-	ClientCount int
-	HomeIP      string
-	HomePort    int
-	LastSeenAt  time.Time
-	Health      string
+	NodeID          string
+	NodeName        string
+	IP              string
+	Connected       time.Time
+	ClientCount     int
+	HomeIP          string
+	HomePort        int
+	LastSeenAt      time.Time
+	LastHeartbeatAt time.Time
+	Health          string
 }
 
 // ListNodes returns a nodes.
@@ -65,6 +66,7 @@ func (h *Handler) ListNodes(c *gin.Context) {
 			"ip":                     activeNode.IP,
 			"connected_time":         activeNode.Connected,
 			"last_seen_at":           activeNode.LastSeenAt,
+			"last_heartbeat_at":      activeNode.LastHeartbeatAt,
 			"client_count":           activeNode.ClientCount,
 			"healthy":                activeNode.Health == topologyHealthHealthy,
 			"home_id":                homeID,
@@ -134,15 +136,16 @@ func (h *Handler) activeCPANodes(ctx context.Context) ([]activeCPANode, error) {
 				continue
 			}
 			nodesByKey[key] = activeCPANode{
-				NodeID:      strings.TrimSpace(record.NodeID),
-				NodeName:    strings.TrimSpace(nodeNames[strings.TrimSpace(record.NodeID)]),
-				IP:          strings.TrimSpace(record.ClientIP),
-				Connected:   record.ConnectedAt,
-				ClientCount: record.ClientCount,
-				HomeIP:      strings.TrimSpace(record.HomeIP),
-				HomePort:    record.HomePort,
-				LastSeenAt:  record.LastSeenAt,
-				Health:      topologyCPASnapshotHealth(topologyCPAActive, membership, homeHealth[homeKey], now),
+				NodeID:          strings.TrimSpace(record.NodeID),
+				NodeName:        strings.TrimSpace(nodeNames[strings.TrimSpace(record.NodeID)]),
+				IP:              strings.TrimSpace(record.ClientIP),
+				Connected:       record.ConnectedAt,
+				ClientCount:     record.ClientCount,
+				HomeIP:          strings.TrimSpace(record.HomeIP),
+				HomePort:        record.HomePort,
+				LastSeenAt:      record.LastSeenAt,
+				LastHeartbeatAt: membership.LastSeenAt,
+				Health:          topologyCPASnapshotHealth(topologyCPAActive, membership, homeHealth[homeKey], now),
 			}
 		}
 	}
