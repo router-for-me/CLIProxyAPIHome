@@ -23,7 +23,7 @@ func TestExportCodexCredentialSkipsNonUserBuiltins(t *testing.T) {
 		map[string]any{"id": "gpt-image-2.5-flare", "user_defined": false},
 		map[string]any{"id": "gpt-image-2.5-sunburst", "user_defined": false},
 		map[string]any{"id": "custom", "name": "upstream", "user_defined": true},
-		map[string]any{"id": "gpt-image-2.5", "name": "vendor/upstream-image-25", "user_defined": true, "config_display_name": "Custom Image", "force_mapping": true},
+		map[string]any{"id": "gpt-image-2.5", "name": "vendor/upstream-image-25", "user_defined": false, "thinking": map[string]any{"levels": []string{"low"}}, "config_display_name": "Custom Image", "force_mapping": true},
 	}}}
 	models := credentialCodexModels(auth)
 	if len(models) != 2 || models[0].Alias != "custom" {

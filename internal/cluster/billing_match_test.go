@@ -74,3 +74,40 @@ func TestBillingPricePatternValidationAndDispatchGate(t *testing.T) {
 		t.Fatalf("billingModelHasEnabledPrice(unpriced) = %v, %v", priced, errPriced)
 	}
 }
+
+func TestCopilotPhasePriceModelSources(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	repo, closeRepo := newBillingTestRepository(t, ctx)
+	defer closeRepo()
+	for _, model := range []string{"copilot/selected", "copilot/served", "served-legacy", "copilot/served-legacy"} {
+		if _, errPrice := repo.CreateBillingModelPrice(ctx, BillingModelPriceUpdate{
+			Provider: "copilot", Model: model, InputPricePerMillion: 1, Enabled: true,
+		}); errPrice != nil {
+			t.Fatal(errPrice)
+		}
+	}
+	db, errDB := repo.database()
+	if errDB != nil {
+		t.Fatal(errDB)
+	}
+	for _, tc := range []struct{ modelSource, response, priceModel, priceSource string }{
+		{BillingModelSourceRequest, "served", "copilot/selected", billingPriceModelSourceModel},
+		{BillingModelSourceResponse, "served", "copilot/served", billingPriceModelSourceResponseModel},
+		{BillingModelSourceResponse, "served-legacy", "served-legacy", billingPriceModelSourceResponseModel},
+		{BillingModelSourceResponse, "unpriced", "copilot/selected", billingPriceModelSourceModel},
+	} {
+		t.Run(tc.modelSource+"/"+tc.response, func(t *testing.T) {
+			if _, errSettings := repo.UpdateBillingSettings(ctx, BillingSettingsPatch{ModelSource: &tc.modelSource}); errSettings != nil {
+				t.Fatal(errSettings)
+			}
+			record := &UsageRecord{Provider: "copilot", Model: "copilot/selected", Alias: "friendly-fusion", InputTokens: 10,
+				PayloadJSON: JSONB(`{"response_model":"` + tc.response + `"}`)}
+			price, snapshot, errPrice := billingPriceSnapshotForUsage(ctx, db, record)
+			if errPrice != nil || price == nil || price.Model != tc.priceModel || snapshot.PriceModelSource != tc.priceSource {
+				t.Fatalf("price=%+v source=%q error=%v, want %q from %s", price, snapshot.PriceModelSource, errPrice, tc.priceModel, tc.priceSource)
+			}
+		})
+	}
+}

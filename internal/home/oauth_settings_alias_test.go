@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdkpluginhost "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginhost"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -61,7 +62,7 @@ func TestOAuthSettingsAliasCatalogAndDispatch(t *testing.T) {
 				} {
 					t.Run(phase.name, func(t *testing.T) {
 						cfg.OAuthSettings = map[string][]config.OAuthModelSetting{"codex": phase.settings}
-						models, candidates := applyOAuthModelConfig(cfg, "codex", "oauth", base, []string{"hidden"})
+						models, candidates := applyOAuthModelConfig(cfg, "codex", "oauth", base, []string{"hidden"}, nil)
 						runtime.registerResolvedModelsForAuth(auth, "codex", applyModelPrefixes(models, prefix, true), candidates)
 						manager.RefreshSchedulerEntry(auth.ID)
 						if len(models) != 3 || len(candidates) != 2 || candidates[0].ContextLength != phase.want["upstream"] {
@@ -118,7 +119,7 @@ func TestOAuthSettingsDiscoveredAliasIdentity(t *testing.T) {
 	cfg.ForceModelPrefix = true
 	runtime := &Runtime{cfg: cfg}
 	auth := &coreauth.Auth{ID: "oauth-discovered-alias-context", Provider: "antigravity", Prefix: "team"}
-	hints := antigravityModelCapabilityHints{ModelIDs: map[string]struct{}{normalizeAntigravityFetchedModelID(upstream): {}}}
+	hints := antigravityModelCapabilityHints{AntigravityModelCapabilityHints: sdkgrant.AntigravityModelCapabilityHints{ModelIDs: map[string]struct{}{sdkgrant.NormalizeAntigravityModelID(upstream): {}}}}
 	models, candidates := runtime.antigravityModelsAndCandidatesForHintsWithConfig(auth, hints, cfg)
 	runtime.registerResolvedModelsForAuth(auth, "antigravity", models, candidates)
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
@@ -140,7 +141,7 @@ func TestOAuthSettingsAliasAPIKeyIsolation(t *testing.T) {
 		OAuthModelAlias: map[string][]config.OAuthModelAlias{"codex": {{Name: "upstream", Alias: "public"}}},
 	}
 	base := []*ModelInfo{{ID: "upstream", ContextLength: 1000}, {ID: "public", ContextLength: 2000}}
-	models, candidates := applyOAuthModelConfig(cfg, "codex", "apikey", base, nil)
+	models, candidates := applyOAuthModelConfig(cfg, "codex", "apikey", base, nil, nil)
 	if len(models) != 2 || models[0].ID != "upstream" || models[0].ContextLength != 1000 || models[1].ContextLength != 2000 || candidates[1].ContextLength != 2000 {
 		t.Fatalf("OAuth aliases or settings changed API-key models: %+v", models)
 	}

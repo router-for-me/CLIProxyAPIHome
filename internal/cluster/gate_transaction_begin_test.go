@@ -45,6 +45,12 @@ type gateTraceConn struct {
 func (c *gateTraceConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("unexpected prepare")
 }
+func (c *gateTraceConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if query != lifecycleTimeoutSQL {
+		return nil, errors.New("unexpected statement")
+	}
+	return driver.RowsAffected(0), nil
+}
 func (c *gateTraceConn) Close() error { c.owner.closes++; return nil }
 func (c *gateTraceConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})

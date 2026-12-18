@@ -39,12 +39,12 @@ func databaseNowQuery(tx *gorm.DB) string {
 	if tx != nil && tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
 		return "SELECT clock_timestamp()"
 	}
-	return "SELECT CURRENT_TIMESTAMP"
+	return "SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')"
 }
 
 func databaseTimestampStep(tx *gorm.DB) time.Duration {
 	if tx != nil && tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
 		return time.Microsecond
 	}
-	return time.Second
+	return time.Millisecond
 }

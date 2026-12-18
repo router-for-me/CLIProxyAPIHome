@@ -34,7 +34,7 @@ func TestSessionAffinityQuotaBlockingUsesCurrentState(t *testing.T) {
 						auth.ModelStates = map[string]*ModelState{model: {Status: StatusError, Unavailable: true, LastError: lastError, NextRetryAfter: deadline, Quota: quota}}
 					}
 					want := active && scope != "other-model" && status != 408 && status < 500
-					if got := sessionAffinityQuotaBlocked(auth, "model", now); got != want {
+					if got := sessionAffinityQuotaBlocked(t.Context(), auth, "model", now); got != want {
 						t.Fatalf("quota blocked=%t, want %t", got, want)
 					}
 				})
@@ -43,11 +43,11 @@ func TestSessionAffinityQuotaBlockingUsesCurrentState(t *testing.T) {
 	}
 	// Credential-wide quota still fences every model, even if this model is healthy.
 	auth := &Auth{Status: StatusActive, Quota: QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: now.Add(time.Hour)}, ModelStates: map[string]*ModelState{"model": {Status: StatusActive}}}
-	if !sessionAffinityQuotaBlocked(auth, "model", now) {
+	if !sessionAffinityQuotaBlocked(t.Context(), auth, "model", now) {
 		t.Fatal("credential-wide quota was ignored")
 	}
 	auth.Quota.NextRecoverAt = now.Add(-time.Hour)
-	if sessionAffinityQuotaBlocked(auth, "model", now) {
+	if sessionAffinityQuotaBlocked(t.Context(), auth, "model", now) {
 		t.Fatal("expired credential-wide quota was retained")
 	}
 }

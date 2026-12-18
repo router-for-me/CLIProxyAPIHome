@@ -166,18 +166,25 @@ func TestConfigV8ExecutionLifecycleAllProviders(t *testing.T) {
 			if family == "claude" {
 				key["cloak"] = map[string]any{"mode": "never", "cache-user-id": false, "sensitive-patterns-replace": []any{map[string]any{"pattern": "^private", "replacement": ""}}}
 			}
+			if family == "vertex" {
+				key["interactions"] = true
+			}
 			keys = append(keys, key)
 		}
 		model := map[string]any{"name": "lifecycle-upstream-" + family, "alias": "lifecycle-" + family}
+		if family == "codex" {
+			model["thinking"] = map[string]any{"levels": []string{"high"}, "modes": []string{" Ultra ", "PERSISTENT", "ultra", ""}}
+		}
 		if family == "vertex" {
 			model["openapi"] = false
+			model["max-context-length"] = 32768
 		}
 		group := map[string]any{
 			"name": "lifecycle-" + family, "base-url": "https://example.test/v1", "models": []any{model}, "keys": keys,
 			"connection-pool": map[string]any{"enabled": true, "idle-conn-timeout": "123s", "max-idle-conns-per-host": 7},
 		}
 		if family == "vertex" {
-			group["interactions"] = true
+			group["stream-function-call-arguments"] = true
 		}
 		groups[family] = []any{group}
 	}
@@ -228,6 +235,16 @@ func TestConfigV8ExecutionLifecycleAllProviders(t *testing.T) {
 		t.Fatalf("credentials = %d", len(initial))
 	}
 	for _, view := range initial {
+		switch view.Provider {
+		case "codex":
+			if view.ModelInfo == nil || view.ModelInfo.Thinking == nil || !slices.Equal(view.ModelInfo.Thinking.Levels, []string{"high"}) || !slices.Equal(view.ModelInfo.Thinking.Modes, []string{"ultra", "persistent"}) {
+				t.Fatalf("Codex reasoning levels or modes lost in dispatch for %s", view.ID)
+			}
+		case "vertex":
+			if view.ModelInfo == nil || view.ModelInfo.ContextLength != 32768 {
+				t.Fatalf("Vertex context override lost in dispatch for %s", view.ID)
+			}
+		}
 		pool := view.Pool
 		if pool == nil || pool.Enabled == nil || pool.IdleConnTimeout != "123s" || pool.MaxIdleConnsPerHost == nil {
 			t.Fatalf("lost inherited pool for %s", view.ID)
@@ -387,6 +404,15 @@ func TestConfigV8ExecutionLifecycleAllProviders(t *testing.T) {
 	}
 	if got := executionLifecycleDispatch(t, next); !reflect.DeepEqual(remaining, got) {
 		t.Fatal("reimport recreated deleted credentials or removed pool settings")
+	}
+}
+
+func TestConfigV8OpenAICompatibilityRejectsDecisions(t *testing.T) {
+	_, request := newConfigV8AuthIndexRouter(t)
+	body := `[{"name":"gateway","base-url":"https://example.test","models":[{"name":"chat","decisions":true}],"keys":[{"api-key":"test-key"}]}]`
+	reply := request("PUT", "/v8/management/config/api-keys/openai-compatibility", body, http.StatusBadRequest)
+	if !strings.Contains(reply, "models[0].decisions") {
+		t.Fatalf("unexpected validation error: %s", reply)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 )
 
@@ -23,6 +24,41 @@ func testDownstreamGrantBinding(auth *coreauth.Auth) string {
 	}
 	digest := sha256.Sum256([]byte(refresh + "\x00" + access))
 	return "grant:" + hex.EncodeToString(digest[:8])
+}
+
+func TestAntigravityLegacyTokensReachCPA(t *testing.T) {
+	auth := &coreauth.Auth{
+		ID: "legacy", Provider: "antigravity", Status: coreauth.StatusActive,
+		Metadata: map[string]any{"Token": map[string]string{"accessToken": " access ", "refreshToken": "grant"}},
+	}
+	canonical := auth.Clone()
+	canonical.Metadata = map[string]any{"access_token": "access", "refresh_token": "grant"}
+	want := coreauth.AntigravitySignatureGrantIdentity(canonical)
+	if want == "" || coreauth.AntigravitySignatureGrantIdentity(auth) != want {
+		t.Error("legacy token layout changed the grant identity")
+	}
+	payload, err := BuildRefreshPayload(auth, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply struct {
+		Auth sdk.Auth
+	}
+	if errDecode := json.Unmarshal(payload, &reply); errDecode != nil {
+		t.Fatal(errDecode)
+	}
+	if reply.Auth.Metadata["access_token"] != "access" || sdk.AccessTokenSHA256(&reply.Auth) != coreauth.AccessTokenSHA256(auth) {
+		t.Error("CPA did not receive the same access token that Home observed")
+	}
+	if grant := reply.Auth.AntigravitySignatureGrant(""); !grant.Retained || grant.Identity != want {
+		t.Error("CPA cannot verify the dispatched grant")
+	}
+	if strings.Contains(string(payload), "refreshToken") || strings.Contains(string(payload), "refresh_token") {
+		t.Error("refresh grant leaked into the payload")
+	}
+	if len(auth.Metadata) != 1 || auth.Metadata["Token"].(map[string]string)["refreshToken"] != "grant" {
+		t.Error("dispatch changed the stored credential")
+	}
 }
 
 func TestSanitizeAuthForDownstreamProjectsStableAntigravitySignatureGrant(t *testing.T) {
@@ -53,7 +89,7 @@ func TestSanitizeAuthForDownstreamProjectsStableAntigravitySignatureGrant(t *tes
 		t.Fatalf("dispatch1 missing projected signature grant metadata: grant=%q binding=%q", grant1, binding1)
 	}
 	enumScope1 := dispatch1.Attributes[antigravityModelEnumScopeAttribute]
-	wantGrant1 := coreauth.AntigravitySignatureGrantFromEnumScope(enumScope1)
+	wantGrant1 := sdk.AntigravitySignatureGrantFromEnumScope(enumScope1)
 	if grant1 != wantGrant1 {
 		t.Fatalf("dispatch1 grant = %q, want enum-aligned %q (rolling upgrade parity with old Home)", grant1, wantGrant1)
 	}
@@ -92,7 +128,7 @@ func TestSanitizeAuthForDownstreamProjectsStableAntigravitySignatureGrant(t *tes
 	if enumScopeAfterRT == enumScope1 {
 		t.Fatal("expected refresh_token rotation to change antigravity_model_enum_scope")
 	}
-	refreshed.Metadata["cpa_signature_cache_grant_home_binding"] = coreauth.AntigravitySignatureGrantHomeBinding(enumScopeAfterRT)
+	refreshed.Metadata["cpa_signature_cache_grant_home_binding"] = sdk.AntigravitySignatureGrantHomeBinding(enumScopeAfterRT)
 
 	dispatch2, errSanitize2 := SanitizeAuthForDownstream(refreshed, nil)
 	if errSanitize2 != nil {

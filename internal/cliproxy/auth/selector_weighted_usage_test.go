@@ -2,7 +2,6 @@ package auth
 
 import (
 	"fmt"
-	"maps"
 	"sync"
 	"testing"
 )
@@ -38,19 +37,14 @@ func TestWeightedUsageSharesDispatchCredits(t *testing.T) {
 				}
 				wg.Wait()
 			}
-			state := weightedStateForTest(t, weighted, "codex:model", "usage-a", "usage-b")
-			if !maps.Equal(state.currentForTest(), map[string]int64{"usage-a": 12, "usage-b": -12}) {
-				t.Fatalf("usage missing, duplicated, or on another ledger: %v", state.currentForTest())
-			}
 			for i := range 12 {
 				decision, errDispatch = manager.Dispatch(t.Context(), []string{"codex"}, "model", Options{})
 				if errDispatch != nil || decision.Auth.ID != "usage-a" {
 					t.Fatalf("repayment %d: decision=%v err=%v", i, decision, errDispatch)
 				}
 			}
-			if state.hasCurrentForTest() || state.inFlight != 0 {
-				t.Fatalf("debt did not settle: %v", state.currentForTest())
-			}
+			assertWeightedCharges(t, weighted, "codex:model", []*Auth{{ID: "usage-a", Attributes: map[string]string{"weight": "3"}}, {ID: "usage-b"}})
+
 		})
 	}
 }
@@ -72,18 +66,12 @@ func TestWeightedUsageRespectsPoolRestrictions(t *testing.T) {
 		AllowedModelIDsMetadataKey: []string{"model"},
 	}}
 	manager.AccountReusedSelection(t.Context(), []string{"codex"}, "model", "restricted-index-b", "turn", opts)
-	state := weightedStateForTest(t, weighted, "codex:model", "restricted-a", "restricted-b")
-	if !maps.Equal(state.currentForTest(), map[string]int64{"restricted-a": 3, "restricted-b": -3}) || weighted.stateCount != 1 {
-		t.Fatalf("crossed a priority/permission/weight boundary: %v", state.currentForTest())
-	}
 	opts.Metadata[AllowedModelIDsMetadataKey] = []string{}
 	manager.AccountReusedSelection(t.Context(), []string{"codex"}, "model", "restricted-index-b", "denied-model", opts)
 	opts.Metadata[AllowedModelIDsMetadataKey] = []string{"model"}
 	opts.Metadata[AllowedAuthIDsMetadataKey] = []string{"restricted-a"}
 	manager.AccountReusedSelection(t.Context(), []string{"codex"}, "model", "restricted-index-b", "denied-auth", opts)
-	if state.currentForTest()["restricted-a"] != 3 {
-		t.Fatal("denied usage changed credits")
-	}
+	assertWeightedCharges(t, weighted, "codex:model", []*Auth{{ID: "restricted-a", Attributes: map[string]string{"weight": "3"}}, {ID: "restricted-b"}}, "restricted-b")
 }
 
 func TestWeightedUsageReplayCacheIsBounded(t *testing.T) {

@@ -52,6 +52,13 @@ func init() {
 
 // main starts the home command entrypoint.
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == home.LocalExecutorCatalogWorkerArg {
+		if errCatalog := home.RunLocalExecutorCatalogWorker(context.Background(), os.Stdin); errCatalog != nil {
+			log.WithError(errCatalog).Error("plugin catalog worker failed")
+			os.Exit(1)
+		}
+		return
+	}
 	os.Exit(run())
 }
 
@@ -236,12 +243,7 @@ func run() int {
 	clusterRepo = repo
 	nodeCfg := resolveDatabaseNodeConfig(clusterCfg, clusterExists)
 	if importState {
-		stats, errImport := cluster.ImportLocalState(runCtx, cluster.ImportOptions{
-			ConfigPath:           configPath,
-			AuthDir:              authDir,
-			Repository:           repo,
-			NodeHeartbeatTimeout: nodeCfg.HeartbeatTimeout,
-		})
+		stats, errImport := cluster.ImportLocalState(runCtx, importOptionsForLocalState(configPath, authDir, repo, nodeCfg.HeartbeatTimeout))
 		if errImport != nil {
 			log.Errorf("failed to import local state: %v", errImport)
 			return 1
@@ -314,10 +316,7 @@ func run() int {
 	}
 	pluginAuthService := pluginauth.NewService(repo)
 	rt.SetPluginStoreAuthResolver(pluginAuthService.Resolved)
-	rt.SetPluginSyncConfigLoader(func(ctx context.Context) (*config.Config, error) {
-		current, _, errConfig := repo.LoadConfigAsRuntimeConfig(ctx)
-		return current, errConfig
-	})
+	rt.SetPluginSyncConfigLoader(repo.LoadPluginSyncConfig)
 	rt.SetPluginSyncNodeActive(repo.ClientCertificateFingerprintActive)
 
 	clusterClientAddr, errClusterClientAddr := resolveDatabaseNodeIP(runCtx, clusterDB, dbBackend, clusterCfg, clusterExists)
@@ -456,6 +455,27 @@ func run() int {
 				return ""
 			}
 			return currentConfig.ProxyURL
+		},
+		AntigravityUserAgentPlatformProvider: func() string {
+			if currentConfig := rt.Config(); currentConfig != nil {
+				return currentConfig.Antigravity.UserAgentPlatform
+			}
+			return ""
+		},
+		AntigravityAICodeEndpointModeProvider: func() string {
+			currentConfig := rt.Config()
+			if currentConfig == nil {
+				return ""
+			}
+			return currentConfig.Antigravity.AICodeEndpointMode
+		},
+		AntigravityAICodeFlagsProvider: rt.LookupAntigravityAICodeFlags,
+		AntigravitySkipRefreshOnTOSViolationProvider: func() bool {
+			currentConfig := rt.Config()
+			if currentConfig == nil {
+				return false
+			}
+			return currentConfig.Antigravity.SkipRefreshOnTOSViolation
 		},
 	})
 	// Keep the Antigravity quota User-Agent aligned with the CPA request User-Agent.
@@ -973,6 +993,16 @@ func collectServeError(ch <-chan error, timeout time.Duration) error {
 		return protocolmux.NormalizeServeError(errServe)
 	case <-timer.C:
 		return nil
+	}
+}
+
+func importOptionsForLocalState(configPath, authDir string, repo *cluster.Repository, nodeHeartbeatTimeout time.Duration) cluster.ImportOptions {
+	return cluster.ImportOptions{
+		ConfigPath:              configPath,
+		AuthDir:                 authDir,
+		Repository:              repo,
+		NodeHeartbeatTimeout:    nodeHeartbeatTimeout,
+		PluginAuthParserFactory: home.NewImportPluginAuthParser,
 	}
 }
 

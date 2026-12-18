@@ -8,11 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	log "github.com/sirupsen/logrus"
@@ -75,7 +75,7 @@ func NewRefreshController(coordinator *Coordinator, runtime *home.Runtime, repo 
 			if authIndex == "" {
 				authIndex = strings.TrimSpace(auth.ID)
 			}
-			_, errRefresh := controller.refreshLocalWithLock(ctx, authIndex, coreauth.AccessTokenSHA256(auth))
+			_, errRefresh := controller.refreshLocal(ctx, authIndex, coreauth.AccessTokenSHA256(auth), true)
 			return errRefresh
 		})
 	}
@@ -104,6 +104,8 @@ func (c *RefreshController) CanAutoRefresh() bool {
 	return c.coordinator.IsMaster()
 }
 
+var errRefreshMasterUnavailable = errors.New("cluster refresh master is unavailable")
+
 // RefreshNow refreshes refresh now.
 func (c *RefreshController) RefreshNow(ctx context.Context, authIndex string) ([]byte, error) {
 	return c.RefreshNowObserved(ctx, authIndex, "")
@@ -127,6 +129,9 @@ func (c *RefreshController) RefreshNowObserved(ctx context.Context, authIndex, o
 		return nil, fmt.Errorf("cluster refresh master lookup: %w", errMaster)
 	}
 	if c.isSelf(master) {
+		if !c.coordinator.IsMaster() {
+			return nil, errRefreshMasterUnavailable
+		}
 		return c.refreshLocalWithLock(refreshCtx, authIndex, observedAccessTokenSHA256)
 	}
 
@@ -166,10 +171,8 @@ func (c *RefreshController) RefreshNowObserved(ctx context.Context, authIndex, o
 			}
 			return nil, fmt.Errorf("cluster refresh forward to master: %w", errForward)
 		}
-	} else {
-		return nil, fmt.Errorf("cluster refresh master is unavailable")
 	}
-	return nil, fmt.Errorf("cluster refresh master is unavailable")
+	return nil, errRefreshMasterUnavailable
 }
 
 // syncForwardedAuth applies the state already persisted by the master without
@@ -208,7 +211,7 @@ func (c *RefreshController) applyForwardedRefreshFailureInMemory(ctx context.Con
 	if !ok || auth == nil {
 		auth, ok = core.GetByID(authUUID)
 	}
-	if !ok || auth == nil {
+	if !ok || auth == nil || auth.AuthKind() == coreauth.AuthKindAPIKey {
 		return nil
 	}
 	now := time.Now().UTC()
@@ -248,12 +251,8 @@ func (c *RefreshController) applyForwardedRefreshFailureInMemory(ctx context.Con
 		if lastError.HTTPStatus == 0 {
 			lastError.HTTPStatus = http.StatusServiceUnavailable
 		}
-		lastError.Retryable = true
-		if lastError.Code == coreauth.ErrorCodeRefreshOutcomeUnknown {
-			lastError.Code = "refresh_temporarily_unavailable"
-			lastError.Message = "credential refresh temporarily unavailable"
-		}
-		coreauth.ApplyRefreshFailureState(auth, lastError, now)
+		lastError.Retryable = lastError.Code != coreauth.ErrorCodeRefreshOutcomeUnknown
+		coreauth.ApplyRefreshFailureState(auth, lastError, now, core.RefreshPolicy())
 	case "refresh_unsupported":
 		if strings.TrimSpace(lastError.Message) == "" {
 			lastError.Message = "token refresh is not supported for this provider"
@@ -275,12 +274,17 @@ func (c *RefreshController) isSelf(node *ClusterNodeRecord) bool {
 	if c == nil || c.coordinator == nil || node == nil {
 		return false
 	}
-	return strings.TrimSpace(node.IP) == strings.TrimSpace(c.coordinator.node.IP) && node.Port == c.coordinator.node.Port
+	home, initialized := c.coordinator.HomeIncarnation()
+	return initialized && node.matches(home)
 }
 
-// refreshLocalWithLock claims a short persisted lease, performs OAuth outside
-// the transaction, then applies the result only while the lease is still owned.
 func (c *RefreshController) refreshLocalWithLock(ctx context.Context, authIndex, observedAccessTokenSHA256 string) ([]byte, error) {
+	return c.refreshLocal(ctx, authIndex, observedAccessTokenSHA256, false)
+}
+
+// refreshLocal claims a short persisted lease, performs OAuth outside
+// the transaction, then applies the result only while the lease is still owned.
+func (c *RefreshController) refreshLocal(ctx context.Context, authIndex, observedAccessTokenSHA256 string, automatic bool) ([]byte, error) {
 	if c == nil || c.runtime == nil || c.repo == nil {
 		return nil, fmt.Errorf("cluster refresh: controller is not ready")
 	}
@@ -310,12 +314,21 @@ func (c *RefreshController) refreshLocalWithLock(ctx context.Context, authIndex,
 	}
 	defer refreshLock.Unlock()
 
+	// A queued refresh can outlive local leadership.
+	if c.coordinator != nil && !c.coordinator.IsMaster() {
+		return nil, errRefreshMasterUnavailable
+	}
 	now := time.Now().UTC()
 	leaseID := newRefreshLeaseID()
 	var refreshErr error
 	var beforeClaim *coreauth.Auth
 	skipRefresh := false
 	leased, _, leaseClaimed, errClaim := c.repo.MutateAuth(refreshCtx, targetUUID, "refresh-claim", func(auth *coreauth.Auth) bool {
+		if auth.AuthKind() == coreauth.AuthKindAPIKey {
+			refreshErr = coreauth.ErrRefreshUnsupported
+			skipRefresh = true
+			return false
+		}
 		if auth.Disabled || auth.Status == coreauth.StatusDisabled {
 			refreshErr = newClusterUnauthorizedRefreshError()
 			if snapshot := auth.Clone(); snapshot.LastError != nil && strings.EqualFold(strings.TrimSpace(snapshot.LastError.Code), "authentication_error") {
@@ -323,6 +336,13 @@ func (c *RefreshController) refreshLocalWithLock(ctx context.Context, authIndex,
 			}
 			skipRefresh = true
 			return false
+		}
+		// The scheduler's cached auth may predate a TOS suspension recorded in the database.
+		if automatic && coreauth.HasAntigravityTOSViolation(auth) {
+			if cfg := c.runtime.Config(); cfg != nil && cfg.Antigravity.SkipRefreshOnTOSViolation {
+				skipRefresh = true
+				return false
+			}
 		}
 		if coreauth.AuthIsNewerThanObserved(auth, observedAccessTokenSHA256) {
 			skipRefresh = true
@@ -366,7 +386,7 @@ func (c *RefreshController) refreshLocalWithLock(ctx context.Context, authIndex,
 	if !skipRefresh && leaseClaimed {
 		refreshed, errRefresh := core.RefreshAuthCredential(refreshCtx, leased.Clone())
 		refreshErr = errRefresh
-		if refreshed == nil {
+		if refreshed == nil && errRefresh != nil {
 			refreshed = leased.Clone()
 		}
 
@@ -425,7 +445,7 @@ func (c *RefreshController) refreshLocalWithLock(ctx context.Context, authIndex,
 		if coreauth.AuthIsNewerThanObserved(updated, observedAccessTokenSHA256) {
 			return home.BuildRefreshPayload(updated, c.runtime.Config())
 		}
-		if coreauth.CanUseObservedTokenAfterRefreshFailure(updated, observedAccessTokenSHA256, refreshErr, time.Now().UTC()) {
+		if coreauth.CanUseObservedTokenAfterRefreshFailure(updated, observedAccessTokenSHA256, refreshErr, time.Now().UTC(), core.RefreshPolicy()) {
 			return home.BuildRefreshPayload(updated, c.runtime.Config())
 		}
 		return nil, refreshErr
@@ -465,24 +485,34 @@ func (c *RefreshController) finalizeRefreshLease(ctx context.Context, targetUUID
 			disabledTarget = true
 			return true
 		}
-		if coreauth.AuthIsNewerThanObserved(current, coreauth.AccessTokenSHA256(leased)) || codexRefreshGrantReplaced(current, leased) {
-			clearRefreshLease(current)
-			if beforeClaim != nil && current.NextRefreshAfter.Equal(leased.NextRefreshAfter) {
-				current.NextRefreshAfter = beforeClaim.NextRefreshAfter
-			}
-			refreshSuperseded = true
-			return true
+		var policy sdk.RefreshPolicy
+		if c.runtime != nil {
+			policy = c.runtime.CoreManager().RefreshPolicy()
 		}
-		merged := mergeClusterRefreshOutcome(current, leased, refreshed, errRefresh, time.Now().UTC())
+		merged, superseded := coreauth.MergeRefreshOutcome(current, leased, refreshed, errRefresh, time.Now().UTC(), policy)
+		refreshSuperseded = superseded
+		skipped := refreshed == nil && errRefresh == nil
+		if (superseded || skipped) && merged.NextRefreshAfter.Equal(leased.NextRefreshAfter) {
+			if merged.AuthKind() == coreauth.AuthKindAPIKey {
+				merged.NextRefreshAfter = time.Time{}
+			} else if beforeClaim != nil {
+				merged.NextRefreshAfter = beforeClaim.NextRefreshAfter
+			}
+		}
 		clearRefreshLease(merged)
 		*current = *merged
 		return true
 	})
+	if errFinalize == nil && finalizedLease && finalized != nil && finalized.CodexRefreshPatch != nil {
+		// Only a successful merge carries a patch out of the committed transaction.
+		finalized.CodexRefreshPatch.RecordPersistence(finalized.Metadata)
+		finalized.CodexRefreshPatch = nil
+	}
 	return finalized, finalizedLease, refreshSuperseded, disabledTarget, errFinalize
 }
 
 func (c *RefreshController) continueRefreshFinalize(targetUUID, leaseID string, leased, beforeClaim, refreshed *coreauth.Auth, errRefresh error, deadline time.Time) {
-	if c == nil || c.repo == nil || c.runtime == nil || leased == nil || refreshed == nil {
+	if c == nil || c.repo == nil || c.runtime == nil || leased == nil {
 		return
 	}
 	for time.Now().UTC().Before(deadline) {
@@ -536,167 +566,6 @@ func clearRefreshLease(auth *coreauth.Auth) {
 	if len(auth.Attributes) == 0 {
 		auth.Attributes = nil
 	}
-}
-
-func codexRefreshGrantReplaced(current, before *coreauth.Auth) bool {
-	if current == nil || before == nil || !strings.EqualFold(strings.TrimSpace(before.Provider), "codex") {
-		return false
-	}
-	if !strings.EqualFold(strings.TrimSpace(current.Provider), "codex") {
-		return true
-	}
-	currentToken, _ := current.Metadata["refresh_token"].(string)
-	beforeToken, _ := before.Metadata["refresh_token"].(string)
-	return strings.TrimSpace(currentToken) != strings.TrimSpace(beforeToken)
-}
-
-func mergeClusterRefreshOutcome(current, base, refreshed *coreauth.Auth, errRefresh error, now time.Time) *coreauth.Auth {
-	if current == nil {
-		return refreshed
-	}
-	merged := current.Clone()
-	if refreshed == nil {
-		return merged
-	}
-	refreshed = refreshed.Clone()
-	if codexRefreshGrantReplaced(current, base) {
-		return merged
-	}
-	if errRefresh == nil {
-		if base == nil {
-			base = &coreauth.Auth{}
-		}
-		merged.Provider = mergeRefreshString(current.Provider, base.Provider, refreshed.Provider)
-		merged.Prefix = mergeRefreshString(current.Prefix, base.Prefix, refreshed.Prefix)
-		merged.Label = mergeRefreshString(current.Label, base.Label, refreshed.Label)
-		merged.ProxyURL = mergeRefreshString(current.ProxyURL, base.ProxyURL, refreshed.ProxyURL)
-		merged.Attributes = mergeRefreshStringMap(current.Attributes, base.Attributes, refreshed.Attributes)
-		merged.Metadata = mergeRefreshMetadata(current.Metadata, base.Metadata, refreshed.Metadata)
-		merged.Runtime = refreshed.Runtime
-		coreauth.ApplyRefreshSuccessState(merged, now)
-		if refreshed.NextRefreshAfter.After(now) {
-			merged.NextRefreshAfter = refreshed.NextRefreshAfter
-		}
-		return merged
-	}
-	if refreshed.Disabled || refreshed.Status == coreauth.StatusDisabled {
-		merged.Disabled = refreshed.Disabled
-		merged.Unavailable = refreshed.Unavailable
-		merged.RuntimeRefreshBlocked = refreshed.RuntimeRefreshBlocked
-		merged.Status = refreshed.Status
-		merged.StatusMessage = refreshed.StatusMessage
-		merged.LastError = refreshed.LastError
-		merged.LastRefreshError = refreshed.LastRefreshError
-		merged.LastRefreshedAt = refreshed.LastRefreshedAt
-		merged.NextRefreshAfter = refreshed.NextRefreshAfter
-		merged.NextRetryAfter = refreshed.NextRetryAfter
-		merged.Quota = refreshed.Quota
-		merged.UpdatedAt = refreshed.UpdatedAt
-		return merged
-	}
-
-	// Preserve concurrent model and quota details while applying only the
-	// credential-level refresh transition to the latest persisted snapshot.
-	merged.LastRefreshedAt = refreshed.LastRefreshedAt
-	merged.NextRefreshAfter = refreshed.NextRefreshAfter
-	refreshError := refreshed.LastRefreshError
-	if refreshError == nil {
-		refreshError = refreshed.LastError
-	}
-	unsupportedRefresh := refreshError != nil && strings.EqualFold(strings.TrimSpace(refreshError.Code), "refresh_unsupported")
-	switch {
-	case errors.Is(errRefresh, context.Canceled), errors.Is(errRefresh, context.DeadlineExceeded):
-		// Keep the lease backoff without turning a canceled acquisition into a
-		// credential availability failure.
-	case unsupportedRefresh:
-		coreauth.ApplyUnsupportedRefreshBackoff(merged, now)
-		merged.NextRefreshAfter = refreshed.NextRefreshAfter
-		merged.LastRefreshError = refreshError
-	default:
-		coreauth.ApplyRefreshFailureState(merged, errRefresh, now)
-		if !refreshed.NextRefreshAfter.IsZero() && (merged.NextRefreshAfter.IsZero() || refreshed.NextRefreshAfter.Before(merged.NextRefreshAfter)) {
-			merged.NextRefreshAfter = refreshed.NextRefreshAfter
-		}
-	}
-	if merged.UpdatedAt.Before(refreshed.UpdatedAt) {
-		merged.UpdatedAt = refreshed.UpdatedAt
-	}
-	return merged
-}
-
-func mergeRefreshString(current, base, refreshed string) string {
-	if current == base && refreshed != base {
-		return refreshed
-	}
-	return current
-}
-
-func mergeRefreshStringMap(current, base, refreshed map[string]string) map[string]string {
-	merged := make(map[string]string, len(current)+len(refreshed))
-	for key, value := range current {
-		merged[key] = value
-	}
-	keys := make(map[string]struct{}, len(base)+len(refreshed))
-	for key := range base {
-		keys[key] = struct{}{}
-	}
-	for key := range refreshed {
-		keys[key] = struct{}{}
-	}
-	for key := range keys {
-		baseValue, baseOK := base[key]
-		refreshedValue, refreshedOK := refreshed[key]
-		if baseOK == refreshedOK && baseValue == refreshedValue {
-			continue
-		}
-		currentValue, currentOK := current[key]
-		if currentOK != baseOK || currentValue != baseValue {
-			continue
-		}
-		if refreshedOK {
-			merged[key] = refreshedValue
-		} else {
-			delete(merged, key)
-		}
-	}
-	if len(merged) == 0 {
-		return nil
-	}
-	return merged
-}
-
-func mergeRefreshMetadata(current, base, refreshed map[string]any) map[string]any {
-	merged := make(map[string]any, len(current)+len(refreshed))
-	for key, value := range current {
-		merged[key] = value
-	}
-	keys := make(map[string]struct{}, len(base)+len(refreshed))
-	for key := range base {
-		keys[key] = struct{}{}
-	}
-	for key := range refreshed {
-		keys[key] = struct{}{}
-	}
-	for key := range keys {
-		baseValue, baseOK := base[key]
-		refreshedValue, refreshedOK := refreshed[key]
-		if baseOK == refreshedOK && reflect.DeepEqual(baseValue, refreshedValue) {
-			continue
-		}
-		currentValue, currentOK := current[key]
-		if currentOK != baseOK || !reflect.DeepEqual(currentValue, baseValue) {
-			continue
-		}
-		if refreshedOK {
-			merged[key] = refreshedValue
-		} else {
-			delete(merged, key)
-		}
-	}
-	if len(merged) == 0 {
-		return nil
-	}
-	return merged
 }
 
 // refreshTarget refreshes a target.

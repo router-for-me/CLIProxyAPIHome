@@ -3,7 +3,10 @@ package home
 import (
 	"context"
 	"strings"
+	"sync"
+	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	log "github.com/sirupsen/logrus"
@@ -28,9 +31,13 @@ func (r *Runtime) applyCoreAuthAddOrUpdate(ctx context.Context, auth *coreauth.A
 	if existing != nil {
 		auth.CreatedAt = existing.CreatedAt
 		if !existing.Disabled && existing.Status != coreauth.StatusDisabled && !auth.Disabled && auth.Status != coreauth.StatusDisabled {
-			auth.LastRefreshedAt = existing.LastRefreshedAt
-			auth.NextRefreshAfter = existing.NextRefreshAfter
-			auth.ModelStates = mergeModelStates(auth.ModelStates, existing.ModelStates)
+			// A newer database revision owns the refresh schedule, including
+			// a cleared backoff. Keep a local pending worker on same-revision reloads.
+			if auth.StateVersion <= existing.StateVersion {
+				auth.LastRefreshedAt = existing.LastRefreshedAt
+				auth.NextRefreshAfter = existing.NextRefreshAfter
+			}
+			coreauth.MergePersistedCredentialFeedback(auth, existing, time.Now())
 		}
 		op = "update"
 		applied, err = r.coreManager.Update(ctx, auth)
@@ -41,6 +48,9 @@ func (r *Runtime) applyCoreAuthAddOrUpdate(ctx context.Context, auth *coreauth.A
 		log.Errorf("failed to %s auth %s: %v", op, auth.ID, err)
 		current, ok := r.coreManager.GetByID(auth.ID)
 		if !ok || current == nil || current.Disabled {
+			if !ok || current == nil || !strings.EqualFold(strings.TrimSpace(current.Provider), "antigravity") {
+				clearAntigravityPendingGrantVerification(auth.ID)
+			}
 			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
 			return
 		}
@@ -58,24 +68,6 @@ func (r *Runtime) applyCoreAuthAddOrUpdate(ctx context.Context, auth *coreauth.A
 	r.registerModelsForAuth(auth)
 	r.coreManager.ReconcileRegistryModelStates(ctx, auth.ID)
 	r.coreManager.RefreshSchedulerEntry(auth.ID)
-}
-
-// mergeModelStates merges locally accumulated execution state into the
-// incoming cluster view while keeping persisted quota state authoritative.
-func mergeModelStates(incoming, local map[string]*coreauth.ModelState) map[string]*coreauth.ModelState {
-	if len(local) == 0 {
-		return incoming
-	}
-	if len(incoming) == 0 {
-		return local
-	}
-	for model, state := range local {
-		if state == nil {
-			continue
-		}
-		incoming[model] = coreauth.MergePersistedModelState(incoming[model], state)
-	}
-	return incoming
 }
 
 // loadClusterAuths loads a cluster auths.
@@ -121,10 +113,13 @@ func (r *Runtime) loadClusterAuths(ctx context.Context, adapter ClusterAdapter) 
 	return nil
 }
 
-// registerModelRefreshCallback handles a register model refresh callback.
 func (r *Runtime) registerModelRefreshCallback() {
-	// Resolve credential context before calling upstream OAuth services.
+	// Independent catalog updaters must not register an older snapshot last.
+	var refreshMu sync.Mutex
 	registry.SetModelRefreshCallback(func(changedProviders []string) {
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
+
 		if r == nil || r.coreManager == nil || len(changedProviders) == 0 {
 			return
 		}
@@ -219,14 +214,18 @@ func (r *Runtime) availableProviderKeys() []string {
 	return out
 }
 
-// extractAccessToken extracts an access token.
 func extractAccessToken(auth *coreauth.Auth) string {
-	// Resolve credential context before calling upstream OAuth services.
 	if auth == nil {
 		return ""
 	}
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		return sdk.AntigravityAccessToken(auth.AntigravityCredential())
+	}
 
 	if auth.Metadata == nil {
+		if auth.AuthKind() == coreauth.AuthKindAPIKey && auth.Attributes != nil {
+			return strings.TrimSpace(auth.Attributes["api_key"])
+		}
 		return ""
 	}
 
@@ -250,6 +249,20 @@ func extractAccessToken(auth *coreauth.Auth) string {
 			}
 		case map[string]string:
 			if v, ok := tokenMap["access_token"]; ok {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	if auth.AuthKind() == coreauth.AuthKindAPIKey {
+		if auth.Attributes != nil {
+			if key := strings.TrimSpace(auth.Attributes["api_key"]); key != "" {
+				return key
+			}
+		}
+		for _, key := range []string{"api_key", "apiKey"} {
+			if v, ok := auth.Metadata[key].(string); ok {
 				if trimmed := strings.TrimSpace(v); trimmed != "" {
 					return trimmed
 				}

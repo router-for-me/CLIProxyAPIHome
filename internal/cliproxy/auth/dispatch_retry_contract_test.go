@@ -162,7 +162,8 @@ func TestDispatchRetryRoundFiltersCredentialWindows(t *testing.T) {
 						metadata[RequestRetryRoundMetadataKey] = retryRound
 					}
 					decision, errDispatch := manager.Dispatch(context.Background(), []string{"codex"}, "gpt", Options{Metadata: metadata})
-					wantEligible := retryRound == 0 || effectiveRequestRetry(auth, 3) >= retryRound
+					wantRetry := auth.Metadata["request_retry"].(int)
+					wantEligible := retryRound <= wantRetry
 					if !wantEligible {
 						if decision != nil || errDispatch == nil {
 							t.Fatalf("round %d auth %s = decision %#v, error %v; want no candidate", retryRound, auth.ID, decision, errDispatch)
@@ -172,8 +173,8 @@ func TestDispatchRetryRoundFiltersCredentialWindows(t *testing.T) {
 					if errDispatch != nil || decision == nil || decision.Auth == nil || decision.Auth.ID != auth.ID {
 						t.Fatalf("round %d auth %s = decision %#v, error %v; want selected auth", retryRound, auth.ID, decision, errDispatch)
 					}
-					if decision.RequestRetry != effectiveRequestRetry(auth, 3) {
-						t.Fatalf("round %d auth %s request_retry = %d, want %d", retryRound, auth.ID, decision.RequestRetry, effectiveRequestRetry(auth, 3))
+					if decision.RequestRetry != wantRetry {
+						t.Fatalf("round %d auth %s request_retry = %d, want %d", retryRound, auth.ID, decision.RequestRetry, wantRetry)
 					}
 				}
 			}
@@ -646,6 +647,7 @@ func assertDispatchAvailabilitySummaryEqual(t *testing.T, indexed, scanned dispa
 	t.Helper()
 	if indexed.total != scanned.total ||
 		indexed.cooldownCount != scanned.cooldownCount ||
+		indexed.reasons != scanned.reasons ||
 		!indexed.earliest.Equal(scanned.earliest) ||
 		indexed.requestRetry != scanned.requestRetry ||
 		indexed.hasRequestRetry != scanned.hasRequestRetry {

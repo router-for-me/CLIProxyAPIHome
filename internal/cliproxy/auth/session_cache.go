@@ -181,8 +181,22 @@ func (c *SessionCache) CompareAndSwapSessionBinding(ctx context.Context, commit 
 	if !commit.ExpiredAt.IsZero() && !current.expiresAt.Equal(commit.ExpiredAt) {
 		return false, nil
 	}
-	revision := current.revision
 	now := time.Now()
+	if commit.EnforceSessionAuth {
+		enforceProvider, enforceKeys := commit.EnforceSessionTarget()
+		for _, enforceKey := range enforceKeys {
+			var latest sessionEntry
+			for _, entry := range c.entries {
+				if entry.sessionKey == enforceKey && entry.provider == enforceProvider && entry.selection > 0 && now.Before(entry.expiresAt) && entry.selection > latest.selection {
+					latest = entry
+				}
+			}
+			if latest.authID != "" && latest.authID != commit.AuthID && latest.authID != commit.ExpectedSessionAuthID {
+				return false, nil
+			}
+		}
+	}
+	revision := current.revision
 	if revision == "" || current.authID != commit.AuthID || !now.Before(current.expiresAt) {
 		revision = uuid.NewString()
 	}
@@ -192,9 +206,28 @@ func (c *SessionCache) CompareAndSwapSessionBinding(ctx context.Context, commit 
 		c.selectionSequence++
 		selection = c.selectionSequence
 	}
+	expiresAt := now.Add(commit.TTL)
 	c.entries[commit.Key] = sessionEntry{
-		authID: commit.AuthID, revision: revision, expiresAt: now.Add(commit.TTL),
+		authID: commit.AuthID, revision: revision, expiresAt: expiresAt,
 		sessionKey: commit.SessionKey, provider: commit.Provider, selection: selection,
+	}
+	if commit.Provider != "" && len(commit.AliasSessionKeys) > 0 {
+		seen := make(map[string]struct{}, len(commit.AliasSessionKeys))
+		for _, aliasKey := range commit.AliasSessionKeys {
+			if aliasKey == "" || aliasKey == commit.SessionKey {
+				continue
+			}
+			if _, exists := seen[aliasKey]; exists {
+				continue
+			}
+			seen[aliasKey] = struct{}{}
+			c.pruneLocked()
+			c.selectionSequence++
+			c.entries[SessionAffinityAliasKey(aliasKey, commit.Provider)] = sessionEntry{
+				authID: commit.AuthID, revision: uuid.NewString(), expiresAt: expiresAt,
+				sessionKey: aliasKey, provider: commit.Provider, selection: c.selectionSequence,
+			}
+		}
 	}
 	return true, nil
 }

@@ -761,7 +761,7 @@ upstream:
 #       disable-cooling: false                       # optional override: true disables cooling, false enables it; omit to inherit global
 #       request-retry: 3                             # optional per-auth override; 0 disables additional rounds; omit or set < 0 to inherit global
 #       base-url: "https://example.com/api"         # optional, e.g. https://zenmux.ai/api; falls back to Google Vertex when omitted
-#       interactions: false                        # optional: opt into native Vertex Interactions API routing (/v1beta1/interactions); inherited by keys. For service-account auth JSON, add "interactions": true at the root.
+#       stream-function-call-arguments: true       # Stream function call arguments by default for this group.
 #       proxy-url: "socks5://proxy.example.com:1080" # optional per-key proxy override
 #       # proxy-url: "direct" # optional: explicit direct connect for this credential
 #       headers:
@@ -783,6 +783,7 @@ upstream:
 #         - "imagen-*"
 #       keys:
 #         - api-key: "vk-123..."                        # x-goog-api-key header
+#           interactions: false                     # Enable native Vertex Interactions routing for this key.
 #           weight: 5                                    # optional: weighted-round-robin share; omitted defaults to 1; maximum 1,000,000
 #
 #   # Codex API keys
@@ -1161,6 +1162,9 @@ oauth:
   # list (missing, empty, or null) inherit the current rules here; changes to these rules
   # take effect for them on config reload.
   # excluded-models:
+  #   acp:                         # applies to all ACP plugins and all client API keys
+  #     - "agy/*-preview"           # match a registered model ID
+  #     - "acp/team/experimental"   # or the full public model ID
   #   vertex:
   #     - "gemini-3-pro-preview"
   #   aistudio:
@@ -1314,6 +1318,17 @@ oauth:
       # Home mode shares the deadline in Home KV: Home stops dispatching Antigravity,
       # and compatible CPA nodes also honor it. Standalone CPA pauses its local pool.
       tos-pause-window: "0"
+      # Antigravity upstream protocol mode for CPA inference and Home active quota collection.
+      # Supported values: "v1internal" (default), "auto", or "v1alpha".
+      # For Home model catalogs, explicit "v1alpha" falls back only when the endpoint is unsupported,
+      # never after an access denial or scope cooldown.
+      # Overridden at runtime by the USE_AICODE=true|false environment variable.
+      aicode-endpoint-mode: "v1internal"
+      # Opt-in: skip periodic background OAuth /token refresh for Antigravity credentials
+      # suspended or in error with 403 TOS_VIOLATION (prevents flagged accounts from continuing
+      # to hit oauth2.googleapis.com/token over shared proxy IPs). Defaults to false to preserve
+      # existing self-healing refresh behavior.
+      skip-refresh-on-tos-violation: false
       # sensitive-words:              # optional: words to obfuscate with combining grapheme joiners (U+034F) in system instructions
       #   - "API"
       #   - "proxy"

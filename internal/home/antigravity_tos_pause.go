@@ -2,13 +2,13 @@ package home
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 )
 
@@ -68,27 +68,7 @@ func (r *Runtime) recordAntigravityTOSPause(ctx context.Context, result coreauth
 	if result.Error.Upstream != nil {
 		body = string(result.Error.Upstream.Body)
 	}
-	var response struct {
-		Error struct {
-			Code    int    `json:"code"`
-			Status  string `json:"status"`
-			Details []struct {
-				Type   string `json:"@type"`
-				Reason string `json:"reason"`
-			} `json:"details"`
-		} `json:"error"`
-	}
-	if errDecode := json.Unmarshal([]byte(body), &response); errDecode != nil || response.Error.Code != http.StatusForbidden || !strings.EqualFold(response.Error.Status, "PERMISSION_DENIED") {
-		return nil
-	}
-	violation := false
-	for _, detail := range response.Error.Details {
-		if detail.Type == "type.googleapis.com/google.rpc.ErrorInfo" && strings.EqualFold(strings.TrimSpace(detail.Reason), "TOS_VIOLATION") {
-			violation = true
-			break
-		}
-	}
-	if !violation {
+	if !sdk.IsAntigravityTOSPayload(result.Error.HTTPStatus, body) {
 		return nil
 	}
 	now := time.Now()

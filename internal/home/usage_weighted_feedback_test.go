@@ -27,7 +27,7 @@ func newWeightedUsageFeedbackRuntime(t *testing.T) *Runtime {
 const reusedFeedbackUsage = `{"execution_id":"unique-response","auth_index":"feedback-usage-b","provider":"codex","api_key":"client-key","model":"route","home_selection":{"reused":true,"model":"route"}}`
 
 func TestReusedUsageIgnoresLegacyAndUnauthorizedMetadata(t *testing.T) {
-	for _, mode := range []string{"legacy", "first", "missing-id", "invalid-policy", "denied-auth", "denied-model"} {
+	for _, mode := range []string{"legacy", "first", "state-only", "missing-id", "invalid-policy", "denied-auth", "denied-model"} {
 		t.Run(mode, func(t *testing.T) {
 			runtime := newWeightedUsageFeedbackRuntime(t)
 			doc := ojson.NewDocString(reusedFeedbackUsage)
@@ -36,6 +36,10 @@ func TestReusedUsageIgnoresLegacyAndUnauthorizedMetadata(t *testing.T) {
 				_ = doc.Delete("home_selection")
 			case "first":
 				_ = doc.Set("home_selection.reused", false)
+			case "state-only":
+				_ = doc.Set("fail.state_only", true)
+				_ = doc.Set("fail.status_code", 400)
+				_ = doc.Set("fail.code", "request_scoped")
 			case "missing-id":
 				_ = doc.Delete("execution_id")
 			case "invalid-policy":

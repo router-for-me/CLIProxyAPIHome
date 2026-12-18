@@ -4,11 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"sort"
 	"strings"
 
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/watcher/diff"
 )
 
 // StableIDGenerator generates stable, deterministic IDs for auth entries.
@@ -51,39 +51,14 @@ func (g *StableIDGenerator) Next(kind string, parts ...string) (string, string) 
 	return fmt.Sprintf("%s:%s", kind, short), short
 }
 
-// ApplyAuthExcludedModelsMeta stores the credential's own excluded models on an auth entry.
-// It computes a hash of excluded models and sets the auth_kind attribute.
-// Global oauth-excluded-models are intentionally not merged here: they are resolved at
-// model registration time, and a non-empty credential list overrides them.
+// ApplyAuthExcludedModelsMeta delegates normalization and hashing to the SDK.
 func ApplyAuthExcludedModelsMeta(auth *coreauth.Auth, perKey []string, authKind string) {
 	if auth == nil {
 		return
 	}
-	seen := make(map[string]struct{})
-	for _, entry := range perKey {
-		if trimmed := strings.TrimSpace(entry); trimmed != "" {
-			seen[strings.ToLower(trimmed)] = struct{}{}
-		}
-	}
-	combined := make([]string, 0, len(seen))
-	for k := range seen {
-		combined = append(combined, k)
-	}
-	sort.Strings(combined)
-	hash := diff.ComputeExcludedModelsHash(combined)
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	if hash != "" {
-		auth.Attributes["excluded_models_hash"] = hash
-	}
-	// Store only the credential's own rules so global config changes apply without rewriting credentials.
-	if len(combined) > 0 {
-		auth.Attributes["excluded_models"] = strings.Join(combined, ",")
-	}
-	if authKind != "" {
-		auth.Attributes["auth_kind"] = authKind
-	}
+	view := sdk.Auth{Attributes: auth.Attributes}
+	grants.ApplyAuthExcludedModelsMeta(&view, perKey, authKind)
+	auth.Attributes = view.Attributes
 }
 
 // SyncOAuthExcludedModelsAttributes rebuilds the excluded_models attributes of an OAuth auth
@@ -99,22 +74,7 @@ func SyncOAuthExcludedModelsAttributes(auth *coreauth.Auth) error {
 		delete(auth.Attributes, "excluded_models")
 		delete(auth.Attributes, "excluded_models_hash")
 	}
-	ApplyAuthExcludedModelsMeta(auth, excluded, "oauth")
+	coreauth.ReconcileLegacyFileAuthKind(auth)
+	ApplyAuthExcludedModelsMeta(auth, excluded, resolveSynthesizedFileAuthKind(auth))
 	return errExcluded
-}
-
-// addConfigHeadersToAttrs adds header configuration to auth attributes.
-// Headers are prefixed with "header:" in the attributes map.
-func addConfigHeadersToAttrs(headers map[string]string, attrs map[string]string) {
-	if len(headers) == 0 || attrs == nil {
-		return
-	}
-	for hk, hv := range headers {
-		key := strings.TrimSpace(hk)
-		val := strings.TrimSpace(hv)
-		if key == "" || val == "" {
-			continue
-		}
-		attrs["header:"+key] = val
-	}
 }

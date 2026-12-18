@@ -330,7 +330,7 @@ func TestCoordinatorStartWaitsForSnapshotOnEveryExit(t *testing.T) {
 			if errRegister := repo.db.Callback().Row().Before("gorm:row").Register("test:hold-runtime-snapshot-clock", func(tx *gorm.DB) {
 				deadline, ok := tx.Statement.Context.Deadline()
 				// Snapshot clock reads have a deadline and run outside transactions.
-				// Cleanup clock reads run in transactions; heartbeat queries have no deadline.
+				// Cleanup and heartbeat clock reads run in transactions.
 				_, inTransaction := tx.Statement.ConnPool.(gorm.TxCommitter)
 				if tx.Statement.SQL.String() != databaseNowQuery(tx) || !ok || inTransaction {
 					return
@@ -356,8 +356,8 @@ func TestCoordinatorStartWaitsForSnapshotOnEveryExit(t *testing.T) {
 			}); errRegister != nil {
 				t.Fatal(errRegister)
 			}
-			if errRegister := repo.db.Callback().Create().Before("gorm:create").Register("test:fail-runtime-election", func(tx *gorm.DB) {
-				if reason == "election-failed" && fail.Load() && tx.Statement.Table == (ClusterNodeRecord{}).TableName() {
+			if errRegister := repo.db.Callback().Query().Before("gorm:query").Register("test:fail-runtime-election", func(tx *gorm.DB) {
+				if reason == "election-failed" && fail.Load() && tx.Statement.Table == (ClusterMasterGateRecord{}).TableName() {
 					tx.AddError(wantErr)
 				}
 			}); errRegister != nil {

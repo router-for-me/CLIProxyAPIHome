@@ -752,6 +752,7 @@ v8 模型元数据也可来自上游分组/key 的模型配置：`display-name`�
 | --- | --- | --- |
 | `reasoning.status` | string | `supported`、`unsupported` 或 `unknown`。 |
 | `reasoning.levels[]` | array | 可选的推理强度级别。 |
+| `reasoning.modes[]` | array | 可选，模型声明的客户端工作模式，例如 `ultra`、`persistent`。它们不是 `reasoning.effort` 的取值。 |
 | `reasoning.budget` | object | 可选的思考预算，含 `min`、`max`、`can_disable`、`dynamic`。模型未声明的键不会出现。 |
 | `tool_calling.status` | string | `supported`、`unsupported` 或 `unknown`。 |
 | `structured_output.status` | string | `supported`、`unsupported` 或 `unknown`。表示模型能否被约束为调用方给定的 schema。该判定在服务端根据参数列表完成，客户端不得自行推导。 |
@@ -895,6 +896,8 @@ Authorization: Bearer user.jwt.token
 | `first_observed_at` / `last_observed_at` | string | 实际观测的 RFC3339 时间边界，可能远窄于窗口。`insufficient_data` 的模型也可能带有 `last_observed_at`。 |
 
 `status` 为 `insufficient_data` 时不返回可用率、延迟与吞吐。客户端必须渲染为"数据不足"，绝不能渲染为完全可用。该汇总是集群级的模型健康度，在进程内做短时缓存，不包含任何单个用户的请求数据。
+
+已发布的 ACP 路由使用插件 ID 作为计价 provider。匹配精度相同的规则时，完整注册模型 ID 优先于带 `acp/` 的公开 ID。每个服务档位的价格阶梯都包含实际生效的回退价格，包括输入长度未达到高优先级规则门槛的情况。可用率按公开 ID 汇总本地 ACP 调用，包括带推理后缀的请求。
 
 ## Billing
 

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -89,21 +90,72 @@ func (r *Repository) LoadLatestSessionBinding(ctx context.Context, sessionKey st
 	return coreauth.SessionBinding{AuthID: record.CredentialID, Revision: record.Revision, ExpiresAt: record.ExpiresAt}, nil
 }
 
+var errSessionAffinityTxRollback = errors.New("rollback session affinity conflict")
+
+func normalizedSessionAliasKeys(commit coreauth.SessionAffinityCommit) ([]string, error) {
+	if len(commit.AliasSessionKeys) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(commit.AliasSessionKeys))
+	aliases := make([]string, 0, len(commit.AliasSessionKeys))
+	for _, aliasKey := range commit.AliasSessionKeys {
+		if aliasKey == "" || aliasKey == commit.SessionKey {
+			continue
+		}
+		if len(aliasKey) != 64 || commit.Provider == "" {
+			return nil, fmt.Errorf("invalid session alias metadata")
+		}
+		if _, exists := seen[aliasKey]; exists {
+			continue
+		}
+		seen[aliasKey] = struct{}{}
+		aliases = append(aliases, aliasKey)
+	}
+	sort.Strings(aliases)
+	return aliases, nil
+}
+
+func normalizedSessionEnforceTarget(commit coreauth.SessionAffinityCommit) (string, []string, error) {
+	if !commit.EnforceSessionAuth {
+		return "", nil, nil
+	}
+	provider, keys := commit.EnforceSessionTarget()
+	if provider == "" || len(keys) == 0 {
+		return "", nil, nil
+	}
+	for _, key := range keys {
+		if len(key) != 64 {
+			return "", nil, fmt.Errorf("invalid session enforce metadata")
+		}
+	}
+	return provider, keys, nil
+}
+
 func (r *Repository) CompareAndSwapSessionBinding(ctx context.Context, commit coreauth.SessionAffinityCommit) (bool, error) {
 	db, errDB := r.database()
 	if errDB != nil {
 		return false, errDB
 	}
-	if db.Dialector.Name() == "postgres" && (commit.SessionKey == "" || commit.ExpectedRevision != "") {
-		// Only a tracked cold binding needs more than one atomic statement.
+	if db.Dialector.Name() == "postgres" && (commit.SessionKey == "" || commit.ExpectedRevision != "") && !commit.EnforceSessionAuth && len(commit.AliasSessionKeys) == 0 {
+		// Only tracked cold bindings, session-guarded commits, or alias writes need
+		// a multi-statement transaction.
 		return compareAndSwapSessionBindingTx(db.WithContext(contextOrBackground(ctx)), commit)
 	}
 	var swapped bool
 	errTransaction := withConcurrencyTransaction(ctx, db, func(tx *gorm.DB) error {
 		var errSwap error
 		swapped, errSwap = compareAndSwapSessionBindingTx(tx, commit)
-		return errSwap
+		if errSwap != nil {
+			return errSwap
+		}
+		if !swapped {
+			return errSessionAffinityTxRollback
+		}
+		return nil
 	})
+	if errors.Is(errTransaction, errSessionAffinityTxRollback) {
+		return false, nil
+	}
 	return swapped && errTransaction == nil, errTransaction
 }
 
@@ -116,12 +168,34 @@ func compareAndSwapSessionBindingTx(tx *gorm.DB, commit coreauth.SessionAffinity
 	if (commit.SessionKey != "" || commit.Provider != "") && (len(commit.SessionKey) != 64 || commit.Provider == "") {
 		return false, fmt.Errorf("invalid session selection metadata")
 	}
+	aliasKeys, errAliases := normalizedSessionAliasKeys(commit)
+	if errAliases != nil {
+		return false, errAliases
+	}
+	enforceProvider, enforceKeys, errEnforce := normalizedSessionEnforceTarget(commit)
+	if errEnforce != nil {
+		return false, errEnforce
+	}
 	if tx.Dialector.Name() == "postgres" {
-		return compareAndSwapPostgresSessionBindingTx(tx, commit)
+		return compareAndSwapPostgresSessionBindingTx(tx, commit, aliasKeys, enforceProvider, enforceKeys)
 	}
 	now, errNow := DatabaseNow(tx.Statement.Context, tx)
 	if errNow != nil {
 		return false, errNow
+	}
+	if commit.EnforceSessionAuth && enforceProvider != "" && len(enforceKeys) > 0 {
+		for _, enforceKey := range enforceKeys {
+			var latest SessionAffinityRecord
+			errLatest := tx.Where("session_key = ? AND provider = ? AND selection_sequence > 0 AND credential_id <> ''", enforceKey, enforceProvider).
+				Where("julianday(expires_at) > julianday('now')").
+				Order("selection_sequence DESC").Take(&latest).Error
+			if errLatest != nil && !errors.Is(errLatest, gorm.ErrRecordNotFound) {
+				return false, errLatest
+			}
+			if latest.CredentialID != "" && latest.CredentialID != commit.AuthID && latest.CredentialID != commit.ExpectedSessionAuthID {
+				return false, nil
+			}
+		}
 	}
 	record := SessionAffinityRecord{
 		Key: commit.Key, CredentialID: commit.AuthID,
@@ -170,7 +244,46 @@ func compareAndSwapSessionBindingTx(tx *gorm.DB, commit coreauth.SessionAffinity
 	errSelection := tx.Model(&SessionAffinityRecord{}).Where("key = ?", commit.Key).Updates(map[string]any{
 		"session_key": commit.SessionKey, "provider": commit.Provider, "selection_sequence": sequence.SelectionSequence,
 	}).Error
-	return errSelection == nil, errSelection
+	if errSelection != nil {
+		return false, errSelection
+	}
+	for _, aliasSessionKey := range aliasKeys {
+		aliasSequence := SessionAffinityRecord{Key: sessionAffinitySequenceKey(aliasSessionKey), SelectionSequence: 1, ExpiresAt: record.ExpiresAt}
+		errAliasSeq := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "key"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"selection_sequence": gorm.Expr("session_affinity.selection_sequence + 1"),
+				"expires_at":         gorm.Expr("CASE WHEN session_affinity.expires_at > ? THEN session_affinity.expires_at ELSE ? END", record.ExpiresAt, record.ExpiresAt),
+			}),
+		}, clause.Returning{}).Create(&aliasSequence).Error
+		if errAliasSeq != nil {
+			return false, errAliasSeq
+		}
+		aliasRecord := SessionAffinityRecord{
+			Key:               coreauth.SessionAffinityAliasKey(aliasSessionKey, commit.Provider),
+			CredentialID:      commit.AuthID,
+			Revision:          uuid.NewString(),
+			ExpiresAt:         record.ExpiresAt,
+			SessionKey:        aliasSessionKey,
+			Provider:          commit.Provider,
+			SelectionSequence: aliasSequence.SelectionSequence,
+		}
+		errAlias := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "key"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"credential_id":      aliasRecord.CredentialID,
+				"revision":           aliasRecord.Revision,
+				"expires_at":         aliasRecord.ExpiresAt,
+				"session_key":        aliasRecord.SessionKey,
+				"provider":           aliasRecord.Provider,
+				"selection_sequence": aliasRecord.SelectionSequence,
+			}),
+		}).Create(&aliasRecord).Error
+		if errAlias != nil {
+			return false, errAlias
+		}
+	}
+	return true, nil
 }
 
 // PurgeExpiredSessionBindings deletes bounded batches of bindings and counters,

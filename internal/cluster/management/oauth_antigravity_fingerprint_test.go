@@ -1,12 +1,12 @@
 package management
 
 import (
-	"io"
+	"crypto/tls"
 	"net/http"
-	"strings"
+	"net/http/httptest"
 	"testing"
 
-	cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 )
 
 type antigravityLoginTransport func(*http.Request) (*http.Response, error)
@@ -15,45 +15,111 @@ func (f antigravityLoginTransport) RoundTrip(req *http.Request) (*http.Response,
 	return f(req)
 }
 
-func TestAntigravityLoadCodeAssistUsesSDKFingerprint(t *testing.T) {
+func TestOAuthAntigravityHTTPClientUsesHTTP11NoALPN(t *testing.T) {
+	client, cleanup := grants.AntigravityOAuthClient((&Handler{}).oauthHTTPClient())
+	defer cleanup()
+
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("transport = %T, want *http.Transport", client.Transport)
+	}
+	if tr.ForceAttemptHTTP2 || tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 || tr.MaxIdleConnsPerHost != -1 {
+		t.Fatalf("unexpected transport settings: ForceAttemptHTTP2=%v TLSNextProto=%#v MaxIdleConnsPerHost=%d", tr.ForceAttemptHTTP2, tr.TLSNextProto, tr.MaxIdleConnsPerHost)
+	}
+
+	var advertisedALPN []string
+	var reqProto string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqProto = r.Proto
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	origGetConfig := srv.TLS.GetConfigForClient
+	srv.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		advertisedALPN = append([]string(nil), hello.SupportedProtos...)
+		if origGetConfig != nil {
+			return origGetConfig(hello)
+		}
+		return nil, nil
+	}
+
+	tr.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	resp, errGet := client.Get(srv.URL)
+	if errGet != nil {
+		t.Fatalf("GET test TLS server: %v", errGet)
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			t.Errorf("close body: %v", errClose)
+		}
+	}()
+	if len(advertisedALPN) != 0 || reqProto != "HTTP/1.1" {
+		t.Fatalf("ALPN=%v proto=%q, want empty ALPN and HTTP/1.1", advertisedALPN, reqProto)
+	}
+}
+
+func TestOAuthAntigravityHTTPClientOverridesBaseTransportHTTP2Protocols(t *testing.T) {
+	var advertisedALPN []string
+	var reqProto string
+	var negotiatedProto string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqProto = r.Proto
+		if r.TLS != nil {
+			negotiatedProto = r.TLS.NegotiatedProtocol
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	origGetConfig := srv.TLS.GetConfigForClient
+	srv.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		advertisedALPN = append([]string(nil), hello.SupportedProtos...)
+		if origGetConfig != nil {
+			return origGetConfig(hello)
+		}
+		return nil, nil
+	}
+
 	previous := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = previous })
-	calls := 0
-	http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
-		calls++
-		if req.URL.String() != "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist" {
-			t.Errorf("unexpected project discovery URL: %s", req.URL)
-		}
-		if got, want := req.Header.Get("User-Agent"), cpasdkauth.AntigravityRequestUserAgent(""); got != want {
-			t.Errorf("User-Agent = %q, want SDK fingerprint %q", got, want)
-		}
-		for _, name := range []string{"Accept", "X-Goog-Api-Client"} {
-			if got := req.Header.Get(name); got != "" {
-				t.Errorf("%s = %q, want omitted", name, got)
-			}
-		}
-		if req.Header.Get("Authorization") != "Bearer diagnostic-token" || req.Header.Get("Content-Type") != "application/json" {
-			t.Error("missing authentication or JSON content type")
-		}
-		body, errRead := io.ReadAll(req.Body)
-		if errRead != nil {
-			t.Fatal(errRead)
-		}
-		if string(body) != `{"metadata":{"ideType":"ANTIGRAVITY"}}` {
-			t.Errorf("project discovery body = %s", body)
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     make(http.Header),
-			Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"diagnostic-project"}`)),
-			Request:    req,
-		}, nil
-	})
-	project, errFetch := (&Handler{}).fetchAntigravityProjectID(t.Context(), "diagnostic-token")
-	if errFetch != nil {
-		t.Fatal(errFetch)
+
+	base := srv.Client().Transport.(*http.Transport).Clone()
+	var h2Protocols http.Protocols
+	h2Protocols.SetHTTP1(true)
+	h2Protocols.SetHTTP2(true)
+	base.Protocols = &h2Protocols
+	base.ForceAttemptHTTP2 = true
+	base.TLSClientConfig = base.TLSClientConfig.Clone()
+	base.TLSClientConfig.NextProtos = []string{"h2", "http/1.1"}
+	defer base.CloseIdleConnections()
+	http.DefaultTransport = base
+
+	client, cleanup := grants.AntigravityOAuthClient((&Handler{}).oauthHTTPClient())
+	defer cleanup()
+
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("transport = %T, want *http.Transport", client.Transport)
 	}
-	if project != "diagnostic-project" || calls != 1 {
-		t.Fatalf("project=%q requests=%d", project, calls)
+	if tr.Protocols == nil || !tr.Protocols.HTTP1() || tr.Protocols.HTTP2() || tr.Protocols.UnencryptedHTTP2() {
+		t.Fatalf("Protocols = %#v, want HTTP/1.1-only", tr.Protocols)
+	}
+
+	resp, errGet := client.Get(srv.URL)
+	if errGet != nil {
+		t.Fatalf("GET test TLS server: %v", errGet)
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			t.Errorf("close body: %v", errClose)
+		}
+	}()
+	if len(advertisedALPN) != 0 || reqProto != "HTTP/1.1" || negotiatedProto != "" {
+		t.Fatalf("ALPN=%v proto=%q negotiated=%q, want empty ALPN and HTTP/1.1", advertisedALPN, reqProto, negotiatedProto)
 	}
 }

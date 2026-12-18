@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
 
@@ -57,8 +58,7 @@ func (i *modelAliasHintIndex) replace(authID string, entries []modelAliasHintEnt
 	}
 }
 
-func (i *modelAliasHintIndex) lookup(requestedModel string) []modelAliasHintTarget {
-	_, candidates := modelAliasLookupCandidates(requestedModel)
+func (i *modelAliasHintIndex) lookup(candidates ...string) []modelAliasHintTarget {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	var targets []modelAliasHintTarget
@@ -88,11 +88,12 @@ func (m *Manager) SetModelAliasHints(auth *Auth, publicModels []string) {
 			snapshot.Metadata[homeConfigModelsMetadataKey] = modelAliasEntriesFromMetadata(raw)
 			aliasAuth = &snapshot
 		}
+		view := auth.policyCredential()
 		seen := make(map[modelAliasHintEntry]struct{})
 		for _, publicModel := range publicModels {
 			alias := strings.TrimSpace(publicModel)
 			upstream := m.ResolveExecutionModel(aliasAuth, alias)
-			if alias == "" || upstream == "" || strings.EqualFold(upstream, rewriteModelForAuth(alias, auth)) {
+			if alias == "" || upstream == "" || strings.EqualFold(upstream, sdk.RewriteModelForAuth(alias, view)) {
 				continue
 			}
 			upstreamNames := []string{upstream}
@@ -118,18 +119,18 @@ func (m *Manager) AliasesForUpstreamModel(requestedModel string, access *ModelAc
 	if m == nil {
 		return nil
 	}
-	targets := m.modelAliasHints.lookup(requestedModel)
+	exact, base := sdk.PublishedModelCandidates("", requestedModel)
+	targets := m.modelAliasHints.lookup(exact, base)
 	if len(targets) == 0 {
 		return nil
 	}
-	_, candidates := modelAliasLookupCandidates(requestedModel)
 	aliasesByKey := make(map[string]string)
 	modelRegistry := registry.GetGlobalRegistry()
 	m.mu.RLock()
 	for _, target := range targets {
 		auth := m.auths[target.authID]
 		if auth == nil || auth.Disabled || auth.Status == StatusDisabled ||
-			!access.Allows(target.authID, target.alias) || matchesAnyCandidate(target.alias, candidates) ||
+			!access.Allows(target.authID, target.alias) || strings.EqualFold(target.alias, exact) || strings.EqualFold(target.alias, base) ||
 			!modelRegistry.ClientSupportsModel(target.authID, target.alias) {
 			continue
 		}
@@ -165,13 +166,4 @@ func ModelAliasHint(requestedModel string, aliases []string) string {
 	}
 	return "model " + strconv.Quote(strings.TrimSpace(requestedModel)) + " is configured under the " + noun + " " +
 		strings.Join(quoted, ", ") + "; request that model ID or clear the alias"
-}
-
-func matchesAnyCandidate(value string, candidates []string) bool {
-	for _, candidate := range candidates {
-		if candidate != "" && strings.EqualFold(value, candidate) {
-			return true
-		}
-	}
-	return false
 }

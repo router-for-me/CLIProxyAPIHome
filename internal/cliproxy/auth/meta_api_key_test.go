@@ -8,8 +8,11 @@ import (
 )
 
 func TestMetaAPIKeyDoesNotUseOAuthModelAliases(t *testing.T) {
-	if channel := OAuthModelAliasChannel("meta", "api_key"); channel != "" {
-		t.Fatalf("OAuthModelAliasChannel(meta, api_key) = %q, want empty", channel)
+	m := NewManager(nil, nil, nil)
+	m.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{"meta": {{Name: "upstream", Alias: "visible"}}})
+	a := &Auth{Provider: "meta", Attributes: map[string]string{"auth_kind": "api_key", "api_key": "fixture"}}
+	if got := m.ResolveExecutionModel(a, "visible"); got != "visible" {
+		t.Fatalf("API key used OAuth alias %q", got)
 	}
 }
 

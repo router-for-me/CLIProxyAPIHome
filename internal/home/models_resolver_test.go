@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -49,7 +50,7 @@ func TestDispatchModelInfoForAuthUsesSelectedHomeCapabilities(t *testing.T) {
 	}
 }
 
-func TestResolveConfigGeminiKeyEntryUsesConfigIdentity(t *testing.T) {
+func TestGeminiCatalogUsesConfigIdentity(t *testing.T) {
 	entries := []config.GeminiKey{
 		{APIKey: "shared-key", BaseURL: "https://api.example.test", Prefix: "one", ProxyURL: "http://proxy-one.test", Models: []config.GeminiModel{{Name: "upstream-one"}}},
 		{APIKey: "shared-key", BaseURL: "https://api.example.test", Prefix: "two", ProxyURL: "http://proxy-two.test", Models: []config.GeminiModel{{Name: "upstream-two"}}},
@@ -69,11 +70,11 @@ func TestResolveConfigGeminiKeyEntryUsesConfigIdentity(t *testing.T) {
 			wantModel: "upstream-two",
 		},
 		{
-			name: "prefix and proxy fallback",
+			name: "legacy catalog uses the first matching credential",
 			auth: &coreauth.Auth{Prefix: "two", ProxyURL: "http://proxy-two.test", Attributes: map[string]string{
 				"api_key": "shared-key", "base_url": "https://api.example.test",
 			}},
-			wantModel: "upstream-two",
+			wantModel: "upstream-one",
 		},
 		{
 			name: "indexed credential mismatch",
@@ -87,15 +88,32 @@ func TestResolveConfigGeminiKeyEntryUsesConfigIdentity(t *testing.T) {
 			auth: &coreauth.Auth{Prefix: "two", ProxyURL: "http://proxy-two.test", Attributes: map[string]string{
 				"api_key": "shared-key", "base_url": "https://api.example.test", "config_index": "3",
 			}},
-			wantModel: "upstream-two",
+			wantModel: "upstream-one",
 		},
 	}
 
+	cfg := &config.Config{GeminiKey: entries}
+	cfg.ForceModelPrefix = true
+	rt := &Runtime{cfg: cfg}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			entry := resolveConfigGeminiKeyEntry(tc.auth, entries)
-			if entry == nil || len(entry.Models) != 1 || entry.Models[0].Name != tc.wantModel {
-				t.Fatalf("resolved entry = %#v, want model %q", entry, tc.wantModel)
+			tc.auth.ID = t.Name()
+			tc.auth.Provider = "gemini"
+			tc.auth.Attributes["source"] = "config:gemini[fixture]"
+			tc.auth.Attributes["auth_kind"] = "apikey"
+			reg := registry.GetGlobalRegistry()
+			t.Cleanup(func() { reg.UnregisterClient(tc.auth.ID) })
+			rt.publishModelsForAuth(tc.auth, nil)
+			models := reg.GetModelsForClient(tc.auth.ID)
+			wantID := tc.wantModel
+			if tc.auth.Prefix != "" {
+				wantID = tc.auth.Prefix + "/" + wantID
+			}
+			if len(models) != 1 {
+				t.Fatalf("published %d models, want only %q", len(models), wantID)
+			}
+			if models[0].ID != wantID {
+				t.Fatalf("published %q, want %q", models[0].ID, wantID)
 			}
 		})
 	}
@@ -163,7 +181,7 @@ func TestAntigravityDynamicModelFetchIntersectionAndPersistence(t *testing.T) {
 	resetAntigravityCapabilityCache()
 	t.Cleanup(resetAntigravityCapabilityCache)
 
-	wantDefaultUA := defaultAntigravityModelUserAgent("")
+	wantDefaultUA := sdkgrant.AntigravityRequestUserAgent("")
 
 	var (
 		gotUA      string
@@ -196,15 +214,15 @@ func TestAntigravityDynamicModelFetchIntersectionAndPersistence(t *testing.T) {
 
 	const authID = "ag-dynamic-auth-1"
 	fullAuth := &coreauth.Auth{
-		ID:       authID,
-		Index:    authID,
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         authID,
+		Index:      authID,
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": srv.URL},
 		Metadata: map[string]any{
 			"type":         "antigravity",
 			"access_token": "tok-live-123",
 			"project_id":   "proj-abc",
-			"base_url":     srv.URL,
 		},
 	}
 	minAuth := &coreauth.Auth{
@@ -213,9 +231,8 @@ func TestAntigravityDynamicModelFetchIntersectionAndPersistence(t *testing.T) {
 		Provider:          "antigravity",
 		Status:            coreauth.StatusActive,
 		RuntimeProjection: true,
-		Metadata: map[string]any{
+		Attributes:        map[string]string{"base_url": srv.URL}, Metadata: map[string]any{
 			"project_id": "proj-abc",
-			"base_url":   srv.URL,
 		},
 	}
 	adapter := &fakeAntigravityClusterAdapter{
@@ -319,15 +336,15 @@ func TestAntigravityAuthoritativeEmptyAndTransientFailureRetention(t *testing.T)
 
 	const authID = "ag-empty-or-fail-auth"
 	auth := &coreauth.Auth{
-		ID:       authID,
-		Index:    authID,
-		Provider: "antigravity",
-		Status:   coreauth.StatusActive,
+		ID:         authID,
+		Index:      authID,
+		Provider:   "antigravity",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": srv.URL},
 		Metadata: map[string]any{
 			"type":         "antigravity",
 			"access_token": "tok-state",
 			"project_id":   "proj-state",
-			"base_url":     srv.URL,
 		},
 	}
 

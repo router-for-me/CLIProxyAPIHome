@@ -11,8 +11,13 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/node"
@@ -22,6 +27,7 @@ import (
 
 type Repository struct {
 	db                       *gorm.DB
+	pluginSyncConfig         atomic.Pointer[pluginSyncConfigSnapshot]
 	cpaSnapshotMu            sync.Mutex
 	sessionRootCacheMu       sync.RWMutex
 	sessionRootCache         map[string]string
@@ -94,6 +100,16 @@ func AuthToRecord(auth *coreauth.Auth) (*AuthRecord, error) {
 		return nil, fmt.Errorf("auth id %q and index %q must match", auth.ID, auth.Index)
 	}
 
+	// Config reconciliation and OAuth writes share the SDK's weight limits.
+	if errWeight := sdk.ValidateAuthWeight(&sdk.Auth{Attributes: auth.Attributes, Metadata: auth.Metadata}); errWeight != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCredentialValidation, errWeight)
+	}
+	if options, ok := auth.Metadata["credential_options"].(map[string]any); ok {
+		if errWeight := sdk.ValidateAuthWeight(&sdk.Auth{Metadata: options}); errWeight != nil {
+			return nil, fmt.Errorf("%w: %w", ErrCredentialValidation, errWeight)
+		}
+	}
+
 	rawJSON, errMarshal := json.Marshal(auth)
 	if errMarshal != nil {
 		return nil, errMarshal
@@ -153,6 +169,37 @@ func RecordToAuth(record *AuthRecord) (*coreauth.Auth, error) {
 	if auth.ID != record.UUID {
 		return nil, fmt.Errorf("auth json id %q must match uuid %q", auth.ID, record.UUID)
 	}
+	coreauth.ReconcileLegacyFileAuthKind(auth)
+	if auth.Metadata[appconfig.HomeCredentialConfigMetadataKey] != nil || strings.HasPrefix(auth.Attributes["source"], "config:") {
+		if appconfig.CredentialUsesDefaultBaseURL(auth.Metadata) {
+			if base := sdkconfig.DefaultCredentialBaseURL(auth.Provider); base == "" {
+				delete(auth.Attributes, "base_url")
+			} else {
+				if auth.Attributes == nil {
+					auth.Attributes = make(map[string]string)
+				}
+				auth.Attributes["base_url"] = base
+			}
+		}
+		// Admission runs before dispatch, so it must see the same SDK options
+		// even when the row was synthesized by an older Home.
+		provider, options, errOptions := appconfig.CredentialExecutionOptions(auth.Provider, auth.Attributes, auth.Metadata)
+		if errOptions != nil {
+			return nil, errOptions
+		}
+		if len(options) > 0 {
+			if auth.Attributes == nil {
+				auth.Attributes = make(map[string]string)
+			}
+			if errApply := credentials.ApplyStoredOptions(provider, options, auth.Attributes, auth.Metadata); errApply != nil {
+				return nil, fmt.Errorf("restore credential options: %w", errApply)
+			}
+		}
+	} else {
+		view := sdk.Auth{Provider: auth.Provider, ProxyURL: auth.ProxyURL, Attributes: auth.Attributes, Metadata: auth.Metadata}
+		grants.RestoreOAuthRoutingMetadata(&view)
+		auth.Attributes, auth.ProxyURL = view.Attributes, view.ProxyURL
+	}
 	auth.Index = record.Index
 	auth.StateVersion = record.Version
 	auth.CredentialIdentityVersion = quotaCredentialIdentityVersion(*record)
@@ -195,6 +242,12 @@ func (r *Repository) upsertAuthWithResult(ctx context.Context, auth *coreauth.Au
 	result := UpsertResultUnchanged
 	out := record
 	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+			if err := seedCodexClaim(tx, auth.Metadata); err != nil {
+				return err
+			}
+		}
+
 		existing := AuthRecord{}
 		query := tx.Unscoped().Where("uuid = ?", record.UUID)
 		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
@@ -516,42 +569,14 @@ func (r *Repository) ListAuthIndex(ctx context.Context) ([]AuthIndex, error) {
 		return nil, errFind
 	}
 
-	auths := make([]*coreauth.Auth, 0, len(records))
-	for _, record := range records {
-		auth, errAuth := RecordToAuth(&record)
+	out := make([]AuthIndex, 0, len(records))
+	for i := range records {
+		record := &records[i]
+		auth, errAuth := RecordToAuth(record)
 		if errAuth != nil {
 			return nil, errAuth
 		}
-		auth.ID = record.UUID
-		auth.Index = record.UUID
-		auths = append(auths, auth)
-	}
-
-	out := make([]AuthIndex, 0, len(records))
-	for i, record := range records {
-		auth := auths[i]
-		out = append(out, AuthIndex{
-			UUID:           record.UUID,
-			Version:        record.Version,
-			ID:             record.ID,
-			Index:          record.Index,
-			Provider:       record.Provider,
-			Label:          record.Label,
-			Prefix:         record.Prefix,
-			Status:         auth.Status,
-			Disabled:       auth.Disabled,
-			Unavailable:    auth.Unavailable,
-			RefreshBlocked: coreauth.RefreshBlocksDispatch(auth),
-			NextRetryAfter: auth.NextRetryAfter,
-			Quota:          auth.Quota,
-			ModelStates:    auth.ModelStates,
-			BaseURL:        record.BaseURL,
-			ProxyURL:       strings.TrimSpace(auth.ProxyURL),
-			ModelsHash:     record.ModelsHash,
-			Attributes:     auth.Attributes,
-			ModelMetadata:  modelMetadataFromAuth(auth),
-			DisableCooling: cloneOptionalBool(auth.DisableCoolingOverride()),
-		})
+		out = append(out, authIndexFromRecord(record, auth))
 	}
 	return out, nil
 }

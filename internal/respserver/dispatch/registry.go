@@ -54,6 +54,7 @@ type ConnEnv struct {
 	SubscribeConfigYAML            func() (int64, error)
 	UnsubscribeConfigYAML          func() (int64, error)
 	IsSubscribed                   func() bool
+	ClientHeartbeat                bool
 	SubscribeMembership            func(context.Context, int, int64, bool, string) (cluster.ConnectionLifetime, error)
 	AttachSubscriptionLifetimeFunc func(cluster.ConnectionLifetime) error
 	FenceFingerprint               func(context.Context, string) error

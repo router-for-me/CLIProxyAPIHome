@@ -30,13 +30,15 @@ func TestPostgresLifecycleTimeoutUnitsAndIndependentLimits(t *testing.T) {
 		} {
 			t.Run(mode+"/"+testCase.name, func(t *testing.T) {
 				if errConnection := db.Connection(func(pinned *gorm.DB) error {
-					if errSet := pinned.Exec("SELECT set_config('lock_timeout', ?, false), set_config('statement_timeout', ?, false)", testCase.lock, testCase.statement).Error; errSet != nil {
+					if errSet := pinned.Exec(`SELECT set_config('lock_timeout', ?, false), set_config('statement_timeout', ?, false),
+						set_config('idle_in_transaction_session_timeout', ?, false)`, testCase.lock, testCase.statement, testCase.statement).Error; errSet != nil {
 						return errSet
 					}
-					type settings struct{ Lock, Statement int64 }
+					type settings struct{ Lock, Statement, Idle int64 }
 					// Use the catalog only as an independent test oracle for milliseconds.
 					readSQL := `SELECT (SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout') AS lock,
-						(SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout') AS statement`
+						(SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout') AS statement,
+						(SELECT setting::bigint FROM pg_settings WHERE name = 'idle_in_transaction_session_timeout') AS idle`
 					var before settings
 					if errRead := pinned.Raw(readSQL).Scan(&before).Error; errRead != nil {
 						return errRead
@@ -55,7 +57,7 @@ func TestPostgresLifecycleTimeoutUnitsAndIndependentLimits(t *testing.T) {
 						if errRead := tx.Raw(readSQL).Scan(&actual).Error; errRead != nil {
 							return errRead
 						}
-						if want := (settings{testCase.wantLock, testCase.wantStatement}); actual != want {
+						if want := (settings{testCase.wantLock, testCase.wantStatement, testCase.wantStatement}); actual != want {
 							t.Errorf("timeouts = %+v, want %+v", actual, want)
 						}
 						return nil

@@ -5,29 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
-	"encoding/json"
-	"regexp"
-
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/feedback"
+	sdkusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
 )
 
-const (
-	quotaBackoffBase            = time.Second
-	quotaBackoffMax             = 30 * time.Minute
-	unauthorizedRetryBackoff    = time.Minute
-	quotaScopeModel             = "model"
-	providerQuotaHintMaxHorizon = 60 * 24 * time.Hour
-)
+const quotaScopeModel = "model"
 
 // Result captures an upstream execution result reported by a downstream CPA node.
 type Result struct {
+	CredentialScope bool
+
 	AuthID            string
 	AuthIndex         string
 	Provider          string
@@ -40,6 +35,8 @@ type Result struct {
 	// ObservedAt is the event time of the usage result. Non-zero values fence
 	// replayed or out-of-order deliveries against the model state.
 	ObservedAt time.Time
+	// StartedAt fences a successful request that was already in flight when another attempt opened a cooldown.
+	StartedAt time.Time
 	// RequestStatsEventID identifies a completed execution independently of usage
 	// persistence. Identified replays count only if this manager has not counted it.
 	RequestStatsEventID string
@@ -54,6 +51,7 @@ var ErrAuthNotLoaded = errors.New("auth manager: credential is not loaded")
 
 // markResultTransition captures the registry side effects derived from a result transition.
 type markResultTransition struct {
+	sdk.CredentialFeedback
 	shouldResumeModel  bool
 	shouldSuspendModel bool
 	suspendReason      string
@@ -74,9 +72,8 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 	transition := markResultTransition{}
 	transitionVersion := int64(0)
 	var authSnapshot *Auth
+	var localAccountTransition *Auth
 	skipResultPersist := false
-	localOnlyDisabledQuota := false
-	localAvailabilityBefore := availabilityFingerprintValue{}
 	disableCooling := false
 	resultModel := canonicalModelKey(result.Model)
 	if resultModel == "" {
@@ -96,21 +93,23 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 		unlockUpdate()
 		return ErrAuthNotLoaded
 	}
+	if result.Provider == "" {
+		result.Provider = auth.Provider
+	}
 	reg := registry.GetGlobalRegistry()
 	resultModel = publishedResultModelKey(reg, auth, resultModel)
 	var mutator StateMutator
 	stateMutatorAvailable := false
 	cfg, _ := m.runtimeConfig.Load().(*config.Config)
+	wireError := result.Error
 	evaluateResultErrorCode := func(target *Auth) {
-		if !result.Success && result.Error != nil && strings.TrimSpace(result.Error.Code) == "" {
-			if action, matched := matchRequestScopedErrorActionForResult(target, result.Error, cfg); matched {
-				switch action {
-				case "stop", "continue":
-					result.Error.Code = ErrorCodeRequestScoped
-				case "stop-and-cooldown", "continue-and-cooldown":
-					result.Error.Code = ErrorCodeForceCooldown
-				}
-			}
+		result.Error = wireError
+		if result.Success || wireError == nil || wireError.Code != "" {
+			return
+		}
+		if action, matched := matchRequestScopedErrorActionForResult(target, wireError, cfg); matched {
+			result.Error = cloneError(wireError)
+			result.Error.Code = sdk.RequestScopedActionCode(action)
 		}
 	}
 	evaluateResultErrorCode(auth)
@@ -119,7 +118,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 		disableCooling = false
 	}
 	m.recordResultRequestStatsLocked(auth, result, now)
-	if result.RequestScoped() || resultObservationStale(auth, result, publishedModelStateKey(auth, resultModel)) {
+	if result.RequestScoped() || m.resultObservationStale(auth, result, publishedModelStateKey(auth, resultModel)) {
 		// Count the request failure without publishing a stale credential snapshot
 		// or adopting shared availability state through the status-based paths.
 		// The local model state never runs ahead of the persisted one, so a
@@ -129,32 +128,26 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 		return nil
 	}
 	migratedModelState := migratePublishedModelState(auth, resultModel)
-	localOnlyDisabledQuota = statusCodeFromResult(result.Error) == http.StatusTooManyRequests &&
-		!isModelSupportResultError(result.Error) &&
-		disableCooling &&
-		disabledQuotaStateAlreadyApplied(auth, resultModel)
-	if localOnlyDisabledQuota {
-		localAvailabilityBefore = availabilityFingerprint(auth, resultModel)
-	}
+	resultModel = publishedModelStateKey(auth, resultModel)
+	wasRefreshDisabled := authRefreshDisabled(auth)
+	wasTOSSkipped := m.shouldSkipAntigravityTOSRefresh(auth)
+	// Evaluate once on an owned projection. The same transition runs again on
+	// the locked row if the result needs shared state.
+	candidate := auth.Clone()
+	transition = m.applyResultTransition(candidate, result, resultModel, now, disableCooling)
 	if stateMutator, ok := m.store.(StateMutator); ok {
 		stateMutatorAvailable = true
-		if migratedModelState || m.resultNeedsGlobalTransition(auth, result, resultModel, now, disableCooling) {
+		if migratedModelState || transition.RequiresAuthority {
 			mutator = stateMutator
 		}
 	}
-	// A locally clean token-versioned success has no state to clear. Drop its
-	// transition rather than enqueue a stale row or read the database per success;
-	// cluster events reconcile any newer authoritative state.
+	if mutator != nil && transition.CredentialScope {
+		localAccountTransition = auth.Clone()
+	}
 	if mutator == nil && !(stateMutatorAvailable && isTokenVersionedSuccessResult(result)) {
-		transition = m.applyResultTransition(auth, result, resultModel, now, disableCooling)
-		if localOnlyDisabledQuota {
-			localAvailabilityAfter := availabilityFingerprint(auth, resultModel)
-			// With cooling disabled, advancing a local observation alone must not
-			// enqueue a full auth save or publish a reload event.
-			localAvailabilityBefore.modelObservedAt, localAvailabilityAfter.modelObservedAt = time.Time{}, time.Time{}
-			skipResultPersist = localAvailabilityAfter == localAvailabilityBefore
-		}
-		authSnapshot = auth.Clone()
+		*auth = *candidate
+		authSnapshot = candidate.Clone()
+		skipResultPersist = !transition.SchedulingChanged
 	}
 	m.mu.Unlock()
 	unlockUpdate()
@@ -165,17 +158,25 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 		effectiveResultModel := resultModel
 		persisted, errMutate := mutator.MutateAuthState(ctx, resultAuthID, func(persisted *Auth) StateMutation {
 			evaluateResultErrorCode(persisted)
-			effectiveDisableCooling := disableCooling
+			effectiveDisableCooling := m.quotaCooldownDisabledForAuth(persisted)
 			if isForceCooldownResultError(result.Error) {
 				effectiveDisableCooling = false
 			}
 			effectiveResultModel = publishedResultModelKey(reg, persisted, resultModel)
 			migratedPersistedModelState := migratePublishedModelState(persisted, effectiveResultModel)
-			before := availabilityFingerprint(persisted, effectiveResultModel)
+			effectiveResultModel = publishedModelStateKey(persisted, effectiveResultModel)
+			wasRefreshDisabled = authRefreshDisabled(persisted)
+			if m.shouldSkipAntigravityTOSRefresh(persisted) {
+				wasTOSSkipped = true
+			}
 			baseVersion := persisted.StateVersion
+			carriedLocalFailures := false
+			if !result.RequestScoped() && !m.resultObservationStale(persisted, result, effectiveResultModel) {
+				carriedLocalFailures = m.carryLocalIndependentCooldowns(persisted, localAccountTransition, now, effectiveDisableCooling)
+			}
 			transition = m.applyResultTransition(persisted, result, effectiveResultModel, now, effectiveDisableCooling)
-			after := availabilityFingerprint(persisted, effectiveResultModel)
-			changed := migratedPersistedModelState || after != before
+			schedulingChanged := migratedPersistedModelState || carriedLocalFailures || transition.SchedulingChanged
+			changed := schedulingChanged || transition.ObservationAdvanced
 			if baseVersion > 0 {
 				transitionVersion = baseVersion
 				if changed {
@@ -187,8 +188,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 			}
 			// Peers read the authoritative fence before applying timestamped results.
 			// Advancing it alone must not trigger a full credential reload per request.
-			before.modelObservedAt, after.modelObservedAt = time.Time{}, time.Time{}
-			if !migratedPersistedModelState && before == after {
+			if !schedulingChanged {
 				return StateMutationObservation
 			}
 			return StateMutationChanged
@@ -215,11 +215,17 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 	}
 
 	m.RefreshSchedulerEntry(resultAuthID)
-	if authSnapshot != nil && authRefreshDisabled(authSnapshot) {
-		m.queueRefreshReschedule(authSnapshot.ID)
+	if authSnapshot != nil {
+		nowRefreshDisabled := authRefreshDisabled(authSnapshot)
+		nowTOSSkipped := m.shouldSkipAntigravityTOSRefresh(authSnapshot)
+		shouldReschedule := transition.RecheckRefresh || (!result.Success && (nowRefreshDisabled || nowTOSSkipped)) ||
+			nowRefreshDisabled != wasRefreshDisabled ||
+			(!nowRefreshDisabled && nowTOSSkipped != wasTOSSkipped)
+		if shouldReschedule {
+			m.queueRefreshReschedule(authSnapshot.ID)
+		}
 	}
-	resultStatus := statusCodeFromResult(result.Error)
-	if resultStatus == http.StatusTooManyRequests || isRequestErrorCooldownStatus(resultStatus) || isForceCooldownResultError(result.Error) {
+	if !result.Success && transition.SchedulingChanged {
 		m.reconcileCoveredCooldownAfterResult(ctx, resultAuthID)
 		return nil
 	}
@@ -241,7 +247,8 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 	if isTokenVersionFencedResult(result) && AuthIsNewerThanObserved(auth, result.AccessTokenSHA256) {
 		return transition
 	}
-	if result.RequestScoped() || resultObservationStale(auth, result, resultModel) {
+	resultModel = publishedModelStateKey(auth, resultModel)
+	if result.RequestScoped() || m.resultObservationStale(auth, result, resultModel) {
 		return transition
 	}
 	preserveRefreshAcquisition := RefreshBlocksDispatch(auth)
@@ -251,130 +258,13 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 	refreshNextRetryAfter := auth.NextRetryAfter
 	refreshRuntimeBlocked := auth.RuntimeRefreshBlocked
 
-	if result.Success {
-		state := ensureModelState(auth, resultModel)
-		resetModelState(state, now)
-		markModelObserved(state, result)
-		updateAggregatedAvailability(auth, now)
-		if preserveRefreshAcquisition {
-			auth.Status = refreshStatus
-			auth.StatusMessage = refreshStatusMessage
-			auth.LastError = refreshLastError
-			auth.Unavailable = true
-			auth.NextRetryAfter = refreshNextRetryAfter
-			auth.RuntimeRefreshBlocked = refreshRuntimeBlocked
-		} else if !hasModelError(auth, now) {
-			auth.LastError = nil
-			auth.StatusMessage = ""
-			auth.Status = StatusActive
-		}
-		auth.UpdatedAt = now
-		transition.shouldResumeModel = true
-		transition.clearModelQuota = true
-		return transition
+	transition.CredentialFeedback = m.applySDKResult(auth, result, resultModel, now, disableCooling)
+	if state := auth.ModelStates[resultModel]; state != nil {
+		transition.setModelQuota = state.Quota.Exceeded
+		transition.clearModelQuota = !state.Quota.Exceeded
+		transition.shouldSuspendModel = state.Unavailable
+		transition.shouldResumeModel = !state.Unavailable
 	}
-
-	if isStreamTruncatedResultError(result.Error) {
-		// A truncated accepted stream already submitted its generation
-		// upstream; record the failure without cooling the credential/model.
-		state := ensureModelState(auth, resultModel)
-		markModelObserved(state, result)
-		state.Status = StatusError
-		state.UpdatedAt = now
-		if result.Error != nil {
-			state.LastError = cloneError(result.Error)
-			state.StatusMessage = result.Error.Message
-			auth.LastError = cloneError(result.Error)
-			auth.StatusMessage = result.Error.Message
-		}
-		auth.UpdatedAt = now
-		return transition
-	}
-	state := ensureModelState(auth, resultModel)
-	markModelObserved(state, result)
-	state.Unavailable = true
-	state.Status = StatusError
-	state.UpdatedAt = now
-	if result.Error != nil {
-		state.LastError = cloneError(result.Error)
-		state.StatusMessage = result.Error.Message
-		auth.LastError = cloneError(result.Error)
-		auth.StatusMessage = result.Error.Message
-	}
-
-	statusCode := statusCodeFromResult(result.Error)
-	if isModelSupportResultError(result.Error) {
-		next := now.Add(12 * time.Hour)
-		state.NextRetryAfter = next
-		transition.suspendReason = "model_not_supported"
-		transition.shouldSuspendModel = true
-	} else {
-		switch statusCode {
-		case http.StatusUnauthorized:
-			state.NextRetryAfter = now.Add(unauthorizedRetryBackoff)
-		case http.StatusPaymentRequired, http.StatusForbidden:
-			if disableCooling {
-				state.NextRetryAfter = time.Time{}
-			} else {
-				next := now.Add(30 * time.Minute)
-				state.NextRetryAfter = next
-				transition.suspendReason = "payment_required"
-				transition.shouldSuspendModel = true
-			}
-		case http.StatusNotFound:
-			if disableCooling {
-				state.NextRetryAfter = time.Time{}
-			} else {
-				next := now.Add(12 * time.Hour)
-				state.NextRetryAfter = next
-				transition.suspendReason = "not_found"
-				transition.shouldSuspendModel = true
-			}
-		case http.StatusTooManyRequests:
-			backoffLevel := state.Quota.BackoffLevel
-			if disableCooling {
-				state.Unavailable = false
-				state.NextRetryAfter = time.Time{}
-				state.QuotaResetAt = time.Time{}
-				state.Quota = QuotaState{Scope: quotaScopeModel, Reason: "quota", BackoffLevel: backoffLevel}
-				transition.clearModelQuota = true
-				transition.shouldResumeModel = true
-			} else {
-				next, nextBackoffLevel := quotaCooldownAfterFailure(state.Quota, now, result)
-				state.NextRetryAfter = next
-				state.QuotaResetAt = time.Time{}
-				state.Quota = QuotaState{
-					Exceeded:      true,
-					Scope:         quotaScopeModel,
-					Reason:        "quota",
-					NextRecoverAt: next,
-					BackoffLevel:  nextBackoffLevel,
-				}
-				transition.suspendReason = "quota"
-				transition.shouldSuspendModel = true
-				transition.setModelQuota = true
-			}
-		case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-			if disableCooling {
-				state.NextRetryAfter = time.Time{}
-			} else {
-				state.NextRetryAfter = now.Add(time.Minute)
-			}
-		default:
-			state.NextRetryAfter = time.Time{}
-		}
-	}
-	if isForceCooldownResultError(result.Error) && state.NextRetryAfter.IsZero() {
-		state.NextRetryAfter = now.Add(time.Minute)
-		state.Unavailable = true
-		transition.shouldSuspendModel = true
-		if transition.suspendReason == "" {
-			transition.suspendReason = "force_cooldown"
-		}
-	}
-	auth.Status = StatusError
-	auth.UpdatedAt = now
-	updateAggregatedAvailability(auth, now)
 	if preserveRefreshAcquisition {
 		auth.Status = refreshStatus
 		auth.StatusMessage = refreshStatusMessage
@@ -386,23 +276,57 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 	return transition
 }
 
+// carryLocalIndependentCooldowns transfers active, locally accumulated non-quota
+// model cooldowns before an account transition wraps them. Restore the original
+// SDK snapshots without reclassifying a failure or recalculating its deadline or
+// backoff. The failure timestamp, not a diagnostic observation, controls precedence.
+func (m *Manager) carryLocalIndependentCooldowns(persisted, local *Auth, now time.Time, disableCooling bool) bool {
+	return mergeCredentialFeedback(persisted, local, now, disableCooling, true)
+}
+
+// MergePersistedCredentialFeedback keeps the persisted credential authoritative
+// and adds model executions accumulated on this Home between cluster events.
+func MergePersistedCredentialFeedback(persisted, local *Auth, now time.Time) {
+	mergeCredentialFeedback(persisted, local, now, false, false)
+}
+
+func mergeCredentialFeedback(persisted, local *Auth, now time.Time, disabled, activeOnly bool) bool {
+	if persisted == nil || local == nil || local.ID != persisted.ID ||
+		(local.CredentialIdentityVersion != 0 && persisted.CredentialIdentityVersion != 0 &&
+			local.CredentialIdentityVersion != persisted.CredentialIdentityVersion) {
+		return false
+	}
+	dest := sdkSchedulingAuth(persisted, now, disabled)
+	src := sdkSchedulingAuth(local, now, disabled)
+	if !sdk.MergeCredentialModelFeedback(dest, src, now, disabled, activeOnly) {
+		return false
+	}
+	copySDKModelAvailability(persisted, dest)
+	persisted.CredentialCooldowns = sdk.CredentialCooldowns(dest, now, disabled)
+	return true
+}
+
 // RequestScoped reports failures which must not participate in credential feedback.
 func (r Result) RequestScoped() bool {
 	if r.Success || isForceCooldownResultError(r.Error) {
 		return false
 	}
-	return (r.Error != nil && r.Error.Code == ErrorCodeRequestScoped) || isRequestScopedNotFoundResultError(r.Error)
+	return sdk.IsRequestScopedFeedback(sdkError(r.Error))
 }
 
-// resultObservationStale reports whether a timestamped result is older than, or
-// a replay of, the newest result already applied to the model. Results without
-// an event time are never fenced.
-func resultObservationStale(auth *Auth, result Result, resultModel string) bool {
+// Account and model failures have independent event streams. A quota reset
+// applies to both streams, including models first reported after the reset.
+func (m *Manager) resultObservationStale(auth *Auth, result Result, resultModel string) bool {
 	if auth == nil || result.ObservedAt.IsZero() {
 		return false
 	}
-	state := auth.ModelStates[resultModel]
-	return state != nil && !state.LastObservedAt.IsZero() && !result.ObservedAt.After(state.LastObservedAt)
+	base := sdkSchedulingBase(auth)
+	base.Quota.ObservedAt = auth.DevinQuotaObservedAt
+	if state := auth.ModelStates[resultModel]; state != nil {
+		base.ModelStates = map[string]*sdk.ModelState{resultModel: sdkModelState(state)}
+	}
+	return m.credentialResultPolicy(false).FeedbackStale(&base,
+		result.sdkResult(auth.ID, resultModel, result.ObservedAt), auth.CredentialCooldowns)
 }
 
 // markModelObserved advances the model's observation fence to the result event time.
@@ -413,77 +337,6 @@ func markModelObserved(state *ModelState, result Result) {
 	if result.ObservedAt.After(state.LastObservedAt) {
 		state.LastObservedAt = result.ObservedAt.UTC()
 	}
-}
-
-// resultNeedsGlobalTransition reports whether the result must be applied to
-// the persisted auth through the store's StateMutator so the transition stays
-// atomic across Home nodes. Unauthorized transitions must preserve credentials
-// that may be refreshed concurrently, while quota (429) and clearing successes
-// need shared availability state. Other failures stay on the local path.
-// Clean successes stay database-free; in-window quota failures persist only
-// their observation fence so a redelivery cannot reopen an expired window.
-func (m *Manager) resultNeedsGlobalTransition(auth *Auth, result Result, resultModel string, now time.Time, disableCooling bool) bool {
-	if auth == nil {
-		return false
-	}
-	if result.Success {
-		return authHasClearableAvailabilityState(auth, resultModel, now)
-	}
-	statusCode := statusCodeFromResult(result.Error)
-	if statusCode == http.StatusUnauthorized {
-		return true
-	}
-	if isForceCooldownResultError(result.Error) && statusCode != http.StatusTooManyRequests {
-		return true
-	}
-	if statusCode != http.StatusTooManyRequests {
-		return false
-	}
-	if isModelSupportResultError(result.Error) {
-		return false
-	}
-	if disableCooling {
-		// Apply disabled 429 transitions to the persisted full auth. Minimal
-		// projections intentionally omit provider credentials and must never be
-		// written back as complete auth snapshots.
-		return !disabledQuotaStateAlreadyApplied(auth, resultModel)
-	}
-	state := auth.ModelStates[resultModel]
-	quota := QuotaState{}
-	if state != nil {
-		quota = state.Quota
-	}
-	next, nextBackoffLevel := quotaCooldownAfterFailure(quota, now, result)
-	if !authQuotaWindowOpen(auth, resultModel, now) {
-		return true
-	}
-	return state == nil ||
-		!state.NextRetryAfter.Equal(next) ||
-		!state.Quota.NextRecoverAt.Equal(next) ||
-		state.Quota.BackoffLevel != nextBackoffLevel ||
-		result.ObservedAt.After(state.LastObservedAt)
-}
-
-// disabledQuotaStateAlreadyApplied reports whether a disabled-cooling 429 can
-// update local diagnostics without changing persisted scheduling state.
-func disabledQuotaStateAlreadyApplied(auth *Auth, resultModel string) bool {
-	if auth == nil || resultModel == "" || auth.Status != StatusError ||
-		auth.Unavailable || !auth.NextRetryAfter.IsZero() ||
-		fingerprintQuota(auth.Quota) != fingerprintQuota(aggregateModelQuota(auth.ModelStates)) {
-		return false
-	}
-	state := auth.ModelStates[resultModel]
-	if state == nil {
-		return false
-	}
-	return state.Status == StatusError &&
-		!state.Unavailable &&
-		state.NextRetryAfter.IsZero() &&
-		state.QuotaResetAt.IsZero() &&
-		!state.Quota.Exceeded &&
-		state.Quota.Scope == quotaScopeModel &&
-		state.Quota.Reason == "quota" &&
-		state.Quota.NextRecoverAt.IsZero()
 }
 
 // reconcileCoveredCooldownAfterResult derives registry state from the current
@@ -497,7 +350,7 @@ func (m *Manager) reconcileCoveredCooldownAfterResult(ctx context.Context, authI
 	if !ok || auth == nil {
 		return
 	}
-	if m.quotaCooldownDisabledForAuth(auth) && hasDisabledCooldownState(auth) {
+	if m.quotaCooldownDisabledForAuth(auth) && hasDisabledCooldownState(auth, time.Now()) {
 		if errClear := m.ClearDisabledCooldownStates(ctx); errClear != nil {
 			log.WithError(errClear).WithField("auth_id", authID).Warn("auth manager: failed to reconcile disabled cooldown after result")
 		}
@@ -505,103 +358,6 @@ func (m *Manager) reconcileCoveredCooldownAfterResult(ctx context.Context, authI
 	// Registry state is derived even when the local auth is already clean: an
 	// older transition may have reached the registry after config reconciliation.
 	m.ReconcileRegistryModelStates(ctx, authID)
-}
-
-// authQuotaWindowOpen reports whether the auth (or the given model state)
-// already tracks an unexpired quota cooldown window within the maximum horizon.
-func authQuotaWindowOpen(auth *Auth, resultModel string, now time.Time) bool {
-	if auth == nil || resultModel == "" {
-		return false
-	}
-	state := auth.ModelStates[resultModel]
-	return state != nil && state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) && state.Quota.NextRecoverAt.Sub(now) <= providerQuotaHintMaxHorizon
-}
-
-// authHasClearableAvailabilityState reports whether a success outcome would
-// clear availability state that other Home nodes can observe.
-func authHasClearableAvailabilityState(auth *Auth, resultModel string, now time.Time) bool {
-	if auth == nil || resultModel == "" {
-		return false
-	}
-	if state := auth.ModelStates[resultModel]; state != nil {
-		if state.Unavailable || state.Quota.Exceeded || !state.NextRetryAfter.IsZero() || state.Status == StatusError || !state.QuotaResetAt.IsZero() {
-			return true
-		}
-	}
-	return auth.Status == StatusError && !hasModelError(auth, now)
-}
-
-// quotaFingerprint condenses the scheduling-relevant fields of a QuotaState.
-type quotaFingerprint struct {
-	exceeded    bool
-	scope       string
-	reason      string
-	recoverUnix int64
-	level       int
-}
-
-// availabilityFingerprintValue condenses the fields of an auth (and one model
-// state) that determine scheduling availability, so state mutations can
-// cheaply detect whether a transition changed anything worth persisting.
-// Observation fences are included because they must survive cross-node replays.
-// Volatile diagnostics such as LastError, StatusMessage, and UpdatedAt are excluded.
-type availabilityFingerprintValue struct {
-	status          Status
-	disabled        bool
-	unavailable     bool
-	nextRetryUnix   int64
-	quota           quotaFingerprint
-	modelPresent    bool
-	modelStatus     Status
-	modelUnavail    bool
-	modelRetryUnix  int64
-	modelResetUnix  int64
-	modelObservedAt time.Time
-	modelQuota      quotaFingerprint
-}
-
-// fingerprintUnix normalizes a time for fingerprint comparison.
-func fingerprintUnix(t time.Time) int64 {
-	if t.IsZero() {
-		return 0
-	}
-	return t.UnixNano()
-}
-
-// fingerprintQuota builds a quota fingerprint.
-func fingerprintQuota(quota QuotaState) quotaFingerprint {
-	return quotaFingerprint{
-		exceeded:    quota.Exceeded,
-		scope:       quota.Scope,
-		reason:      quota.Reason,
-		recoverUnix: fingerprintUnix(quota.NextRecoverAt),
-		level:       quota.BackoffLevel,
-	}
-}
-
-// availabilityFingerprint builds the comparable availability view of an auth.
-func availabilityFingerprint(auth *Auth, resultModel string) availabilityFingerprintValue {
-	fp := availabilityFingerprintValue{}
-	if auth == nil {
-		return fp
-	}
-	fp.status = auth.Status
-	fp.disabled = auth.Disabled
-	fp.unavailable = auth.Unavailable
-	fp.nextRetryUnix = fingerprintUnix(auth.NextRetryAfter)
-	fp.quota = fingerprintQuota(auth.Quota)
-	if resultModel != "" {
-		if state := auth.ModelStates[resultModel]; state != nil {
-			fp.modelPresent = true
-			fp.modelStatus = state.Status
-			fp.modelUnavail = state.Unavailable
-			fp.modelRetryUnix = fingerprintUnix(state.NextRetryAfter)
-			fp.modelResetUnix = fingerprintUnix(state.QuotaResetAt)
-			fp.modelObservedAt = state.LastObservedAt
-			fp.modelQuota = fingerprintQuota(state.Quota)
-		}
-	}
-	return fp
 }
 
 // adoptPersistedCredentialLocked replaces persisted credential fields while
@@ -664,6 +420,7 @@ func (m *Manager) adoptPersistedResultState(result Result, resultModel string, p
 	}
 	resultModel = publishedResultModelKey(registry.GetGlobalRegistry(), persisted, resultModel)
 	migratePublishedModelState(persisted, resultModel)
+	resultModel = publishedModelStateKey(persisted, resultModel)
 	unlockUpdate := m.updateLocks.lock(persisted.ID)
 	defer unlockUpdate()
 	m.mu.Lock()
@@ -675,8 +432,7 @@ func (m *Manager) adoptPersistedResultState(result Result, resultModel string, p
 	if local.StateVersion > 0 && persisted.StateVersion > 0 && local.StateVersion > persisted.StateVersion {
 		return local.Clone(), false
 	}
-	localRefreshBlocked := local.RuntimeRefreshBlocked ||
-		(local.LastError != nil && strings.EqualFold(strings.TrimSpace(local.LastError.Code), refreshTransientErrorCode))
+	localRefreshBlocked := RefreshBlocksDispatch(local)
 	adoptPersistedCredential := persisted.StateVersion > 0 && persisted.StateVersion > local.StateVersion
 	if isTokenVersionFencedResult(result) {
 		if AuthIsNewerThanObserved(local, result.AccessTokenSHA256) {
@@ -686,25 +442,35 @@ func (m *Manager) adoptPersistedResultState(result Result, resultModel string, p
 			adoptPersistedCredential = true
 		}
 	}
+	persisted = persisted.Clone()
+	// A missing target in a legacy row clears undated diagnostics for that
+	// target; a dated independent execution can still win the SDK merge.
+	if state := local.ModelStates[resultModel]; persisted.ModelStates[resultModel] == nil && state != nil && state.UpdatedAt.IsZero() {
+		delete(local.ModelStates, resultModel)
+	}
+	MergePersistedCredentialFeedback(persisted, local, now)
 	if adoptPersistedCredential {
 		m.adoptPersistedCredentialLocked(local, persisted)
-		local.ModelStates = mergePersistedCooldownModelStates(persisted.ModelStates, local.ModelStates)
+	}
+	local.ModelStates = persisted.ModelStates
+	local.CredentialCooldowns = sdk.CloneCredentialCooldowns(persisted.CredentialCooldowns)
+	local.CredentialObservedAt = persisted.CredentialObservedAt
+	local.DevinQuotaObservedAt = persisted.DevinQuotaObservedAt
+	local.QuotaResetAt = persisted.QuotaResetAt
+	if persisted.Quota.Reason == "credential_quota" {
+		local.Quota = persisted.Quota
 	}
 	local.Disabled = persisted.Disabled
 	local.UpdatedAt = persisted.UpdatedAt
 	local.StateVersion = persisted.StateVersion
 	local.LastRefreshError = cloneError(persisted.LastRefreshError)
 	local.NextRefreshAfter = persisted.NextRefreshAfter
-	migratePublishedModelState(local, resultModel)
-	if state := persisted.ModelStates[resultModel]; state != nil {
-		if local.ModelStates == nil {
-			local.ModelStates = make(map[string]*ModelState)
-		}
-		local.ModelStates[resultModel] = state.Clone()
-	} else if local.ModelStates != nil {
-		delete(local.ModelStates, resultModel)
-	}
 	updateAggregatedAvailability(local, now)
+	if persisted.Quota.Reason == "credential_quota" {
+		local.Quota = persisted.Quota
+		local.NextRetryAfter = persisted.NextRetryAfter
+		local.Unavailable = persisted.Unavailable
+	}
 	persistedRefreshBlocked := RefreshBlocksDispatch(persisted)
 	local.RuntimeRefreshBlocked = persistedRefreshBlocked
 	if localRefreshBlocked && !persistedRefreshBlocked {
@@ -740,6 +506,9 @@ func (m *Manager) adoptPersistedResultState(result Result, resultModel string, p
 		local.Status = persisted.Status
 		local.StatusMessage = persisted.StatusMessage
 		local.LastError = cloneError(persisted.LastError)
+	}
+	if persisted.Disabled || persisted.Status == StatusDisabled {
+		local.Unavailable = true
 	}
 	if persistedRefreshBlocked {
 		local.Unavailable = true
@@ -833,7 +602,6 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.LastError = nil
 	state.Quota = QuotaState{}
 	state.UpdatedAt = now
-	state.QuotaResetAt = time.Time{}
 }
 
 // updateAggregatedAvailability updates an aggregated availability.
@@ -842,89 +610,33 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 	if auth == nil {
 		return
 	}
-	if len(auth.ModelStates) == 0 {
-		clearAggregatedAvailability(auth)
+	if auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+		auth.Unavailable = true
+		auth.NextRetryAfter = auth.Quota.NextRecoverAt
 		return
 	}
-	allUnavailable := true
-	earliestRetry := time.Time{}
-	hasState := false
+	var models sdk.ModelAvailabilitySummary
 	for _, state := range auth.ModelStates {
 		if state == nil {
 			continue
 		}
-		hasState = true
-		stateUnavailable := false
-		if state.Status == StatusDisabled {
-			stateUnavailable = true
-		} else if state.Unavailable {
-			if state.NextRetryAfter.IsZero() {
-				stateUnavailable = false
-			} else if state.NextRetryAfter.After(now) {
-				stateUnavailable = true
-				if earliestRetry.IsZero() || state.NextRetryAfter.Before(earliestRetry) {
-					earliestRetry = state.NextRetryAfter
-				}
-			} else {
-				state.Unavailable = false
-				state.NextRetryAfter = time.Time{}
-			}
-		}
-		if !stateUnavailable {
-			allUnavailable = false
-		}
+		view := sdk.ModelState{Status: sdk.Status(state.Status), Unavailable: state.Unavailable, NextRetryAfter: state.NextRetryAfter, Quota: sdkQuota(state.Quota)}
+		models.Observe(&view, now)
+		state.Unavailable, state.NextRetryAfter = view.Unavailable, view.NextRetryAfter
 	}
-	if !hasState {
-		clearAggregatedAvailability(auth)
-		return
-	}
-	auth.Unavailable = allUnavailable
-	if allUnavailable {
-		auth.NextRetryAfter = earliestRetry
-	} else {
-		auth.NextRetryAfter = time.Time{}
-	}
-	auth.Quota = aggregateModelQuota(auth.ModelStates)
+	auth.Unavailable, auth.NextRetryAfter = models.Unavailable, models.NextRetryAfter
+	auth.Quota = homeQuota(models.Quota)
 }
 
-// aggregateModelQuota builds the credential-level quota view derived from all
-// model states.
+// aggregateModelQuota reconstructs model quotas without changing retry state.
 func aggregateModelQuota(states map[string]*ModelState) QuotaState {
-	quotaExceeded := false
-	quotaRecover := time.Time{}
-	maxBackoffLevel := 0
+	var models sdk.ModelAvailabilitySummary
 	for _, state := range states {
-		if state == nil || !state.Quota.Exceeded {
-			continue
-		}
-		quotaExceeded = true
-		if quotaRecover.IsZero() || (!state.Quota.NextRecoverAt.IsZero() && state.Quota.NextRecoverAt.Before(quotaRecover)) {
-			quotaRecover = state.Quota.NextRecoverAt
-		}
-		if state.Quota.BackoffLevel > maxBackoffLevel {
-			maxBackoffLevel = state.Quota.BackoffLevel
+		if state != nil {
+			models.ObserveQuota(sdkQuota(state.Quota))
 		}
 	}
-	if !quotaExceeded {
-		return QuotaState{}
-	}
-	return QuotaState{
-		Exceeded:      true,
-		Scope:         quotaScopeModel,
-		Reason:        "quota",
-		NextRecoverAt: quotaRecover,
-		BackoffLevel:  maxBackoffLevel,
-	}
-}
-
-// clearAggregatedAvailability clears an aggregated availability.
-func clearAggregatedAvailability(auth *Auth) {
-	if auth == nil {
-		return
-	}
-	auth.Unavailable = false
-	auth.NextRetryAfter = time.Time{}
-	auth.Quota = QuotaState{}
+	return homeQuota(models.Quota)
 }
 
 // hasModelError reports whether a model error still keeps the credential in
@@ -971,62 +683,8 @@ func statusCodeFromResult(err *Error) int {
 	return err.StatusCode()
 }
 
-// isModelSupportErrorMessage reports whether model support error message.
-func isModelSupportErrorMessage(message string) bool {
-	// Normalize source data before building the derived payload.
-	lower := strings.ToLower(strings.TrimSpace(message))
-	if lower == "" {
-		return false
-	}
-	patterns := [...]string{
-		"model_not_supported",
-		"requested model is not supported",
-		"requested model is unsupported",
-		"requested model is unavailable",
-		"model is not supported",
-		"model not supported",
-		"unsupported model",
-		"model unavailable",
-		"not available for your plan",
-		"not available for your account",
-	}
-	for _, pattern := range patterns {
-		if strings.Contains(lower, pattern) {
-			return true
-		}
-	}
-	return false
-}
-
-// isModelSupportResultError reports whether model support result error.
 func isModelSupportResultError(err *Error) bool {
-	if err == nil {
-		return false
-	}
-	status := statusCodeFromResult(err)
-	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
-		return false
-	}
-	return isModelSupportErrorMessage(err.Message)
-}
-
-// isRequestScopedNotFoundMessage reports whether request scoped not found message.
-func isRequestScopedNotFoundMessage(message string) bool {
-	if message == "" {
-		return false
-	}
-	lower := strings.ToLower(message)
-	return strings.Contains(lower, "item with id") &&
-		strings.Contains(lower, "not found") &&
-		strings.Contains(lower, "items are not persisted when `store` is set to false")
-}
-
-// isRequestScopedNotFoundResultError reports whether request scoped not found result error.
-func isRequestScopedNotFoundResultError(err *Error) bool {
-	if err == nil || statusCodeFromResult(err) != http.StatusNotFound {
-		return false
-	}
-	return isRequestScopedNotFoundMessage(err.Message)
+	return sdk.IsModelSupportFailure(sdkError(err))
 }
 
 // disableAuthAfterUnauthorized permanently disables a credential after a terminal refresh failure.
@@ -1065,88 +723,43 @@ func disableAuthAfterUnauthorized(auth *Auth, state *ModelState, resultErr *Erro
 	}
 }
 
-// nextQuotaCooldown returns a next quota cooldown.
-func nextQuotaCooldown(prevLevel int, disableCooling bool) (time.Duration, int) {
-	if prevLevel < 0 {
-		prevLevel = 0
-	}
-	if disableCooling {
-		return 0, prevLevel
-	}
-	if prevLevel >= 11 {
-		return quotaBackoffMax, prevLevel
-	}
-	cooldown := quotaBackoffBase * time.Duration(1<<prevLevel)
-	if cooldown < quotaBackoffBase {
-		cooldown = quotaBackoffBase
-	}
-	if cooldown >= quotaBackoffMax {
-		return quotaBackoffMax, prevLevel
-	}
-	return cooldown, prevLevel + 1
+// quotaCooldownAfterFailure uses the SDK deadline to keep no-op events off the shared store.
+func quotaCooldownAfterFailure(quota QuotaState, now time.Time, r Result) (time.Time, int) {
+	at := r.eventTime(now)
+	return sdk.QuotaRecoveryWindow(sdkQuota(quota), at, r.retryHint(at))
 }
 
-// quotaCooldownAfterFailure returns the recovery deadline and backoff level for
-// a quota failure observed at now. Failures that land while a previous quota
-// window is still open reuse that window instead of escalating, so a burst of
-// concurrent failures advances the backoff ladder at most once per window.
-// Future provider reset timestamps are authoritative and suppress relative
-// retry delays. Without one, the later of exponential backoff and RetryAfter
-// is used. Open windows keep their backoff level and are never shortened.
-func quotaCooldownAfterFailure(quota QuotaState, now time.Time, result Result) (time.Time, int) {
-	windowOpen := quota.NextRecoverAt.After(now) && quota.NextRecoverAt.Sub(now) <= providerQuotaHintMaxHorizon
-	deadline := quota.NextRecoverAt
-	nextLevel := quota.BackoffLevel
-	if !windowOpen {
-		cooldown, level := nextQuotaCooldown(quota.BackoffLevel, false)
-		deadline = now.Add(cooldown)
-		nextLevel = level
+func (r Result) eventTime(now time.Time) time.Time {
+	if !r.ObservedAt.IsZero() && r.ObservedAt.Before(now) {
+		return r.ObservedAt
 	}
-
-	// Anchor relative provider hints to the event time so a redelivered 429
-	// does not restart the provider reset window.
-	hintAnchor := now
-	if !result.ObservedAt.IsZero() && result.ObservedAt.Before(now) {
-		hintAnchor = result.ObservedAt
-	}
-	if resetAt := result.quotaResetTime(hintAnchor); resetAt.After(deadline) {
-		deadline = resetAt
-	}
-	return deadline, nextLevel
+	return now
 }
 
-// quotaResetTime normalizes a supported provider hint to a bounded absolute deadline.
-func (r Result) quotaResetTime(now time.Time) time.Time {
-	provider := strings.ToLower(strings.TrimSpace(r.Provider))
-	if provider != "antigravity" && provider != "codex" {
-		return time.Time{}
+func (r Result) retryHint(now time.Time) *time.Duration {
+	if r.ResetAt != nil && (strings.EqualFold(r.Provider, "codex") || strings.EqualFold(r.Provider, "antigravity")) {
+		if delay := r.ResetAt.Sub(now); delay > 0 {
+			return &delay
+		}
 	}
-	if r.ResetAt != nil && r.ResetAt.After(now) && r.ResetAt.Sub(now) <= providerQuotaHintMaxHorizon {
-		return r.ResetAt.UTC()
+	if r.RetryAfter != nil && *r.RetryAfter >= 0 {
+		return r.RetryAfter
 	}
-	if r.RetryAfter != nil && *r.RetryAfter > 0 && *r.RetryAfter <= providerQuotaHintMaxHorizon {
-		return now.Add(*r.RetryAfter).UTC()
-	}
-	return time.Time{}
+	return nil
 }
 
-// NewUsageResult creates a new usage result.
+// NewUsageResult creates a result from an upstream HTTP response.
 func NewUsageResult(authIndex, provider, model string, statusCode int, body string) Result {
-	return newUsageResultWithCode(authIndex, provider, model, statusCode, body, "")
+	return NewReportedResult(authIndex, provider, model, sdkusage.Failure{StatusCode: statusCode, Body: body})
 }
 
-// NewUsageResultWithCode creates a usage result carrying a structured failure
-// classification (e.g. ErrorCodeStreamTruncated) reported by the downstream.
-func NewUsageResultWithCode(authIndex, provider, model string, statusCode int, body string, code string) Result {
-	return newUsageResultWithCode(authIndex, provider, model, statusCode, body, code)
-}
-
-func newUsageResultWithCode(authIndex, provider, model string, statusCode int, body string, code string) Result {
-	// Keep validation before state changes so failures leave existing data intact.
+// NewReportedResult consumes the execution outcome classified by the CPA SDK.
+func NewReportedResult(authIndex, provider, model string, failure sdkusage.Failure) Result {
+	statusCode := failure.StatusCode
+	body := strings.TrimSpace(failure.Body)
 	authIndex = strings.TrimSpace(authIndex)
 	provider = strings.TrimSpace(provider)
 	model = strings.TrimSpace(model)
-	body = strings.TrimSpace(body)
 	if statusCode <= 0 {
 		statusCode = http.StatusOK
 	}
@@ -1165,188 +778,35 @@ func newUsageResultWithCode(authIndex, provider, model string, statusCode int, b
 	if message == "" {
 		message = fmt.Sprintf("request failed with status %d", statusCode)
 	}
-	retryAfter, resetAt := parseUsageRetryHints(provider, body, statusCode)
+	retryAfter, resetAt := feedback.FailureRetryHints(provider, failure)
 	return Result{
-		AuthIndex:  authIndex,
-		Provider:   provider,
-		Model:      model,
-		Success:    false,
-		RetryAfter: retryAfter,
-		ResetAt:    resetAt,
+		AuthIndex:       authIndex,
+		Provider:        provider,
+		Model:           model,
+		Success:         false,
+		CredentialScope: failure.CredentialScope,
+		RetryAfter:      retryAfter,
+		ResetAt:         resetAt,
 		Error: &Error{
-			Code:       strings.TrimSpace(code),
+			Code:       strings.TrimSpace(failure.Code),
 			Message:    message,
 			HTTPStatus: statusCode,
 		},
 	}
 }
 
-// isStreamTruncatedResultError reports locally synthesized stream-truncation
-// failures that must not mark the credential/model unavailable.
-func isStreamTruncatedResultError(err *Error) bool {
-	return err != nil && err.Code == ErrorCodeStreamTruncated
-}
-
 func isForceCooldownResultError(err *Error) bool {
 	return err != nil && err.Code == ErrorCodeForceCooldown
 }
 
-func extractRequestScopedErrorRulesForAuth(auth *Auth, cfg *config.Config) []config.RequestScopedErrorRule {
-	if auth != nil && auth.Metadata != nil {
-		raw, ok := auth.Metadata["request_scoped_errors"]
-		if !ok {
-			raw, ok = auth.Metadata["request-scoped-errors"]
-		}
-		if ok && raw != nil {
-			switch typed := raw.(type) {
-			case []config.RequestScopedErrorRule:
-				if len(typed) > 0 {
-					return typed
-				}
-			case []any:
-				var rules []config.RequestScopedErrorRule
-				if data, errMarshal := json.Marshal(typed); errMarshal == nil {
-					if errUnmarshal := json.Unmarshal(data, &rules); errUnmarshal == nil && len(rules) > 0 {
-						return rules
-					}
-				}
-			}
-		}
-	}
-	if cfg == nil || auth == nil {
-		return nil
-	}
-	if auth.AuthKind() == AuthKindOAuth {
-		if len(cfg.OAuthRequestScopedErrors) > 0 {
-			provider := strings.ToLower(strings.TrimSpace(auth.Provider))
-			if rules, ok := cfg.OAuthRequestScopedErrors[provider]; ok && len(rules) > 0 {
-				return rules
-			}
-		}
-		return nil
-	}
-	return nil
-}
-
 func matchRequestScopedErrorActionForResult(auth *Auth, err *Error, cfg *config.Config) (string, bool) {
-	if err == nil {
+	if auth == nil || err == nil {
 		return "", false
 	}
-	rules := extractRequestScopedErrorRulesForAuth(auth, cfg)
-	if len(rules) == 0 {
-		return "", false
+	credential := &sdk.Auth{Provider: auth.Provider, Attributes: auth.Attributes, Metadata: auth.Metadata}
+	var shared sdkconfig.Config
+	if cfg != nil {
+		shared.OAuthRequestScopedErrors = cfg.OAuthRequestScopedErrors
 	}
-	statusCode := statusCodeFromResult(err)
-	body := err.Message
-	for _, rule := range rules {
-		if rule.Status <= 0 || rule.Status != statusCode {
-			continue
-		}
-		if len(rule.Match) == 0 && len(rule.MatchRegexr) == 0 {
-			continue
-		}
-		matched := false
-		for _, substr := range rule.Match {
-			if substr != "" && strings.Contains(body, substr) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			for _, pattern := range rule.MatchRegexr {
-				if pattern != "" {
-					if re, errCompile := regexp.Compile(pattern); errCompile == nil && re.MatchString(body) {
-						matched = true
-						break
-					}
-				}
-			}
-		}
-		if !matched {
-			continue
-		}
-		action := strings.ToLower(strings.TrimSpace(rule.Action))
-		switch action {
-		case "stop", "stop-and-cooldown", "continue", "continue-and-cooldown":
-			return action, true
-		}
-	}
-	return "", false
-}
-
-func parseUsageRetryHints(provider, body string, statusCode int) (*time.Duration, *time.Time) {
-	if statusCode != http.StatusTooManyRequests || !gjson.Valid(body) {
-		return nil, nil
-	}
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "antigravity":
-		details := gjson.Get(body, "error.details")
-		if !details.Exists() || !details.IsArray() {
-			return nil, nil
-		}
-
-		var retryAfter *time.Duration
-		var resetAt *time.Time
-		for _, detail := range details.Array() {
-			switch detail.Get("@type").String() {
-			case "type.googleapis.com/google.rpc.RetryInfo":
-				if retryAfter == nil {
-					retryAfter = parseDurationPointer(detail.Get("retryDelay").String())
-				}
-			case "type.googleapis.com/google.rpc.ErrorInfo":
-				if resetAt == nil {
-					value := strings.TrimSpace(detail.Get("metadata.quotaResetTimeStamp").String())
-					if value != "" {
-						parsedResetAt, errParse := time.Parse(time.RFC3339Nano, value)
-						if errParse == nil {
-							parsedResetAt = parsedResetAt.UTC()
-							resetAt = &parsedResetAt
-						}
-					}
-				}
-			}
-		}
-		return retryAfter, resetAt
-	case "codex":
-		if strings.TrimSpace(gjson.Get(body, "error.type").String()) != "usage_limit_reached" {
-			return nil, nil
-		}
-		var resetAt *time.Time
-		if seconds, ok := parseUsageHintSeconds(gjson.Get(body, "error.resets_at")); ok {
-			parsedResetAt := time.Unix(seconds, 0).UTC()
-			resetAt = &parsedResetAt
-		}
-		var retryAfter *time.Duration
-		if seconds, ok := parseUsageHintSeconds(gjson.Get(body, "error.resets_in_seconds")); ok {
-			duration := time.Duration(seconds) * time.Second
-			retryAfter = &duration
-		}
-		return retryAfter, resetAt
-	default:
-		return nil, nil
-	}
-}
-
-func parseUsageHintSeconds(value gjson.Result) (int64, bool) {
-	if value.Type != gjson.Number {
-		return 0, false
-	}
-	seconds, errParse := strconv.ParseInt(value.Raw, 10, 64)
-	const maxSeconds = int64(1<<63-1) / int64(time.Second)
-	if errParse != nil || seconds <= 0 || seconds > maxSeconds {
-		return 0, false
-	}
-	return seconds, true
-}
-
-func parseDurationPointer(value string) *time.Duration {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return nil
-	}
-	duration, errParse := time.ParseDuration(value)
-	if errParse != nil || duration <= 0 {
-		return nil
-	}
-	return &duration
+	return sdk.MatchRequestScopedErrorAction(credential, err, &shared)
 }

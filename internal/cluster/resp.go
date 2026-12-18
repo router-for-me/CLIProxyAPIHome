@@ -243,7 +243,7 @@ func (h *RESPHandler) nodesPayload(ctx context.Context) ([]byte, error) {
 			IP:          node.IP,
 			Port:        node.Port,
 			ClientCount: clientCount,
-			IsMaster:    master != nil && clusterNodeMatches(node, master.IP, master.Port),
+			IsMaster:    master != nil && node.matches(master.incarnation()),
 			LastSeenAt:  node.LastSeenAt,
 		})
 	}
@@ -308,9 +308,10 @@ func (h *RESPHandler) nodePayload(ctx context.Context) ([]byte, error) {
 		}
 		master = currentMaster
 	}
+	home, initialized := h.coordinator.HomeIncarnation()
 	payload := map[string]any{
 		"ok":        true,
-		"is_master": h.coordinator != nil && h.coordinator.IsMaster(),
+		"is_master": initialized && master != nil && master.matches(home) && h.coordinator.IsMaster(),
 	}
 	if h.coordinator != nil {
 		payload["node"] = map[string]any{

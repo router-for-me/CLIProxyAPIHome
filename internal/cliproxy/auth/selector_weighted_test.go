@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -34,6 +35,57 @@ func TestWeightedRoundRobinAvailabilityAndDistribution(t *testing.T) {
 	picked, err := selector.Pick(ctx, "codex", "model", Options{}, []*Auth{a, b, zero})
 	if err != nil || picked.ID != "b" {
 		t.Fatalf("cooldown fallback = %v %v", picked, err)
+	}
+}
+
+func TestDispatchQuotaScopeAcrossModels(t *testing.T) {
+	for _, strategy := range []string{"weighted", "weighted-pinned", "affinity", "round-robin"} {
+		for _, scope := range []string{"model", "credential"} {
+			t.Run(strategy+"/"+scope, func(t *testing.T) {
+				var selector Selector = &WeightedRoundRobinSelector{}
+				a := &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive, Attributes: map[string]string{"api_key": "test"}}
+				opts := Options{}
+				switch strategy {
+				case "weighted-pinned":
+					opts.Metadata = map[string]any{PinnedAuthIDMetadataKey: a.ID}
+				case "affinity":
+					affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: selector})
+					t.Cleanup(affinity.Stop)
+					selector = affinity
+					opts.Headers = http.Header{"X-Session-Id": {"quota-scope"}}
+				case "round-robin":
+					selector = &RoundRobinSelector{}
+				}
+				manager := NewManager(nil, selector, nil)
+				t.Cleanup(manager.Shutdown)
+				registerDispatchTestAuth(t, manager, a, "reporting", "sibling")
+				observed := time.Now().UTC().Add(-time.Minute)
+				delay := time.Hour
+				errMark := manager.MarkResult(t.Context(), Result{AuthID: a.ID, Model: "reporting", ObservedAt: observed,
+					Error: &Error{HTTPStatus: http.StatusTooManyRequests}, RetryAfter: &delay, CredentialScope: scope == "credential"})
+				if errMark != nil {
+					t.Fatal(errMark)
+				}
+				deadline := observed.Add(delay)
+				for _, model := range []string{"reporting", "sibling"} {
+					before := time.Now()
+					decision, errDispatch := manager.Dispatch(t.Context(), []string{a.Provider}, model, opts)
+					if model == "sibling" && scope == "model" {
+						if errDispatch != nil || decision == nil || decision.Auth == nil || decision.Auth.ID != a.ID {
+							t.Fatalf("Dispatch(%s) should select %s, got %v, %v", model, a.ID, decision, errDispatch)
+						}
+						continue
+					}
+					var cooldown *modelCooldownError
+					if !errors.As(errDispatch, &cooldown) || cooldown.model != model {
+						t.Fatalf("Dispatch(%s) should report model_cooldown, got %v", model, errDispatch)
+					}
+					if retry := cooldown.RetryAfter(); retry == nil || *retry < time.Until(deadline) || *retry > deadline.Sub(before) {
+						t.Fatalf("Dispatch(%s) retry %v does not match reset at %v", model, retry, deadline)
+					}
+				}
+			})
+		}
 	}
 }
 
