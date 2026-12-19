@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -27,34 +28,68 @@ func TestDispatchAllowsUnpricedModelForUserKeyByDefault(t *testing.T) {
 		t.Fatalf("CreateAPIKey() error = %v", errCreateKey)
 	}
 
-	if _, _, errAllowed := repo.AllowedDispatchIDsForAPIKeyModel(ctx, userKey, "gpt-new"); errAllowed != nil {
-		t.Fatalf("unpriced dispatch error = %v, want allowed", errAllowed)
+	check := func(key, provider, target, alias string, want bool) {
+		t.Helper()
+		checkPrice, errPolicy := repo.DispatchPriceCheck(ctx, key, alias)
+		if errPolicy != nil {
+			t.Fatal(errPolicy)
+		}
+		got := true
+		var errCheck error
+		if checkPrice != nil {
+			got, errCheck = checkPrice(provider, target)
+		}
+		if errCheck != nil || got != want {
+			t.Fatalf("dispatch %s/%s = %v, %v; want %v", provider, target, got, errCheck, want)
+		}
 	}
-	if _, _, errAdmin := repo.AllowedDispatchIDsForAPIKeyModel(ctx, "admin-key", "gpt-new"); errAdmin != nil {
-		t.Fatalf("admin key dispatch error = %v, want no billing gate", errAdmin)
+	check(userKey, "openai", "gpt-new", "", true)
+	if _, errSet := repo.KVSet(ctx, billingSettingsKVKey, []byte(`{"allow_unpriced_models":false}`), 0, KVSetModeAlways); errSet != nil {
+		t.Fatalf("seed legacy settings: %v", errSet)
+	}
+	if settings, errGet := repo.GetBillingSettings(ctx); errGet != nil || !settings.AllowUnpricedModels {
+		t.Fatalf("legacy settings = %+v, error = %v, want unpriced models allowed", settings, errGet)
+	}
+	allow := false
+	if _, errSettings := repo.UpdateBillingSettings(ctx, BillingSettingsPatch{AllowUnpricedModels: &allow}); errSettings != nil {
+		t.Fatalf("UpdateBillingSettings() error = %v", errSettings)
+	}
+	check("admin-key", "openai", "gpt-new", "", true)
+	if _, _, errAccess := repo.AllowedDispatchIDsForAPIKeyModel(ctx, userKey, "friendly"); errAccess != nil {
+		t.Fatalf("unpriced alias failed access check: %v", errAccess)
 	}
 
 	// An explicit zero price is a configured price.
 	if _, errCreate := repo.CreateBillingModelPrice(ctx, BillingModelPriceUpdate{Provider: "openai", Model: "GPT-New", Enabled: true}); errCreate != nil {
 		t.Fatalf("CreateBillingModelPrice() error = %v", errCreate)
 	}
-	if _, _, errPriced := repo.AllowedDispatchIDsForAPIKeyModel(ctx, userKey, "gpt-new"); errPriced != nil {
-		t.Fatalf("zero-priced dispatch error = %v, want allowed", errPriced)
+	check(userKey, "openai", "gpt-new", "friendly(high)", true)
+	check(userKey, "openai", "aistudio/gpt-new", "", true)
+	check(userKey, "openai", "upstream", "gpt-new", true)
+	check(userKey, "other", "gpt-new", "gpt-new", false)
+	check(userKey, "openai", "gpt-other", "", false)
+	if _, errCreate := repo.CreateBillingModelPrice(ctx, BillingModelPriceUpdate{Provider: "*", Model: "shared-*", Enabled: true}); errCreate != nil {
+		t.Fatal(errCreate)
 	}
-	if _, _, errPrefixed := repo.AllowedDispatchIDsForAPIKeyModel(ctx, userKey, "aistudio/gpt-new"); errPrefixed != nil {
-		t.Fatalf("prefixed model dispatch error = %v, want allowed", errPrefixed)
+	check(userKey, "other", "shared-test", "", true)
+	check(userKey, "other", "upstream", "shared-alias", true)
+	if _, errCreate := repo.CreateBillingModelPrice(ctx, BillingModelPriceUpdate{Provider: "plugin", Model: "acp/team/native", Enabled: true}); errCreate != nil {
+		t.Fatal(errCreate)
 	}
-
-	// A price configured for one model does not restrict dispatch of other models.
-	if _, _, errUnpriced := repo.AllowedDispatchIDsForAPIKeyModel(ctx, userKey, "gpt-other"); errUnpriced != nil {
-		t.Fatalf("dispatch for another unpriced model error = %v, want allowed", errUnpriced)
-	}
-	allow := true
+	check(userKey, "plugin", "team/native", "acp/team/native", true)
+	allow = true
 	if _, errSettings := repo.UpdateBillingSettings(ctx, BillingSettingsPatch{AllowUnpricedModels: &allow}); errSettings != nil {
 		t.Fatalf("UpdateBillingSettings() error = %v", errSettings)
 	}
-	if _, _, errAllowedNow := repo.AllowedDispatchIDsForAPIKeyModel(ctx, userKey, "gpt-other"); errAllowedNow != nil {
-		t.Fatalf("dispatch with allow_unpriced_models error = %v", errAllowedNow)
+	check(userKey, "openai", "gpt-other", "", true)
+
+	broken := []byte(`{"allow_unpriced_models":false,"unpriced_policy_set":true,"report_timezone":42}`)
+	if _, errSet := repo.KVSet(ctx, billingSettingsKVKey, broken, 0, KVSetModeAlways); errSet != nil {
+		t.Fatal(errSet)
+	}
+	var typeErr *json.UnmarshalTypeError
+	if checkPrice, errPolicy := repo.DispatchPriceCheck(ctx, userKey, "gpt-other"); checkPrice != nil || !errors.As(errPolicy, &typeErr) {
+		t.Fatalf("corrupt settings: expected a policy decode error, got %v", errPolicy)
 	}
 }
 

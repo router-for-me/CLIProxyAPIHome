@@ -61,6 +61,12 @@ type Options struct {
 	SessionAffinityScope string
 	// ExcludedProviders fences unavailable pools without changing session-binding namespaces.
 	ExcludedProviders []string
+	// ExcludeTarget checks a resolved provider and canonical model against request-local rejections.
+	// It runs under the manager read lock and must not perform I/O.
+	ExcludeTarget func(provider, model string) bool
+	// CheckTarget validates a canonical target for admission, retry budgets and
+	// cooldown forecasts. Unlike ExcludeTarget it may do I/O and must run outside locks.
+	CheckTarget func(provider, model string) (bool, error)
 	// candidatesPrevalidated means Dispatch checked availability and concurrency against each upstream model.
 	candidatesPrevalidated bool
 	// positiveWeightOnly classifies an exhausted weighted fallback, not the plugin's candidate pool.

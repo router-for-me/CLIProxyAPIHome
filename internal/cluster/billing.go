@@ -15,8 +15,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPIHome/internal/billingexpr"
-	homeerrors "github.com/router-for-me/CLIProxyAPIHome/internal/errors"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
+	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -313,12 +312,18 @@ type BillingSettings struct {
 	ServiceTierSource string `json:"service_tier_source"`
 	ReportTimezone    string `json:"report_timezone"`
 	// AllowUnpricedModels lets user-owned API keys call models without any enabled
-	// price rule. It defaults to false so a missing rule never silently bills $0;
-	// an explicit rule with zero prices is still allowed.
+	// price rule. It defaults to true. Explicit zero-price rules always qualify.
 	AllowUnpricedModels bool `json:"allow_unpriced_models"`
 	// PublicModelPricing exposes model price ladders and availability metrics on
 	// the unauthenticated public catalog endpoint (/user/models) when enabled.
 	PublicModelPricing bool `json:"public_model_pricing"`
+}
+
+// Legacy rows persisted false even though dispatch never enforced the gate.
+type storedBillingSettings struct {
+	BillingSettings
+	UnpricedPolicySet   *bool `json:"unpriced_policy_set"`
+	AllowUnpricedModels *bool `json:"allow_unpriced_models"`
 }
 
 type BillingSettingsPatch struct {
@@ -369,7 +374,11 @@ func (r *Repository) UpdateBillingSettings(ctx context.Context, patch BillingSet
 	if patch.PublicModelPricing != nil {
 		settings.PublicModelPricing = *patch.PublicModelPricing
 	}
-	raw, errMarshal := json.Marshal(settings)
+	raw, errMarshal := json.Marshal(storedBillingSettings{
+		BillingSettings:     settings,
+		UnpricedPolicySet:   new(true),
+		AllowUnpricedModels: &settings.AllowUnpricedModels,
+	})
 	if errMarshal != nil {
 		return BillingSettings{}, errMarshal
 	}
@@ -1562,15 +1571,12 @@ func billingStripChannelPrefix(model string) string {
 // billingPriceModelCandidateGroups splits price lookup candidates into primary and
 // fallback groups according to modelSource ("request" by default, or "response").
 func billingPriceModelCandidateGroups(usage *UsageRecord, modelSource string) ([]billingPriceModelCandidate, []billingPriceModelCandidate) {
-	model := strings.TrimSpace(usage.Model)
-	alias := strings.TrimSpace(usage.Alias)
-	requestedModel := strings.TrimSpace(usagePayloadString(string(usage.PayloadJSON), "requested_model"))
-	responseModel := strings.TrimSpace(usagePayloadString(string(usage.PayloadJSON), "response_model"))
-	var publicModel string
-	// Keep explicit prices for a suffixed request, then try its published ACP route.
-	if strings.HasSuffix(alias, ")") && home.IsLocalExecutorUsage(usage.Provider, usage.ExecutorType, usagePayloadString(string(usage.PayloadJSON), "auth_id"), alias) {
-		publicModel = home.LocalExecutorPrefix + model
-	}
+	// Reasoning effort affects multipliers, not model identity. Normalize before
+	// deriving channel-stripped candidates for both admission and settlement.
+	model := coreauth.CanonicalModelID(usage.Model)
+	alias := coreauth.CanonicalModelID(usage.Alias)
+	requestedModel := coreauth.CanonicalModelID(usagePayloadString(string(usage.PayloadJSON), "requested_model"))
+	responseModel := coreauth.CanonicalModelID(usagePayloadString(string(usage.PayloadJSON), "response_model"))
 
 	buildGroup := func(seen map[string]struct{}, items ...billingPriceModelCandidate) []billingPriceModelCandidate {
 		var out []billingPriceModelCandidate
@@ -1593,7 +1599,6 @@ func billingPriceModelCandidateGroups(usage *UsageRecord, modelSource string) ([
 		{model: model, source: billingPriceModelSourceModel},
 		{model: alias, source: billingPriceModelSourceAlias},
 		{model: requestedModel, source: billingPriceModelSourceAlias},
-		{model: publicModel, source: billingPriceModelSourceAlias},
 		{model: billingStripChannelPrefix(model), source: billingPriceModelSourceModel},
 		{model: billingStripChannelPrefix(alias), source: billingPriceModelSourceAlias},
 		{model: billingStripChannelPrefix(requestedModel), source: billingPriceModelSourceAlias},
@@ -1948,63 +1953,54 @@ func billingCostDiagnostic(price *BillingModelPriceRecord, cost BillingCostBreak
 	return ""
 }
 
-// billingModelHasEnabledPrice reports whether any enabled price rule names the model.
-// Provider is not known before dispatch selects a credential, so any provider counts.
-func billingModelHasEnabledPrice(ctx context.Context, db *gorm.DB, model string) (bool, error) {
-	model = strings.TrimSpace(model)
-	if model == "" {
+// Tier and context bands are only known at charge time, so any enabled band qualifies.
+func billingModelHasEnabledPrice(ctx context.Context, db *gorm.DB, provider, model, alias string) (bool, error) {
+	names := BillingCatalogPriceModels(model, alias)
+	if len(names) == 0 {
 		return false, nil
 	}
-	bareModel := billingStripChannelPrefix(model)
-	names := []string{strings.ToLower(model)}
-	if bareModel != "" {
-		names = append(names, strings.ToLower(bareModel))
+	for i := range names {
+		names[i] = strings.ToLower(names[i])
 	}
 	var models []string
 	if errFind := db.WithContext(contextOrBackground(ctx)).
 		Model(&BillingModelPriceRecord{}).
-		Where("enabled = ? AND (LOWER(model) IN ? OR model LIKE ?)", true, names, "%"+billingModelWildcard).
+		Where("enabled = ? AND provider IN ? AND (LOWER(model) IN ? OR model LIKE ?)", true, []string{strings.ToLower(strings.TrimSpace(provider)), billingModelWildcard}, names, "%"+billingModelWildcard).
 		Distinct().
 		Pluck("model", &models).Error; errFind != nil {
 		return false, errFind
 	}
 	for _, ruleModel := range models {
-		if billingModelMatches(ruleModel, model, false) || billingModelMatches(ruleModel, model, true) {
-			return true, nil
-		}
-		if bareModel != "" && (billingModelMatches(ruleModel, bareModel, false) || billingModelMatches(ruleModel, bareModel, true)) {
-			return true, nil
+		pattern := strings.HasSuffix(ruleModel, billingModelWildcard)
+		for _, name := range names {
+			if billingModelMatches(ruleModel, name, pattern) {
+				return true, nil
+			}
 		}
 	}
 	return false, nil
 }
 
-// ensureAPIKeyModelPriced rejects dispatch for user-owned API keys when the requested
-// model has no enabled price rule, unless unpriced models are explicitly allowed.
-func ensureAPIKeyModelPriced(ctx context.Context, db *gorm.DB, record *APIKeyRecord, model string) error {
-	if record == nil || normalizeOptionalUserID(record.UserID) == nil {
-		return nil
+// DispatchPriceCheck reads the policy once per dispatch. A nil check permits all targets.
+func (r *Repository) DispatchPriceCheck(ctx context.Context, apiKey, alias string) (func(provider, model string) (bool, error), error) {
+	db, errDB := r.database()
+	if errDB != nil {
+		return nil, errDB
 	}
-	model = strings.TrimSpace(model)
-	if model == "" {
-		return nil
+	record, errFirst := r.findAPIKeyForAccess(ctx, db, apiKey)
+	if errFirst != nil {
+		return nil, errFirst
+	}
+	if normalizeOptionalUserID(record.UserID) == nil {
+		return nil, nil
 	}
 	settings, errSettings := billingSettingsFromDB(ctx, db)
-	if errSettings != nil {
-		return errSettings
+	if errSettings != nil || settings.AllowUnpricedModels {
+		return nil, errSettings
 	}
-	if settings.AllowUnpricedModels {
-		return nil
-	}
-	priced, errPriced := billingModelHasEnabledPrice(ctx, db, model)
-	if errPriced != nil {
-		return errPriced
-	}
-	if priced {
-		return nil
-	}
-	// CPA maps model_not_found to a non-retryable client error.
-	return fmt.Errorf("%s: %s", homeerrors.TypeModelNotFound, fmt.Sprintf(homeerrors.MessageModelPriceNotConfiguredFmt, model))
+	return func(provider, model string) (bool, error) {
+		return billingModelHasEnabledPrice(ctx, db, provider, model, alias)
+	}, nil
 }
 
 func billingMatchedPriceRule(record *BillingModelPriceRecord) string {
@@ -2016,9 +2012,10 @@ func billingMatchedPriceRule(record *BillingModelPriceRecord) string {
 
 func billingSettingsFromDB(ctx context.Context, db *gorm.DB) (BillingSettings, error) {
 	defaults := BillingSettings{
-		ModelSource:       BillingModelSourceRequest,
-		ServiceTierSource: BillingServiceTierSourceRequest,
-		ReportTimezone:    BillingReportTimezoneUTC,
+		ModelSource:         BillingModelSourceRequest,
+		ServiceTierSource:   BillingServiceTierSourceRequest,
+		ReportTimezone:      BillingReportTimezoneUTC,
+		AllowUnpricedModels: true,
 	}
 	settings := defaults
 	if db == nil {
@@ -2032,26 +2029,28 @@ func billingSettingsFromDB(ctx context.Context, db *gorm.DB) (BillingSettings, e
 	if result.RowsAffected == 0 {
 		return settings, nil
 	}
-	if errUnmarshal := json.Unmarshal(record.Value, &settings); errUnmarshal != nil {
-		return defaults, nil
+	// Missing policy markers identify legacy rows. Explicit nulls must not
+	// silently leave the permissive default in place.
+	stored := &storedBillingSettings{BillingSettings: defaults, UnpricedPolicySet: new(false)}
+	if errUnmarshal := json.Unmarshal(record.Value, &stored); errUnmarshal != nil {
+		return BillingSettings{}, fmt.Errorf("decode billing settings: %w", errUnmarshal)
 	}
-	modelSource, errModelSource := normalizeBillingModelSource(settings.ModelSource)
-	if errModelSource != nil {
-		settings.ModelSource = BillingModelSourceRequest
-	} else {
-		settings.ModelSource = modelSource
+	if stored == nil || stored.UnpricedPolicySet == nil || (*stored.UnpricedPolicySet && stored.AllowUnpricedModels == nil) {
+		return BillingSettings{}, fmt.Errorf("decode billing settings: invalid unpriced model policy")
 	}
-	source, errSource := normalizeBillingServiceTierSource(settings.ServiceTierSource)
-	if errSource != nil {
-		settings.ServiceTierSource = BillingServiceTierSourceRequest
-	} else {
-		settings.ServiceTierSource = source
+	settings = stored.BillingSettings
+	if *stored.UnpricedPolicySet {
+		settings.AllowUnpricedModels = *stored.AllowUnpricedModels
 	}
-	timezone, errTimezone := normalizeBillingReportTimezone(settings.ReportTimezone)
-	if errTimezone != nil {
-		settings.ReportTimezone = BillingReportTimezoneUTC
-	} else {
-		settings.ReportTimezone = timezone
+	var err error
+	if settings.ModelSource, err = normalizeBillingModelSource(settings.ModelSource); err != nil {
+		return BillingSettings{}, err
+	}
+	if settings.ServiceTierSource, err = normalizeBillingServiceTierSource(settings.ServiceTierSource); err != nil {
+		return BillingSettings{}, err
+	}
+	if settings.ReportTimezone, err = normalizeBillingReportTimezone(settings.ReportTimezone); err != nil {
+		return BillingSettings{}, err
 	}
 	return settings, nil
 }

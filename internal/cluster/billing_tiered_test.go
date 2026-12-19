@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -463,42 +464,30 @@ func TestBillingSettingsDefaultToRequest(t *testing.T) {
 	}
 }
 
-func TestBillingMalformedSettingsFallBackAndCanBeRepaired(t *testing.T) {
+func TestBillingMalformedSettingsRejectReadAndPatch(t *testing.T) {
 	t.Parallel()
-
-	ctx := context.Background()
+	ctx := t.Context()
 	repo, closeRepo := newBillingTestRepository(t, ctx)
 	defer closeRepo()
-	if _, errSet := repo.KVSet(ctx, billingSettingsKVKey, []byte("not-json"), 0, KVSetModeAlways); errSet != nil {
-		t.Fatalf("KVSet() error = %v", errSet)
-	}
-	settings, errSettings := repo.GetBillingSettings(ctx)
-	if errSettings != nil {
-		t.Fatalf("GetBillingSettings() error = %v", errSettings)
-	}
-	if settings.ServiceTierSource != BillingServiceTierSourceRequest {
-		t.Fatalf("service tier source = %q, want request", settings.ServiceTierSource)
-	}
-	if settings.ReportTimezone != BillingReportTimezoneUTC {
-		t.Fatalf("report timezone = %q, want UTC", settings.ReportTimezone)
-	}
-	payload := `{"timestamp":"2026-07-11T00:00:00Z","provider":"openai","model":"gpt-test","tokens":{"input_tokens":1}}`
-	if _, errUsage := repo.AppendUsage(ctx, payload, ""); errUsage != nil {
-		t.Fatalf("AppendUsage() error = %v", errUsage)
-	}
-	reportTimezone := "America/Los_Angeles"
-	settings, errSettings = repo.UpdateBillingSettings(ctx, BillingSettingsPatch{
-		ServiceTierSource: stringPtr(BillingServiceTierSourceResponse),
-		ReportTimezone:    &reportTimezone,
-	})
-	if errSettings != nil {
-		t.Fatalf("UpdateBillingSettings() error = %v", errSettings)
-	}
-	if settings.ServiceTierSource != BillingServiceTierSourceResponse {
-		t.Fatalf("repaired service tier source = %q, want response", settings.ServiceTierSource)
-	}
-	if settings.ReportTimezone != reportTimezone {
-		t.Fatalf("repaired report timezone = %q, want %q", settings.ReportTimezone, reportTimezone)
+	for _, raw := range []string{
+		"not-json", "null",
+		`{"model_source":"unknown"}`,
+		`{"report_timezone":"invalid/timezone"}`,
+		`{"unpriced_policy_set":true,"allow_unpriced_models":null}`,
+		`{"unpriced_policy_set":null,"allow_unpriced_models":false}`,
+	} {
+		if _, errSet := repo.KVSet(ctx, billingSettingsKVKey, []byte(raw), 0, KVSetModeAlways); errSet != nil {
+			t.Fatal(errSet)
+		}
+		_, errGet := repo.GetBillingSettings(ctx)
+		_, errPatch := repo.UpdateBillingSettings(ctx, BillingSettingsPatch{ServiceTierSource: stringPtr(BillingServiceTierSourceResponse)})
+		if errGet == nil || errPatch == nil {
+			t.Fatalf("invalid settings %s: get=%v patch=%v", raw, errGet, errPatch)
+		}
+		var syntaxErr *json.SyntaxError
+		if raw == "not-json" && (!errors.As(errGet, &syntaxErr) || !errors.As(errPatch, &syntaxErr)) {
+			t.Fatalf("expected JSON errors, got %v, %v", errGet, errPatch)
+		}
 	}
 }
 

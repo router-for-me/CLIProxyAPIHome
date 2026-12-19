@@ -2,11 +2,13 @@ package home
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
+	homeerrors "github.com/router-for-me/CLIProxyAPIHome/internal/errors"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
 
@@ -108,10 +110,27 @@ func (r *Runtime) LocalExecutorRoutes(ctx context.Context, requestedModel string
 
 // AdmitLocalExecutor applies the same model, channel, and billing checks as
 // credential dispatch. An empty credential ID cannot satisfy channel scope.
-func (r *Runtime) AdmitLocalExecutor(ctx context.Context, apiKey, model string) (bool, error) {
+func (r *Runtime) AdmitLocalExecutor(ctx context.Context, apiKey, model string, route LocalExecutorRoute) (bool, error) {
 	authIDs, modelIDs, errAllowed := r.allowedDispatchIDsForAPIKey(ctx, apiKey, model)
 	if errAllowed != nil {
 		return false, errAllowed
 	}
-	return coreauth.NewModelAccess(authIDs, modelIDs, nil).Allows("", model), nil
+	if !coreauth.NewModelAccess(authIDs, modelIDs, nil).Allows("", model) {
+		return false, nil
+	}
+	checkPrice, errPolicy := r.dispatchPriceCheck(ctx, apiKey, model)
+	if errPolicy != nil {
+		return false, errPolicy
+	}
+	if checkPrice == nil {
+		return true, nil
+	}
+	allowed, errPrice := checkPrice(route.Plugin, route.Model.SourceModelID)
+	if errPrice != nil {
+		return false, errPrice
+	}
+	if !allowed {
+		return false, &coreauth.Error{Code: homeerrors.TypeModelNotFound, Message: fmt.Sprintf(homeerrors.MessageModelPriceNotConfiguredFmt, model)}
+	}
+	return true, nil
 }

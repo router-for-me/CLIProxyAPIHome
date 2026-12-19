@@ -1627,7 +1627,8 @@ func (m *Manager) buildDispatchCandidate(auth *Auth, providerKey, routeModel, cr
 	authForAvailability := m.effectiveAvailabilityAuth(auth, now)
 	available, reason, next := dispatchAvailabilityForModel(authForAvailability, resolved.Key, routeModel, now)
 	if !available {
-		return dispatchCandidate{}, false, reason, next
+		// A blocked target still needs to pass request-local filtering before it counts.
+		return dispatchCandidate{upstreamKey: resolved.Key}, false, reason, next
 	}
 	return dispatchCandidate{
 		auth:             auth,
@@ -1755,13 +1756,43 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		delete(retryBudgetOpts.Metadata, ExcludedConcurrencyCandidatesMetadataKey)
 	}
 	retrySummary := m.summarizeDispatchAvailability(providers, routeModel, retryBudgetOpts, nil, defaultRequestRetry)
-	requestRetry := retrySummary.requestRetry
-	if !retrySummary.hasRequestRetry || requestRetry < 0 {
-		requestRetry = 0
+	requestRetryFor := func(selected *Auth) (int, error) {
+		if !retrySummary.hasRequestRetry || retrySummary.requestRetry <= 0 {
+			return 0, nil
+		}
+		// The selected route must pass pricing before execution. If it already
+		// supplies the maximum, no other target can change the retry budget.
+		if opts.CheckTarget == nil || sdk.EffectiveRequestRetryLimit(selected, defaultRequestRetry) >= retrySummary.requestRetry {
+			return retrySummary.requestRetry, nil
+		}
+		checked, errCheck := m.checkedDispatchAvailability(providers, routeModel, retryBudgetOpts, nil, defaultRequestRetry)
+		if errCheck != nil {
+			return 0, errCheck
+		}
+		return checked.requestRetry, nil
 	}
 
 	if !m.hasPluginScheduler() && m.useSchedulerFastPath() {
 		tried := cloneAuthIDSet(excludedAuthIDs)
+		if opts.ExcludeTarget != nil {
+			// The indexed scheduler filters by credential ID, before loading full credentials.
+			allowedIDs := allowedAuthIDsFromOptions(opts)
+			reg := registry.GetGlobalRegistry()
+			m.mu.RLock()
+			for id, candidate := range m.auths {
+				if candidate == nil || candidate.Disabled || !authAllowedByID(id, allowedIDs) {
+					continue
+				}
+				provider := strings.ToLower(strings.TrimSpace(candidate.Provider))
+				if !containsProvider(providers, provider) || (routeKey != "" && !sdk.UsesPublishedCredentialModels(provider) && !reg.ClientSupportsModel(id, routeKey)) {
+					continue
+				}
+				if opts.ExcludeTarget(provider, m.resolveDispatchModel(candidate, routeModel).Key) {
+					tried[id] = struct{}{}
+				}
+			}
+			m.mu.RUnlock()
+		}
 		for {
 			auth, providerKey, errPick := m.scheduler.pickMixed(ctx, providers, routeModel, opts, tried)
 			if errPick != nil {
@@ -1791,6 +1822,10 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 			upstream := strings.TrimSpace(fullCandidate.upstreamModel)
 			if upstream == "" {
 				upstream = routeModel
+			}
+			requestRetry, errRetry := requestRetryFor(fullAuth)
+			if errRetry != nil {
+				return nil, errRetry
 			}
 			return &DispatchDecision{
 				Auth:          fullAuth.Clone(),
@@ -1880,10 +1915,13 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 			if _, excluded := tried[strings.TrimSpace(candidate.ID)]; excluded {
 				continue
 			}
+			dispatchCandidate, okCandidate, reason, next := m.buildDispatchCandidate(candidate, providerKey, routeModel, credentialPolicy, now)
+			if opts.ExcludeTarget != nil && opts.ExcludeTarget(providerKey, dispatchCandidate.upstreamKey) {
+				continue
+			}
 			if pinnedAllowed {
 				totalCandidates++
 			}
-			dispatchCandidate, okCandidate, reason, next := m.buildDispatchCandidate(candidate, providerKey, routeModel, credentialPolicy, now)
 			if !okCandidate {
 				if pinnedAllowed && reason == blockReasonCooldown {
 					cooldownCount++
@@ -2028,6 +2066,10 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		if upstream == "" {
 			upstream = routeModel
 		}
+		requestRetry, errRetry := requestRetryFor(fullAuth)
+		if errRetry != nil {
+			return nil, errRetry
+		}
 		selectionReturned = true
 		selectionID, _ := opts.Metadata["selection_id"].(string)
 		return &DispatchDecision{
@@ -2044,7 +2086,9 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 }
 
 func (m *Manager) summarizeDispatchAvailability(providers []string, routeModel string, opts Options, excludedAuthIDs map[string]struct{}, defaultRequestRetry int) dispatchAvailabilitySummary {
-	if m != nil && m.scheduler != nil && !opts.positiveWeightOnly && !m.hasPluginScheduler() && m.useSchedulerFastPath() {
+	// Indexed aggregates cannot represent request-local target exclusions, especially
+	// when forecasting the next round without the current round's tried IDs.
+	if m != nil && m.scheduler != nil && opts.ExcludeTarget == nil && !opts.positiveWeightOnly && !m.hasPluginScheduler() && m.useSchedulerFastPath() {
 		return m.scheduler.summarizeDispatchAvailability(providers, routeModel, opts, excludedAuthIDs, defaultRequestRetry)
 	}
 	return m.scanDispatchAvailability(providers, routeModel, opts, excludedAuthIDs, defaultRequestRetry)
@@ -2052,18 +2096,27 @@ func (m *Manager) summarizeDispatchAvailability(providers []string, routeModel s
 
 func (m *Manager) scanDispatchAvailability(providers []string, routeModel string, opts Options, excludedAuthIDs map[string]struct{}, defaultRequestRetry int) dispatchAvailabilitySummary {
 	summary := dispatchAvailabilitySummary{now: time.Now()}
+	m.collectDispatchAvailability(providers, routeModel, opts, excludedAuthIDs, defaultRequestRetry, summary.now, func(_, _ string) *dispatchAvailabilitySummary {
+		return &summary
+	})
+	return summary
+}
+
+// collectDispatchAvailability groups eligible credentials under the read lock.
+// The group callback must not perform I/O.
+func (m *Manager) collectDispatchAvailability(providers []string, routeModel string, opts Options, excludedAuthIDs map[string]struct{}, defaultRequestRetry int, now time.Time, group func(provider, model string) *dispatchAvailabilitySummary) {
 	if m == nil {
-		return summary
+		return
 	}
 	normalizedProviders := normalizeProviderKeys(providers)
 	if len(normalizedProviders) == 0 {
-		return summary
+		return
 	}
 	routeKey := canonicalModelKey(routeModel)
 	allowedAuthIDs := allowedAuthIDsFromOptions(opts)
 	allowedModelIDs := allowedModelIDsFromOptions(opts)
 	if !modelAllowedByID(routeKey, allowedModelIDs) {
-		return summary
+		return
 	}
 	credentialPolicy := credentialPolicyFromOptions(opts)
 	registryRef := registry.GetGlobalRegistry()
@@ -2099,11 +2152,14 @@ func (m *Manager) scanDispatchAvailability(providers []string, routeModel string
 			continue
 		}
 		resolved := m.resolveDispatchModel(candidate, routeModel)
-		if strings.TrimSpace(resolved.Model) == "" || (hasConcurrencyExclusions && concurrencyCandidateExcluded(opts, candidate.ID, resolved.Key)) {
+		if strings.TrimSpace(resolved.Model) == "" ||
+			(opts.ExcludeTarget != nil && opts.ExcludeTarget(providerKey, resolved.Key)) ||
+			(hasConcurrencyExclusions && concurrencyCandidateExcluded(opts, candidate.ID, resolved.Key)) {
 			continue
 		}
-		authForAvailability := m.effectiveAvailabilityAuth(candidate, summary.now)
-		available, reason, next := dispatchAvailabilityForModel(authForAvailability, resolved.Key, routeModel, summary.now, &summary.reasons)
+		summary := group(providerKey, resolved.Key)
+		authForAvailability := m.effectiveAvailabilityAuth(candidate, now)
+		available, reason, next := dispatchAvailabilityForModel(authForAvailability, resolved.Key, routeModel, now, &summary.reasons)
 		if !available && reason != blockReasonCooldown {
 			continue
 		}
@@ -2122,7 +2178,43 @@ func (m *Manager) scanDispatchAvailability(providers []string, routeModel string
 		}
 	}
 	m.mu.RUnlock()
-	return summary
+}
+
+// Retry forecasts and budgets can include targets that never reached selection.
+// Check each distinct target outside the manager lock before merging its limits.
+func (m *Manager) checkedDispatchAvailability(providers []string, routeModel string, opts Options, excludedAuthIDs map[string]struct{}, defaultRequestRetry int) (dispatchAvailabilitySummary, error) {
+	type target struct{ provider, model string }
+	groups := make(map[target]*dispatchAvailabilitySummary)
+	summary := dispatchAvailabilitySummary{now: time.Now()}
+	m.collectDispatchAvailability(providers, routeModel, opts, excludedAuthIDs, defaultRequestRetry, summary.now, func(provider, model string) *dispatchAvailabilitySummary {
+		key := target{provider, strings.ToLower(model)}
+		if groups[key] == nil {
+			groups[key] = &dispatchAvailabilitySummary{}
+		}
+		return groups[key]
+	})
+	for key, group := range groups {
+		if group.total > 0 {
+			allowed, errCheck := opts.CheckTarget(key.provider, key.model)
+			if errCheck != nil {
+				return dispatchAvailabilitySummary{}, errCheck
+			}
+			if !allowed {
+				continue
+			}
+		}
+		summary.reasons.Merge(group.reasons)
+		summary.total += group.total
+		summary.cooldownCount += group.cooldownCount
+		if !group.earliest.IsZero() && (summary.earliest.IsZero() || group.earliest.Before(summary.earliest)) {
+			summary.earliest = group.earliest
+		}
+		if group.hasRequestRetry && (!summary.hasRequestRetry || group.requestRetry > summary.requestRetry) {
+			summary.requestRetry = group.requestRetry
+			summary.hasRequestRetry = true
+		}
+	}
+	return summary, nil
 }
 
 func (m *Manager) finalizeDispatchUnavailableError(errDispatch error, providers []string, routeModel string, opts Options, roundExcludedAuthIDs, triedAuthIDs, pluginExcludedAuthIDs map[string]struct{}, defaultRequestRetry int) error {
@@ -2141,46 +2233,43 @@ func (m *Manager) finalizeDispatchUnavailableError(errDispatch error, providers 
 		return errDispatch
 	}
 
-	var summary dispatchAvailabilitySummary
-	hasSummary := false
-	if len(roundExcludedAuthIDs) > 0 {
-		// A failed selection with round exclusions marks the end of the current
-		// credential round. Classify the error against the next round, where CPA
-		// resets those exclusions, so retry timing reflects the credentials that
-		// will actually be eligible then.
-		nextRound := requestRetryRoundFromOptions(opts)
+	ineligible := triedAuthIDs
+	nextRound := len(roundExcludedAuthIDs) > 0
+	if nextRound {
+		// CPA resets credential exclusions and runs the plugin again next round.
+		round := requestRetryRoundFromOptions(opts)
 		if requestRetryRoundMetadataPresent(opts) {
-			nextRound++
+			round++
 		}
-		nextRoundOpts := withRequestRetryDispatchMetadata(opts, nextRound, defaultRequestRetry)
-		// The next pick runs the plugin again. Neither its exclusions nor its
-		// current fallback strategy are a restriction on that round.
-		nextRoundOpts.positiveWeightOnly = false
-		summary = m.summarizeDispatchAvailability(providers, routeModel, nextRoundOpts, nil, defaultRequestRetry)
+		opts = withRequestRetryDispatchMetadata(opts, round, defaultRequestRetry)
+		opts.positiveWeightOnly = false
+		ineligible = nil
+	} else if len(pluginExcludedAuthIDs) > 0 {
+		ineligible = cloneAuthIDSet(triedAuthIDs)
+		for id := range pluginExcludedAuthIDs {
+			ineligible[id] = struct{}{}
+		}
+	}
+
+	var summary dispatchAvailabilitySummary
+	if opts.CheckTarget != nil {
+		var errCheck error
+		summary, errCheck = m.checkedDispatchAvailability(providers, routeModel, opts, ineligible, defaultRequestRetry)
+		if errCheck != nil {
+			return errCheck
+		}
+	} else {
+		summary = m.summarizeDispatchAvailability(providers, routeModel, opts, ineligible, defaultRequestRetry)
+	}
+	// A price-filtered empty pool is auth_not_found, distinct from a
+	// temporarily unavailable priced pool that can serve the next round.
+	if nextRound || len(pluginExcludedAuthIDs) > 0 || (opts.CheckTarget != nil && summary.total == 0) ||
+		(summary.total > 0 && summary.cooldownCount == summary.total && !summary.earliest.IsZero()) {
 		provider := "mixed"
 		if normalizedProviders := normalizeProviderKeys(providers); len(normalizedProviders) == 1 {
 			provider = normalizedProviders[0]
 		}
 		errDispatch = summary.unavailableError(routeModel, provider)
-		hasSummary = true
-	}
-
-	if !hasSummary {
-		ineligible := triedAuthIDs
-		if len(pluginExcludedAuthIDs) > 0 {
-			ineligible = cloneAuthIDSet(triedAuthIDs)
-			for id := range pluginExcludedAuthIDs {
-				ineligible[id] = struct{}{}
-			}
-		}
-		summary = m.summarizeDispatchAvailability(providers, routeModel, opts, ineligible, defaultRequestRetry)
-		if len(pluginExcludedAuthIDs) > 0 || (summary.total > 0 && summary.cooldownCount == summary.total && !summary.earliest.IsZero()) {
-			provider := "mixed"
-			if normalizedProviders := normalizeProviderKeys(providers); len(normalizedProviders) == 1 {
-				provider = normalizedProviders[0]
-			}
-			errDispatch = summary.unavailableError(routeModel, provider)
-		}
 	}
 
 	switch exhausted := errDispatch.(type) {

@@ -297,6 +297,13 @@ func (a *RuntimeAdapter) AllowedDispatchIDsForAPIKeyModel(ctx context.Context, a
 	return a.repo.AllowedDispatchIDsForAPIKeyModel(ctx, apiKey, modelID)
 }
 
+func (a *RuntimeAdapter) DispatchPriceCheck(ctx context.Context, apiKey, alias string) (func(provider, model string) (bool, error), error) {
+	if !a.Enabled() {
+		return nil, fmt.Errorf("cluster runtime adapter is disabled")
+	}
+	return a.repo.DispatchPriceCheck(ctx, apiKey, alias)
+}
+
 // AllowedUsageIDsForAPIKeyModel resolves completed-usage permissions without billing admission.
 func (a *RuntimeAdapter) AllowedUsageIDsForAPIKeyModel(ctx context.Context, apiKey string, modelID string) ([]string, []string, error) {
 	if !a.Enabled() {

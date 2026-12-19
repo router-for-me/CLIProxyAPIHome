@@ -1,6 +1,7 @@
 package home
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1006,6 +1007,13 @@ func (r *Runtime) dispatchForAPIKey(ctx context.Context, reqModel string, header
 	if len(metadata) > 0 {
 		opts.Metadata = metadata
 	}
+	// CPA reports the original request as the usage alias, falling back to the route.
+	alias := cmp.Or(strings.TrimSpace(concurrencyCtx.RequestedModel), reqModel)
+	checkPrice, errPolicy := r.dispatchPriceCheck(ctx, apiKey, alias)
+	if errPolicy != nil {
+		return nil, errPolicy
+	}
+	opts.CheckTarget = checkPrice
 	result, errDispatch := r.dispatchWithOptions(ctx, reqModel, opts, concurrencyCtx)
 	return result, r.withModelAliasHint(ctx, errDispatch, reqModel, apiKey)
 }
@@ -1089,7 +1097,46 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 	var lastCandidateError error
 	var capacityRetryError error
 	var capacityRetryDelay time.Duration
+	var errUnpriced *coreauth.Error
+	if checkPrice := opts.CheckTarget; checkPrice != nil {
+		type priceTarget struct{ provider, model string }
+		prices := make(map[priceTarget]bool)
+		opts.CheckTarget = func(provider, model string) (bool, error) {
+			target := priceTarget{provider, strings.ToLower(model)}
+			if allowed, known := prices[target]; known {
+				return allowed, nil
+			}
+			allowed, errPrice := checkPrice(target.provider, target.model)
+			if errPrice != nil {
+				return false, errPrice
+			}
+			prices[target] = allowed
+			if !allowed && errUnpriced == nil {
+				errUnpriced = &coreauth.Error{
+					Code:    homeerrors.TypeModelNotFound,
+					Message: fmt.Sprintf(homeerrors.MessageModelPriceNotConfiguredFmt, reqModel),
+				}
+				opts.ExcludeTarget = func(provider, model string) bool {
+					priced, checked := prices[priceTarget{provider, strings.ToLower(model)}]
+					return checked && !priced
+				}
+			}
+			return allowed, nil
+		}
+	}
 	var admissionErrorsByCredential map[string]error
+	excludeCandidate := func(id, model string, err error) {
+		// Preserve the rejection for a never-rebind session.
+		if admissionErrorsByCredential == nil {
+			admissionErrorsByCredential = make(map[string]error)
+		}
+		admissionErrorsByCredential[id] = err
+		if opts.Metadata == nil {
+			opts.Metadata = make(map[string]any)
+		}
+		excluded := coreauth.ExcludedConcurrencyCandidate{CredentialID: id, Model: model}
+		opts.Metadata[coreauth.ExcludedConcurrencyCandidatesMetadataKey] = append(slices.Clone(concurrencyExcludedCandidates(opts)), excluded)
+	}
 	for {
 		opts.SessionAffinity.Reset()
 		if errContext := ctx.Err(); errContext != nil {
@@ -1114,6 +1161,10 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 				case "auth_not_found", "auth_unavailable":
 					if lastCandidateError != nil {
 						return nil, lastCandidateError
+					}
+					// A priced target may be eligible again when CPA resets the round.
+					if dispatchErr.Code == "auth_not_found" && errUnpriced != nil {
+						return nil, errUnpriced
 					}
 				case "session_auth_unavailable":
 					if admissionErr := admissionErrorsByCredential[dispatchErr.BoundCredentialID()]; admissionErr != nil {
@@ -1154,6 +1205,16 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 			excluded, _ := opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey].([]string)
 			opts.Metadata[coreauth.ExcludedAuthIDsMetadataKey] = append(slices.Clone(excluded), auth.ID)
 			continue
+		}
+		if opts.CheckTarget != nil {
+			allowed, errPrice := opts.CheckTarget(decision.Provider, coreauth.CanonicalModelID(upstreamModel))
+			if errPrice != nil {
+				return nil, errPrice
+			}
+			if !allowed {
+				excludeCandidate(auth.ID, "", errUnpriced)
+				continue
+			}
 		}
 		accessToken := extractAccessToken(auth)
 		baseURL := ""
@@ -1225,21 +1286,11 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 					}
 				}
 				lastCandidateError = errAdmit
-				// Keep the actionable admission failure for this credential, including
-				// missing protocol support, when a never-rebind session cannot fail over.
-				if admissionErrorsByCredential == nil {
-					admissionErrorsByCredential = make(map[string]error)
-				}
-				admissionErrorsByCredential[auth.ID] = errAdmit
-				excluded := coreauth.ExcludedConcurrencyCandidate{CredentialID: auth.ID}
+				excludedModel := ""
 				if admissionType == "credential_model_concurrency_exceeded" {
-					excluded.Model = concurrencyModel
+					excludedModel = concurrencyModel
 				}
-				if opts.Metadata == nil {
-					opts.Metadata = make(map[string]any)
-				}
-				candidates := append([]coreauth.ExcludedConcurrencyCandidate(nil), concurrencyExcludedCandidates(opts)...)
-				opts.Metadata[coreauth.ExcludedConcurrencyCandidatesMetadataKey] = append(candidates, excluded)
+				excludeCandidate(auth.ID, excludedModel, errAdmit)
 				continue
 			}
 			if strings.TrimSpace(admission.CredentialID) != auth.ID || admission.Model != concurrencyModel {
@@ -1324,6 +1375,22 @@ func (r *Runtime) allowedAuthIDsForAPIKey(ctx context.Context, apiKey string) ([
 		return nil, nil
 	}
 	return store.AllowedAuthIDsForAPIKey(ctx, apiKey)
+}
+
+type dispatchPricingStore interface {
+	DispatchPriceCheck(ctx context.Context, apiKey, alias string) (func(provider, model string) (bool, error), error)
+}
+
+func (r *Runtime) dispatchPriceCheck(ctx context.Context, apiKey, alias string) (func(provider, model string) (bool, error), error) {
+	apiKey = strings.TrimSpace(apiKey)
+	if r == nil || apiKey == "" {
+		return nil, nil
+	}
+	store, ok := r.clusterAdapter.(dispatchPricingStore)
+	if !ok {
+		return nil, nil
+	}
+	return store.DispatchPriceCheck(ctx, apiKey, alias)
 }
 
 func (r *Runtime) allowedDispatchIDsForAPIKey(ctx context.Context, apiKey string, modelID string) ([]string, []string, error) {
