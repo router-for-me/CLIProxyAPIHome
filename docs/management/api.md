@@ -203,6 +203,8 @@ The following v8 routes are derived from `internal/managementhttp/routes_v8.go` 
 | `GET` | `/observability/logs/errors` |
 | `GET` | `/observability/logs/errors/:name` |
 | `GET` | `/observability/logs/requests/:id` |
+| `GET` | `/observability/transaction-details` |
+| `PUT` | `/observability/transaction-details` |
 | `GET` | `/observability/usage/api-keys` |
 | `GET` | `/observability/usage/queue` |
 | `GET` | `/plugin-store-auth` |
@@ -3568,6 +3570,12 @@ Example response:
   }
 ]
 ```
+
+### GET / PUT `/observability/transaction-details`
+
+Use GET to read the cluster-wide per-transaction logging switch. PUT `{"enabled":true,"duration":600}` enables it for 1–86400 seconds (default 600). PUT `{"enabled":false}` disables it. Changes propagate on the next cluster event poll. Restarting a node does not reset the shared expiration.
+
+Both return `{"enabled":true,"effective":false,"expires_at":"2026-12-19T04:00:00Z"}`. `enabled` is the unexpired cluster setting. `effective` also requires global Debug on the responding node. This endpoint never changes Debug. While disabled or expired, `expires_at` is null. Summary and warning policies are unchanged.
 
 ### GET `/observability/logs`
 

@@ -252,7 +252,8 @@ func (c *Coordinator) Start(ctx context.Context) error {
 		poolDone := make(chan struct{})
 		go func() {
 			defer close(poolDone)
-			observeDatabasePool(cleanupCtx, sqlDB, c.repo.db.Dialector.Name(), poolTicker.C)
+			stats, _ := transactionDiagnostics(c.repo.db.Logger)
+			observeDatabasePool(cleanupCtx, sqlDB, c.repo.db.Dialector.Name(), poolTicker.C, stats)
 		}()
 		defer func() {
 			cancelCleanup()

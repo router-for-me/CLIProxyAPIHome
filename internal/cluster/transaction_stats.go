@@ -1,0 +1,232 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"net"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	log "github.com/sirupsen/logrus"
+	gormlogger "gorm.io/gorm/logger"
+)
+
+const (
+	transactionSampleLimit   = 1024
+	transactionWarningWindow = 10 * time.Second
+)
+
+// Each database logger owns its counters. Keys are internal operation names and
+// fixed diagnostic categories, never request data, error text or SQL parameters.
+type transactionStats struct {
+	mu         sync.Mutex
+	details    atomic.Pointer[transactionDetailsState]
+	operations map[string]*transactionSummary
+	warnings   map[transactionWarningKey]*transactionSummary
+}
+
+// The same stage list drives individual logs and both summary windows.
+var transactionStages = [...]string{
+	"connection_acquire", "begin", "gate_acquire", "gate_held",
+	"rebalance_acquire", "rebalance_held", "membership_lock_wait", "membership_lock_held",
+	"home_lock_wait", "home_lock_held", "commit", "rollback",
+}
+
+type transactionSample struct {
+	elapsed             time.Duration
+	failed, timedOut    bool
+	sqlCount, planCount int
+	source              string
+	stages              [len(transactionStages)]time.Duration
+}
+
+type transactionSummary struct {
+	count, failed, timeouts int64
+	total, maximum          time.Duration
+	samples                 []time.Duration
+	sqlCount, planCount     int64
+	sources                 map[string]int64
+	stages                  [len(transactionStages)]struct {
+		count          int64
+		total, maximum time.Duration
+	}
+}
+
+type transactionWarningKey struct{ operation, reason string }
+
+func milliseconds(d time.Duration) float64 {
+	return float64(d) / float64(time.Millisecond)
+}
+
+func transactionDiagnostics(logger gormlogger.Interface) (*transactionStats, time.Duration) {
+	if wrapped, ok := logger.(parameterizedGORMLogger); ok {
+		logger = wrapped.inner
+	}
+	if home, ok := logger.(homeGORMLogger); ok {
+		return home.transactions, home.slowThreshold
+	}
+	return nil, defaultDatabaseSlowQueryThreshold
+}
+
+func (s *transactionStats) record(operation string, sample transactionSample) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.operations == nil {
+		s.operations = make(map[string]*transactionSummary)
+	}
+	v := s.operations[operation]
+	if v == nil {
+		v = &transactionSummary{}
+		s.operations[operation] = v
+	}
+	v.add(sample)
+}
+
+func (v *transactionSummary) add(sample transactionSample) {
+	v.count++
+	v.total += sample.elapsed
+	v.maximum = max(v.maximum, sample.elapsed)
+	if sample.failed {
+		v.failed++
+	}
+	if sample.timedOut {
+		v.timeouts++
+	}
+	v.sqlCount += int64(sample.sqlCount)
+	v.planCount += int64(sample.planCount)
+	if sample.source != "" {
+		if v.sources == nil {
+			v.sources = make(map[string]int64)
+		}
+		v.sources[sample.source]++
+	}
+	for i, duration := range sample.stages {
+		if duration <= 0 {
+			continue
+		}
+		stage := &v.stages[i]
+		stage.count++
+		stage.total += duration
+		stage.maximum = max(stage.maximum, duration)
+	}
+	// Only p95 is sampled. All other statistics cover the entire window.
+	if len(v.samples) < transactionSampleLimit {
+		v.samples = append(v.samples, sample.elapsed)
+	} else if i := rand.Int64N(v.count); i < transactionSampleLimit {
+		v.samples[i] = sample.elapsed
+	}
+}
+
+// Called only after the window has been detached from the active map.
+func (v *transactionSummary) fields() string {
+	slices.Sort(v.samples)
+	p95 := v.samples[(95*len(v.samples)-1)/100]
+	var fields strings.Builder
+	fmt.Fprintf(&fields, "avg_ms=%.3f p95_ms=%.3f max_ms=%.3f success=%d failed=%d timeouts=%d sql_count=%d plan_count=%d",
+		milliseconds(v.total)/float64(v.count), milliseconds(p95), milliseconds(v.maximum),
+		v.count-v.failed, v.failed, v.timeouts, v.sqlCount, v.planCount)
+	for _, source := range slices.Sorted(maps.Keys(v.sources)) {
+		fmt.Fprintf(&fields, " connection_source_%s=%d", source, v.sources[source])
+	}
+	for i, stage := range v.stages {
+		if stage.count == 0 {
+			continue
+		}
+		name := transactionStages[i]
+		// Do not dilute the mean with transactions that skipped this stage.
+		if stage.count != v.count {
+			fmt.Fprintf(&fields, " %s_count=%d", name, stage.count)
+		}
+		fmt.Fprintf(&fields, " %s_avg_ms=%.3f %s_max_ms=%.3f", name, milliseconds(stage.total)/float64(stage.count), name, milliseconds(stage.maximum))
+	}
+	return fields.String()
+}
+
+func (s *transactionStats) flush() {
+	s.mu.Lock()
+	window := s.operations
+	s.operations = nil
+	s.mu.Unlock()
+	if !log.IsLevelEnabled(log.DebugLevel) {
+		return
+	}
+	for _, operation := range slices.Sorted(maps.Keys(window)) {
+		v := window[operation]
+		log.Debugf("cluster transaction summary | operation=%s count=%d %s", operation, v.count, v.fields())
+	}
+}
+
+// Emit the first warning immediately. A single timer per active key reports
+// repeats even if the incident ends without another transaction.
+func (s *transactionStats) allowWarning(operation, reason string, sample transactionSample) bool {
+	if s == nil {
+		return true
+	}
+	key := transactionWarningKey{operation, reason}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.warnings == nil {
+		s.warnings = make(map[transactionWarningKey]*transactionSummary)
+	}
+	if repeats := s.warnings[key]; repeats != nil {
+		repeats.add(sample)
+		return false
+	}
+	repeats := &transactionSummary{}
+	s.warnings[key] = repeats
+	time.AfterFunc(transactionWarningWindow, func() {
+		s.mu.Lock()
+		delete(s.warnings, key)
+		s.mu.Unlock()
+		if repeats.count > 0 {
+			if reason == "running" {
+				log.Warnf("cluster transaction repeated | operation=%s reason=running suppressed=%d max_ms=%.3f interval_ms=%d", operation, repeats.count, milliseconds(repeats.maximum), transactionWarningWindow.Milliseconds())
+				return
+			}
+			log.Warnf("cluster transaction repeated | operation=%s reason=%s suppressed=%d interval_ms=%d %s", operation, reason, repeats.count, transactionWarningWindow.Milliseconds(), repeats.fields())
+		}
+	})
+	return true
+}
+
+func transactionWarningReason(err error, timedOut, slow bool) string {
+	if timedOut {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == postgresLockNotAvailable {
+			return "lock_timeout"
+		}
+		return "timeout"
+	}
+	if err != nil && !expectedTransactionFailure(err) {
+		var networkErr net.Error
+		if errors.As(err, &networkErr) {
+			return "connection"
+		}
+		return "failure"
+	}
+	if slow {
+		return "slow"
+	}
+	return ""
+}
+
+func expectedTransactionFailure(err error) bool {
+	for _, expected := range []error{
+		context.Canceled, ErrMembershipNotActive, ErrMembershipTakeoverUnavailable,
+		ErrDuplicateCPACertificate, ErrConcurrencyProtocolRequired, ErrLifecycleConfigRevisionMismatch,
+		ErrQuiescenceRevisionMismatch, ErrFingerprintNotQuiescent, ErrInFlightLifetimeMismatch,
+		ErrConcurrencyNodeUnavailable, ErrHomeIncarnationInactive, ErrHomeIncarnationFenced,
+	} {
+		if errors.Is(err, expected) {
+			return true
+		}
+	}
+	return false
+}
