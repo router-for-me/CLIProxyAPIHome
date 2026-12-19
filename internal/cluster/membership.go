@@ -108,7 +108,11 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 	ctx, cancel := lifecycleTransactionContext(ctx)
 	defer cancel()
 	accepted := CPANodeMembershipRecord{}
-	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	operation := "membership_subscribe"
+	if request.Takeover {
+		operation = "membership_takeover"
+	}
+	errTransaction := observeClusterTransaction(ctx, db, operation, func(tx *gorm.DB) error {
 		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
 			return errConfigure
 		}
@@ -136,7 +140,7 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 		}
 
 		previous := CPANodeMembershipRecord{}
-		errPrevious := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("certificate_fingerprint = ?", request.Fingerprint).First(&previous).Error
+		errPrevious := firstLifecycleRow(tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("certificate_fingerprint = ?", request.Fingerprint), &previous)
 		if request.Takeover && (errors.Is(errPrevious, gorm.ErrRecordNotFound) || (errPrevious == nil && previous.State == MembershipStateClosed)) {
 			return ErrMembershipTakeoverUnavailable
 		}
@@ -215,14 +219,13 @@ func (r *Repository) RecordParticipation(ctx context.Context, lifetime Connectio
 	}
 	ctx, cancel := lifecycleTransactionContext(ctx)
 	defer cancel()
-	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return observeClusterTransaction(ctx, db, "membership_participation", func(tx *gorm.DB) error {
 		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
 			return errConfigure
 		}
 		member := CPANodeMembershipRecord{}
-		errMember := tx.Clauses(clause.Locking{Strength: "KEY SHARE"}).
-			Where("certificate_fingerprint = ?", fingerprint).
-			First(&member).Error
+		errMember := firstLifecycleRow(tx.Clauses(clause.Locking{Strength: "KEY SHARE"}).
+			Where("certificate_fingerprint = ?", fingerprint), &member)
 		if errors.Is(errMember, gorm.ErrRecordNotFound) {
 			return ErrMembershipNotActive
 		}
@@ -234,8 +237,7 @@ func (r *Repository) RecordParticipation(ctx context.Context, lifetime Connectio
 		}
 
 		home := HomeProcessIncarnationRecord{}
-		errHome := tx.Clauses(clause.Locking{Strength: "KEY SHARE"}).
-			First(&home, "home_ip = ? AND home_port = ? AND started_at = ?", strings.TrimSpace(lifetime.Home.IP), lifetime.Home.Port, lifetime.Home.StartedAt).Error
+		errHome := firstLifecycleRow(tx.Clauses(clause.Locking{Strength: "KEY SHARE"}), &home, "home_ip = ? AND home_port = ? AND started_at = ?", strings.TrimSpace(lifetime.Home.IP), lifetime.Home.Port, lifetime.Home.StartedAt)
 		if errors.Is(errHome, gorm.ErrRecordNotFound) {
 			return ErrHomeIncarnationNotFound
 		}

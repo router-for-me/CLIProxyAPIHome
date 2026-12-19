@@ -130,7 +130,7 @@ func (c *Coordinator) Initialize(ctx context.Context) error {
 	if _, errEnsure := c.repo.EnsureLifecycleConfig(ctx, c.heartbeatTimeout); errEnsure != nil {
 		return errEnsure
 	}
-	if errSeed := runLifecycleTransaction(ctx, db, func(tx *gorm.DB) error {
+	if errSeed := runLifecycleTransaction(ctx, db, "coordinator_seed", func(tx *gorm.DB) error {
 		if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ClusterMasterGateRecord{ID: 1}).Error; errCreate != nil {
 			return errCreate
 		}
@@ -429,7 +429,7 @@ func (c *Coordinator) UpdateClientCount(ctx context.Context, clientCount int) er
 	if errDB != nil {
 		return errDB
 	}
-	if errUpdate := runLifecycleTransaction(ctx, db, func(tx *gorm.DB) error {
+	if errUpdate := runLifecycleTransaction(ctx, db, "home_client_count", func(tx *gorm.DB) error {
 		return tx.Model(&ClusterNodeRecord{}).
 			Where("ip = ? AND port = ? AND started_at = ?", home.IP, home.Port, home.StartedAt).
 			Update("client_count", clientCount).Error

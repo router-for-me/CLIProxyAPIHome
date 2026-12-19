@@ -28,6 +28,57 @@ type gateTransactionTrace struct {
 	rebalanceWait     time.Duration
 	sqlCount          int
 	planCount         int
+	membershipLock    transactionLockTiming
+	homeLock          transactionLockTiming
+	commitDuration    time.Duration
+	rollbackDuration  time.Duration
+}
+
+type transactionLockTiming struct {
+	wait       time.Duration
+	acquiredAt time.Time
+}
+
+func (l transactionLockTiming) heldUntil(end time.Time) time.Duration {
+	if l.acquiredAt.IsZero() {
+		return 0
+	}
+	return end.Sub(l.acquiredAt)
+}
+
+// firstLifecycleRow measures the locking query, including its round trip. A
+// skipped or missing row has query time but does not start a held interval.
+func firstLifecycleRow(query *gorm.DB, dest any, conditions ...any) error {
+	trace, observed := query.Logger.(*gateTransactionTrace)
+	if !observed {
+		return query.First(dest, conditions...).Error
+	}
+	start := time.Now()
+	err := query.First(dest, conditions...).Error
+	end := time.Now()
+	var timing *transactionLockTiming
+	switch dest.(type) {
+	case *CPANodeMembershipRecord:
+		timing = &trace.membershipLock
+	case *HomeProcessIncarnationRecord:
+		timing = &trace.homeLock
+	default:
+		return err
+	}
+	timing.wait += end.Sub(start)
+	if err == nil && timing.acquiredAt.IsZero() {
+		timing.acquiredAt = end
+	}
+	return err
+}
+
+// observeClusterTransaction only instruments the caller's transaction. Unlike
+// election transactions it must not install a deadline or change session limits.
+func observeClusterTransaction(ctx context.Context, db *gorm.DB, operation string, fn func(*gorm.DB) error) error {
+	trace := gateTransactionTrace{Interface: db.Logger, operation: operation, startedAt: time.Now()}
+	err := trace.observeTransaction(ctx, db, fn)
+	trace.logResult(err)
+	return err
 }
 
 // Bound acquisition, execution and completion, including transactions on external
@@ -68,7 +119,31 @@ func (t *gateTransactionTrace) observeTransaction(ctx context.Context, db *gorm.
 	if db.Error != nil {
 		return db.Error
 	}
-	// Keep configured GORM deadlines on the existing uninstrumented path.
+	// Measure GORM completion after the callback returns. A failed commit
+	// includes any cleanup by GORM. Nested savepoints do not commit the outer tx.
+	if _, nested := db.Statement.ConnPool.(gorm.TxCommitter); !nested {
+		body := fn
+		var completedAt time.Time
+		var rollback bool
+		fn = func(tx *gorm.DB) error {
+			err := body(tx)
+			rollback = err != nil
+			completedAt = t.nowFunc()
+			return err
+		}
+		defer func() {
+			if completedAt.IsZero() {
+				return
+			}
+			elapsed := t.nowFunc().Sub(completedAt)
+			if rollback {
+				t.rollbackDuration = elapsed
+			} else {
+				t.commitDuration = elapsed
+			}
+		}()
+	}
+	// Let GORM apply configured deadlines without instrumenting startup.
 	if db.DefaultTransactionTimeout > 0 {
 		t.connectionSource = "unavailable"
 		return db.Transaction(fn)
@@ -162,11 +237,26 @@ func (t *gateTransactionTrace) logResult(err error) {
 			slowThreshold = inner.slowThreshold
 		}
 	}
-	// SQL count excludes driver-level transaction control; timings end after commit or rollback.
-	const message = "cluster transaction operation=%s success=%t total_ms=%.3f sql_count=%d plan_count=%d connection_source=%s connection_acquire_ms=%.3f begin_ms=%.3f gate_acquire_ms=%.3f gate_held_ms=%.3f rebalance_acquire_ms=%.3f rebalance_held_ms=%.3f"
-	if total >= slowThreshold {
-		log.Warnf(message, t.operation, err == nil, float64(total)/float64(time.Millisecond), t.sqlCount, t.planCount, t.connectionSource, float64(t.connectionAcquire)/float64(time.Millisecond), float64(t.beginDuration)/float64(time.Millisecond), float64(t.gateWait)/float64(time.Millisecond), float64(held)/float64(time.Millisecond), float64(t.rebalanceWait)/float64(time.Millisecond), float64(rebalanceHeld)/float64(time.Millisecond))
+	// A lock timeout can be shorter than the slow query threshold.
+	timedOut := err != nil && IsLifecycleTimeout(err)
+	warn := timedOut || total >= slowThreshold
+	if !warn && !log.IsLevelEnabled(log.DebugLevel) {
 		return
 	}
-	log.Debugf(message, t.operation, err == nil, float64(total)/float64(time.Millisecond), t.sqlCount, t.planCount, t.connectionSource, float64(t.connectionAcquire)/float64(time.Millisecond), float64(t.beginDuration)/float64(time.Millisecond), float64(t.gateWait)/float64(time.Millisecond), float64(held)/float64(time.Millisecond), float64(t.rebalanceWait)/float64(time.Millisecond), float64(rebalanceHeld)/float64(time.Millisecond))
+	// SQL count excludes driver-level transaction control; timings end after commit or rollback.
+	const message = "cluster transaction operation=%s success=%t total_ms=%.3f sql_count=%d plan_count=%d connection_source=%s connection_acquire_ms=%.3f begin_ms=%.3f gate_acquire_ms=%.3f gate_held_ms=%.3f rebalance_acquire_ms=%.3f rebalance_held_ms=%.3f membership_lock_wait_ms=%.3f membership_lock_held_ms=%.3f home_lock_wait_ms=%.3f home_lock_held_ms=%.3f commit_ms=%.3f rollback_ms=%.3f timeout=%t"
+	ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+	args := []any{
+		t.operation, err == nil, ms(total), t.sqlCount, t.planCount, t.connectionSource,
+		ms(t.connectionAcquire), ms(t.beginDuration), ms(t.gateWait), ms(held),
+		ms(t.rebalanceWait), ms(rebalanceHeld),
+		ms(t.membershipLock.wait), ms(t.membershipLock.heldUntil(finishedAt)),
+		ms(t.homeLock.wait), ms(t.homeLock.heldUntil(finishedAt)),
+		ms(t.commitDuration), ms(t.rollbackDuration), timedOut,
+	}
+	if warn {
+		log.Warnf(message, args...)
+		return
+	}
+	log.Debugf(message, args...)
 }

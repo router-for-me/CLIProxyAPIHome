@@ -27,9 +27,8 @@ func (r *Repository) RequireActiveCPAMembership(ctx context.Context, tx *gorm.DB
 		return CPANodeMembershipRecord{}, fmt.Errorf("database transaction is nil")
 	}
 	var member CPANodeMembershipRecord
-	errMember := tx.WithContext(contextOrBackground(ctx)).Clauses(clause.Locking{Strength: "KEY SHARE"}).
-		Where("certificate_fingerprint = ? AND connected_at = ? AND state = ?", identity.CertificateFingerprint, identity.MembershipConnectedAt, MembershipStateActive).
-		First(&member).Error
+	errMember := firstLifecycleRow(tx.WithContext(contextOrBackground(ctx)).Clauses(clause.Locking{Strength: "KEY SHARE"}).
+		Where("certificate_fingerprint = ? AND connected_at = ? AND state = ?", identity.CertificateFingerprint, identity.MembershipConnectedAt, MembershipStateActive), &member)
 	if errMember != nil || member.NodeID != identity.NodeID {
 		return CPANodeMembershipRecord{}, ErrInFlightLifetimeMismatch
 	}
@@ -55,7 +54,7 @@ func (r *Repository) IngestInFlightFrame(ctx context.Context, identity InFlightI
 	frame, errFrame := decodeInFlightFrameStrict(raw, limits)
 	result := InFlightIngestResult{Revision: envelope.Revision}
 	var protocolErr error
-	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	errTransaction := observeClusterTransaction(ctx, db, "in_flight_ingest", func(tx *gorm.DB) error {
 		if _, errMembership := r.RequireActiveCPAMembership(ctx, tx, identity); errMembership != nil {
 			return errors.Join(ErrInFlightLifetimeMismatch, errMembership)
 		}

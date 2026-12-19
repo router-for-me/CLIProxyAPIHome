@@ -35,15 +35,17 @@ func TestPostgresGateTransactionLimits(t *testing.T) {
 		t.Fatal(errTransaction)
 	}
 	db.DefaultTransactionTimeout = time.Second
-	for _, run := range []func(context.Context, *gorm.DB, func(*gorm.DB) error) error{trace.transaction, runLifecycleTransaction} {
-		if errRun := run(t.Context(), db, func(tx *gorm.DB) error {
-			if deadline, ok := tx.Statement.Context.Deadline(); !ok || time.Until(deadline) > db.DefaultTransactionTimeout {
-				t.Error("transaction extended a shorter configured timeout")
-			}
-			return nil
-		}); errRun != nil {
-			t.Fatal(errRun)
+	checkDeadline := func(tx *gorm.DB) error {
+		if deadline, ok := tx.Statement.Context.Deadline(); !ok || time.Until(deadline) > db.DefaultTransactionTimeout {
+			t.Error("transaction extended a shorter configured timeout")
 		}
+		return nil
+	}
+	if errRun := trace.transaction(t.Context(), db, checkDeadline); errRun != nil {
+		t.Fatal(errRun)
+	}
+	if errRun := runLifecycleTransaction(t.Context(), db, "test", checkDeadline); errRun != nil {
+		t.Fatal(errRun)
 	}
 }
 
