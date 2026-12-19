@@ -52,6 +52,10 @@ func (r *Repository) IngestInFlightFrame(ctx context.Context, identity InFlightI
 
 	// Decode untrusted JSON before acquiring any database locks. Rejections still commit revision state below.
 	frame, errFrame := decodeInFlightFrameStrict(raw, limits)
+	var singlePayload []byte
+	if db.Dialector.Name() == "postgres" && errEnvelope == nil && errFrame == nil && frame.Kind == InFlightFramePart && *frame.PartCount == 1 {
+		singlePayload = prepareSingleInFlightPayload(frame, limits)
+	}
 	result := InFlightIngestResult{Revision: envelope.Revision}
 	var protocolErr error
 	errTransaction := observeClusterTransaction(ctx, db, "in_flight_ingest", func(tx *gorm.DB) error {
@@ -83,7 +87,7 @@ func (r *Repository) IngestInFlightFrame(ctx context.Context, identity InFlightI
 			protocolErr = errFrame
 			return nil
 		}
-		if errStage := r.stageInFlightFrame(ctx, tx, identity, frame, raw, limits, &result); errStage != nil {
+		if errStage := r.stageInFlightFrame(ctx, tx, identity, frame, raw, singlePayload, limits, &result); errStage != nil {
 			if isInFlightProtocolError(errStage) {
 				protocolErr = errStage
 				return nil
@@ -404,7 +408,7 @@ func validInFlightString(value string, limits InFlightLimits) bool {
 	return strings.TrimSpace(value) != "" && (limits.MaxStringBytes <= 0 || len(value) <= limits.MaxStringBytes)
 }
 
-func (r *Repository) stageInFlightFrame(ctx context.Context, tx *gorm.DB, identity InFlightIngestIdentity, frame InFlightSnapshotFrame, raw []byte, limits InFlightLimits, result *InFlightIngestResult) error {
+func (r *Repository) stageInFlightFrame(ctx context.Context, tx *gorm.DB, identity InFlightIngestIdentity, frame InFlightSnapshotFrame, raw, singlePayload []byte, limits InFlightLimits, result *InFlightIngestResult) error {
 	initial := newInFlightAttempt(identity, frame, time.Time{})
 	if frame.Kind == InFlightFrameOverflow {
 		initial.State = "overflow"
@@ -413,6 +417,20 @@ func (r *Repository) stageInFlightFrame(ctx context.Context, tx *gorm.DB, identi
 	attempt, found, errAttempt := r.lockInFlightAttempt(ctx, tx, identity, initial)
 	if errAttempt != nil {
 		return errAttempt
+	}
+	// Only a strictly newer revision can skip the duplicate-part lookup. The
+	// attempt lock serializes writers until both deletion and publication commit.
+	if singlePayload != nil && found && frame.Revision > attempt.HighestSeenRevision {
+		if errDelete := deleteInFlightParts(ctx, tx, identity); errDelete != nil {
+			return errDelete
+		}
+		if errPublish := publishSingleInFlightPostgres(tx, identity, frame, raw, singlePayload); errPublish != nil {
+			return errPublish
+		}
+		result.Accepted = true
+		result.Published = true
+		result.State = "complete"
+		return nil
 	}
 	// The attempt lookup, conflicting insert, and winner lookup may all wait. Timestamp only after they finish.
 	now, errNow := DatabaseNow(ctx, tx)
