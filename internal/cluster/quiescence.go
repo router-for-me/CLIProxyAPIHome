@@ -444,6 +444,9 @@ func (r *Repository) RefreshCPALiveness(ctx context.Context, lifetime Connection
 		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
 			return errConfigure
 		}
+		if tx.Dialector.Name() == "postgres" {
+			return refreshCPALivenessPostgres(tx, fingerprint, lifetime)
+		}
 		membership := CPANodeMembershipRecord{}
 		// Serialize liveness writers before evaluating the heartbeat timestamp, without blocking KEY SHARE readers.
 		errMember := firstLifecycleRow(tx.Clauses(clause.Locking{Strength: "NO KEY UPDATE"}).Where("certificate_fingerprint = ?", fingerprint), &membership)

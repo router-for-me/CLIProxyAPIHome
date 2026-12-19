@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"strings"
 	"sync"
 	"testing"
@@ -81,12 +82,45 @@ func TestTransactionStatsOptionalDetails(t *testing.T) {
 		t.Fatalf("expected a single detail for every transaction: %s", output.String())
 	}
 	for _, stage := range transactionStages {
+		if strings.HasPrefix(stage, "heartbeat_") {
+			continue
+		}
 		if strings.Count(output.String(), " "+stage+"_ms=") != 3 {
 			t.Fatalf("missing phase %s: %s", stage, output.String())
 		}
 	}
 	if !strings.Contains(output.String(), "commit_ms=1.234 rollback_ms=0.000 timeout=false") {
 		t.Fatalf("lost precision or zero values: %s", output.String())
+	}
+}
+
+func TestTransactionStatsCombinedHeartbeat(t *testing.T) {
+	var output bytes.Buffer
+	logger := log.StandardLogger()
+	oldOutput, oldLevel := logger.Out, logger.GetLevel()
+	logger.SetOutput(&output)
+	logger.SetLevel(log.DebugLevel)
+	t.Cleanup(func() { logger.SetOutput(oldOutput); logger.SetLevel(oldLevel) })
+	client := time.Now()
+	server := client.Add(-24 * time.Hour)
+	trace := gateTransactionTrace{Interface: databaseGORMConfig(time.Second).Logger, operation: "membership_heartbeat", startedAt: client.Add(-100 * time.Millisecond), sqlCount: 1}
+	stats, _ := transactionDiagnostics(trace.Interface)
+	stats.applyDetails(&transactionDetailsState{eventID: 1, deadline: client.Add(time.Minute)})
+	trace.observeHeartbeat(trace.startedAt, client, postgresHeartbeatResult{
+		StartedAt: server, MemberAt: server.Add(2 * time.Millisecond), HomeAt: server.Add(5 * time.Millisecond), FinishedAt: server.Add(6 * time.Millisecond),
+		Found: true, Valid: true, HomeState: sql.NullString{Valid: true, String: HomeIncarnationActive},
+	}, true)
+	if trace.membershipLock.held(client) != 4*time.Millisecond || trace.homeLock.held(client) != time.Millisecond {
+		t.Fatal("held times must not include network latency or clock skew")
+	}
+	trace.logResult(nil)
+	trace.observeHeartbeat(trace.startedAt, client, postgresHeartbeatResult{}, false)
+	trace.logResult(context.DeadlineExceeded)
+	stats.flush()
+	for _, field := range []string{"lock_wait_source=postgres", "lock_held_source=postgres_plus_completion", "membership_lock_wait_ms=2.000", "home_lock_wait_ms=3.000", "heartbeat_sql_ms=100.000 heartbeat_db_ms=6.000", "heartbeat_db_ms=unavailable", "membership_lock_wait_ms=unavailable", "membership_lock_held_ms=unavailable", "home_lock_wait_ms=unavailable", "home_lock_held_ms=unavailable", "membership_lock_wait_unavailable=1 membership_lock_wait_count=1 membership_lock_wait_avg_ms=2.000", "heartbeat_sql_avg_ms=100.000", "heartbeat_db_unavailable=1"} {
+		if !strings.Contains(output.String(), field) {
+			t.Fatalf("missing %q: %s", field, output.String())
+		}
 	}
 }
 

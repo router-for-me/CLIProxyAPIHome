@@ -32,11 +32,16 @@ type transactionStats struct {
 	warnings   map[transactionWarningKey]*transactionSummary
 }
 
+// Unlike a skipped stage (zero), this stage could not be measured.
+const stageUnavailable time.Duration = -1
+
+const heartbeatTimingSources = " lock_wait_source=postgres lock_held_source=postgres_plus_completion"
+
 // The same stage list drives individual logs and both summary windows.
 var transactionStages = [...]string{
 	"connection_acquire", "begin", "gate_acquire", "gate_held",
 	"rebalance_acquire", "rebalance_held", "membership_lock_wait", "membership_lock_held",
-	"home_lock_wait", "home_lock_held", "commit", "rollback",
+	"home_lock_wait", "home_lock_held", "heartbeat_sql", "heartbeat_db", "commit", "rollback",
 }
 
 type transactionSample struct {
@@ -54,8 +59,8 @@ type transactionSummary struct {
 	sqlCount, planCount     int64
 	sources                 map[string]int64
 	stages                  [len(transactionStages)]struct {
-		count          int64
-		total, maximum time.Duration
+		count, unavailable int64
+		total, maximum     time.Duration
 	}
 }
 
@@ -108,10 +113,14 @@ func (v *transactionSummary) add(sample transactionSample) {
 		v.sources[sample.source]++
 	}
 	for i, duration := range sample.stages {
-		if duration <= 0 {
+		stage := &v.stages[i]
+		if duration < 0 {
+			stage.unavailable++
 			continue
 		}
-		stage := &v.stages[i]
+		if duration == 0 {
+			continue
+		}
 		stage.count++
 		stage.total += duration
 		stage.maximum = max(stage.maximum, duration)
@@ -136,10 +145,16 @@ func (v *transactionSummary) fields() string {
 		fmt.Fprintf(&fields, " connection_source_%s=%d", source, v.sources[source])
 	}
 	for i, stage := range v.stages {
+		name := transactionStages[i]
+		if stage.unavailable > 0 {
+			fmt.Fprintf(&fields, " %s_unavailable=%d", name, stage.unavailable)
+		}
 		if stage.count == 0 {
 			continue
 		}
-		name := transactionStages[i]
+		if name == "heartbeat_sql" {
+			fields.WriteString(heartbeatTimingSources)
+		}
 		// Do not dilute the mean with transactions that skipped this stage.
 		if stage.count != v.count {
 			fmt.Fprintf(&fields, " %s_count=%d", name, stage.count)
