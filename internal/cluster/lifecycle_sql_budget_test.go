@@ -43,8 +43,8 @@ func TestLifecycleHotPathSQLBudgets(t *testing.T) {
 	if errHeartbeat := repo.RefreshCPALiveness(ctx, lifetime); errHeartbeat != nil {
 		t.Fatal(errHeartbeat)
 	}
-	if count := counter.statements.Load(); count != 3 {
-		t.Fatalf("CPA heartbeat SQL statements = %d, want 3", count)
+	if count := counter.statements.Load(); count != 1 {
+		t.Fatalf("CPA heartbeat SQL statements = %d, want 1", count)
 	}
 	counter.statements.Store(0)
 	if errHeartbeat := repo.HeartbeatHomeIncarnation(ctx, lifetime.Home); errHeartbeat != nil {

@@ -51,14 +51,14 @@ func lifecycleContextWithTimeout(ctx context.Context, timeout time.Duration) (co
 
 // runLifecycleTransaction bounds writers of the Home identity and gate rows,
 // including startup and retirement. Use tx.Statement.Context for nested calls.
-func runLifecycleTransaction(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {
+func runLifecycleTransaction(ctx context.Context, db *gorm.DB, operation string, fn func(*gorm.DB) error) error {
 	ctx = contextOrBackground(ctx)
 	if db.Dialector.Name() == "postgres" {
 		var cancel context.CancelFunc
 		ctx, cancel = lifecycleContextWithTimeout(ctx, db.DefaultTransactionTimeout)
 		defer cancel()
 	}
-	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	errTransaction := observeClusterTransaction(ctx, db, operation, func(tx *gorm.DB) error {
 		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
 			return errConfigure
 		}

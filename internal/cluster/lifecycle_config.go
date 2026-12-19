@@ -59,7 +59,7 @@ func (r *Repository) EnsureLifecycleConfig(ctx context.Context, nodeHeartbeatTim
 	}
 
 	var record LifecycleConfigRecord
-	errTransaction := runLifecycleTransaction(ctx, db, func(tx *gorm.DB) error {
+	errTransaction := runLifecycleTransaction(ctx, db, "lifecycle_config_ensure", func(tx *gorm.DB) error {
 		var errEnsure error
 		record, errEnsure = ensureLifecycleConfigTx(tx, nodeHeartbeatTimeout)
 		return errEnsure

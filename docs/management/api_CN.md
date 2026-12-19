@@ -203,6 +203,8 @@ DB-backed handler 通常同时返回机器可读 `error` 和可读 `message`：
 | `GET` | `/observability/logs/errors` |
 | `GET` | `/observability/logs/errors/:name` |
 | `GET` | `/observability/logs/requests/:id` |
+| `GET` | `/observability/transaction-details` |
+| `PUT` | `/observability/transaction-details` |
 | `GET` | `/observability/usage/api-keys` |
 | `GET` | `/observability/usage/queue` |
 | `GET` | `/plugin-store-auth` |
@@ -3557,6 +3559,12 @@ Query 参数：
   }
 ]
 ```
+
+### GET / PUT `/observability/transaction-details`
+
+GET 查询集群逐笔事务日志开关。PUT `{"enabled":true,"duration":600}` 临时开启，时长为 1–86400 秒，默认 600 秒。PUT `{"enabled":false}` 关闭。其他节点在下一次集群事件轮询时同步，节点重启不会重置集群到期时间。
+
+两个接口均返回 `{"enabled":true,"effective":false,"expires_at":"2026-12-19T04:00:00Z"}`。`enabled` 表示集群开关是否仍在有效期内，`effective` 表示响应节点是否实际输出明细，只有全局 Debug 开启时才会生效。接口不会修改 Debug。关闭或到期时 `expires_at` 为 null。汇总及告警策略不变。
 
 ### GET `/observability/logs`
 

@@ -131,31 +131,37 @@ func TestPostgresLifecycleCleanupContinuesAfterLockedMembership(t *testing.T) {
 	if errExpire := repo.db.Model(&CPANodeMembershipRecord{}).Where("certificate_fingerprint IN ?", []string{lifetime.Fingerprint, second.CertificateFingerprint}).Update("last_seen_at", time.Unix(0, 0).UTC()).Error; errExpire != nil {
 		t.Fatal(errExpire)
 	}
-	holder := repo.db.WithContext(ctx).Begin()
-	if holder.Error != nil {
-		t.Fatal(holder.Error)
-	}
-	t.Cleanup(func() {
-		if errRollback := holder.Rollback().Error; errRollback != nil {
-			t.Error(errRollback)
+	errHolder := repo.db.WithContext(ctx).Transaction(func(holder *gorm.DB) error {
+		if errLock := holder.Clauses(clause.Locking{Strength: "UPDATE"}).First(&CPANodeMembershipRecord{}, "certificate_fingerprint = ?", lifetime.Fingerprint).Error; errLock != nil {
+			return errLock
 		}
+		if errCleanup := repo.CleanupStaleMemberships(ctx); errCleanup != nil {
+			return errCleanup
+		}
+		if errFind := repo.db.First(&second, "certificate_fingerprint = ?", second.CertificateFingerprint).Error; errFind != nil {
+			return errFind
+		}
+		if second.State != MembershipStateCanceling {
+			t.Fatalf("unrelated membership state = %s, want canceling", second.State)
+		}
+		var pgError *pgconn.PgError
+		if errHeartbeat := repo.RefreshCPALiveness(ctx, lifetime); !errors.As(errHeartbeat, &pgError) || pgError.Code != "55P03" {
+			t.Fatalf("heartbeat error = %v, want PostgreSQL lock timeout", errHeartbeat)
+		}
+		return nil
 	})
-	if errLock := holder.Clauses(clause.Locking{Strength: "UPDATE"}).First(&CPANodeMembershipRecord{}, "certificate_fingerprint = ?", lifetime.Fingerprint).Error; errLock != nil {
-		t.Fatal(errLock)
+	if errHolder != nil {
+		t.Fatal(errHolder)
 	}
-	errCleanup := repo.CleanupStaleMemberships(context.Background())
-	var pgError *pgconn.PgError
-	if !errors.As(errCleanup, &pgError) || pgError.Code != "55P03" {
-		t.Fatalf("cleanup error = %v, want PostgreSQL lock timeout", errCleanup)
+	if errCleanup := repo.CleanupStaleMemberships(ctx); errCleanup != nil {
+		t.Fatal(errCleanup)
 	}
-	if errFind := repo.db.First(&second, "certificate_fingerprint = ?", second.CertificateFingerprint).Error; errFind != nil {
+	var first CPANodeMembershipRecord
+	if errFind := repo.db.First(&first, "certificate_fingerprint = ?", lifetime.Fingerprint).Error; errFind != nil {
 		t.Fatal(errFind)
 	}
-	if second.State != MembershipStateCanceling {
-		t.Fatalf("unrelated membership state = %s, want canceling", second.State)
-	}
-	if errHeartbeat := repo.RefreshCPALiveness(context.Background(), lifetime); !errors.As(errHeartbeat, &pgError) || pgError.Code != "55P03" {
-		t.Fatalf("heartbeat error = %v, want PostgreSQL lock timeout", errHeartbeat)
+	if first.State != MembershipStateCanceling {
+		t.Fatalf("unlocked membership state = %s, want canceling on next sweep", first.State)
 	}
 }
 
