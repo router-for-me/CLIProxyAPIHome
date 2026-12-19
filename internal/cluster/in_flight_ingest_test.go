@@ -493,7 +493,7 @@ func newActiveInFlightTestRepository(t *testing.T) (*Repository, InFlightIngestI
 	return newActiveInFlightTestRepositoryWithDatabase(t, db)
 }
 
-func newActiveInFlightTestRepositoryWithDatabase(t *testing.T, db *gorm.DB) (*Repository, InFlightIngestIdentity) {
+func newActiveInFlightTestRepositoryWithDatabase(t testing.TB, db *gorm.DB) (*Repository, InFlightIngestIdentity) {
 	t.Helper()
 	connectedAt := time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC)
 	member := CPANodeMembershipRecord{
@@ -526,7 +526,7 @@ func inFlightPart(revision int64, partIndex, partCount int, aggregates []InFligh
 	}
 }
 
-func mustInFlightJSON(t *testing.T, value any) []byte {
+func mustInFlightJSON(t testing.TB, value any) []byte {
 	t.Helper()
 	raw, errMarshal := json.Marshal(value)
 	if errMarshal != nil {

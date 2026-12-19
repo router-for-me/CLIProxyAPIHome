@@ -17,6 +17,7 @@ type homeGORMLogger struct {
 	logger        *log.Logger
 	level         gormlogger.LogLevel
 	slowThreshold time.Duration
+	transactions  *transactionStats
 }
 
 type parameterizedGORMLogger struct {
@@ -38,6 +39,7 @@ func newHomeGORMLogger(baseLogger *log.Logger, slowQueryThreshold time.Duration)
 		logger:        baseLogger,
 		level:         gormlogger.Warn,
 		slowThreshold: slowQueryThreshold,
+		transactions:  &transactionStats{},
 	}
 }
 

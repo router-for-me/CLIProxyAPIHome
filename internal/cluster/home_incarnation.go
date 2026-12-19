@@ -52,7 +52,7 @@ func (r *Repository) RegisterHomeIncarnation(ctx context.Context, ip string, por
 	}
 
 	var id HomeIncarnationID
-	errTransaction := runLifecycleTransaction(ctx, db, func(tx *gorm.DB) error {
+	errTransaction := runLifecycleTransaction(ctx, db, "home_register", func(tx *gorm.DB) error {
 		gate := ConcurrencyActivationGateRecord{ID: 1}
 		if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&gate).Error; errCreate != nil {
 			return errCreate
@@ -129,12 +129,11 @@ func (r *Repository) heartbeatHomeIncarnation(ctx context.Context, id HomeIncarn
 	if errDB != nil {
 		return errDB
 	}
-	return runLifecycleTransaction(ctx, db, func(tx *gorm.DB) error {
+	return runLifecycleTransaction(ctx, db, "home_heartbeat", func(tx *gorm.DB) error {
 		// Acquire the liveness writer lock before evaluating database time. It remains compatible
 		// with lifecycle KEY SHARE readers, but serializes heartbeats and state transitions.
 		var record HomeProcessIncarnationRecord
-		errFind := tx.Clauses(clause.Locking{Strength: "NO KEY UPDATE"}).
-			First(&record, "home_ip = ? AND home_port = ? AND started_at = ?", strings.TrimSpace(id.IP), id.Port, id.StartedAt).Error
+		errFind := firstLifecycleRow(tx.Clauses(clause.Locking{Strength: "NO KEY UPDATE"}), &record, "home_ip = ? AND home_port = ? AND started_at = ?", strings.TrimSpace(id.IP), id.Port, id.StartedAt)
 		if errors.Is(errFind, gorm.ErrRecordNotFound) {
 			return ErrHomeIncarnationNotFound
 		}
@@ -258,9 +257,9 @@ func (r *Repository) updateHomeIncarnation(ctx context.Context, id HomeIncarnati
 	if errDB != nil {
 		return errDB
 	}
-	return runLifecycleTransaction(ctx, db, func(tx *gorm.DB) error {
+	return runLifecycleTransaction(ctx, db, "home_transition", func(tx *gorm.DB) error {
 		record := HomeProcessIncarnationRecord{}
-		errFirst := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&record, "home_ip = ? AND home_port = ? AND started_at = ?", strings.TrimSpace(id.IP), id.Port, id.StartedAt).Error
+		errFirst := firstLifecycleRow(tx.Clauses(clause.Locking{Strength: "UPDATE"}), &record, "home_ip = ? AND home_port = ? AND started_at = ?", strings.TrimSpace(id.IP), id.Port, id.StartedAt)
 		if errors.Is(errFirst, gorm.ErrRecordNotFound) {
 			return ErrHomeIncarnationNotFound
 		}
