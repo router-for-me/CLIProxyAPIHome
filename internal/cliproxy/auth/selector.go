@@ -280,6 +280,9 @@ func isAuthBlockedForModel(auth *Auth, model string, now time.Time, reasons ...*
 	if auth == nil {
 		return true, blockReasonOther, time.Time{}
 	}
+	if credentialExpiryBlocksDispatch(auth, now) {
+		return true, blockReasonOther, time.Time{}
+	}
 	if RefreshBlocksDispatch(auth) {
 		if len(reasons) > 0 && reasons[0] != nil && !auth.Disabled && auth.Status != StatusDisabled {
 			reasons[0].Other++
