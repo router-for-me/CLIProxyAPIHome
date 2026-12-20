@@ -211,11 +211,21 @@ func (s *transactionStats) allowWarning(operation, reason string, sample transac
 	return true
 }
 
-func transactionWarningReason(err error, timedOut, slow bool) string {
+func transactionWarningReason(err error, timedOut, slow, gateHeld bool) string {
 	if timedOut {
+		if errors.Is(err, errMasterGateWorkTimeout) {
+			return "gate_work_timeout"
+		}
 		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == postgresLockNotAvailable {
-			return "lock_timeout"
+		if errors.As(err, &pgErr) {
+			switch {
+			case pgErr.Code == postgresLockNotAvailable:
+				return "lock_timeout"
+			case gateHeld && pgErr.Code == postgresIdleTransactionTimeout:
+				return "gate_idle_timeout"
+			case gateHeld && pgErr.Code == postgresQueryCanceled:
+				return "gate_query_canceled"
+			}
 		}
 		return "timeout"
 	}

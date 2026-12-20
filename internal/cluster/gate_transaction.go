@@ -27,6 +27,7 @@ type gateTransactionTrace struct {
 	connectionSource  string
 	lockedAt          time.Time
 	gateWait          time.Duration
+	gateWorkCancel    context.CancelFunc
 	rebalanceLockedAt time.Time
 	rebalanceWait     time.Duration
 	sqlCount          int
@@ -93,6 +94,8 @@ func observeClusterTransaction(ctx context.Context, db *gorm.DB, operation strin
 	return err
 }
 
+var errMasterGateWorkTimeout = fmt.Errorf("master gate work budget exhausted: %w", context.DeadlineExceeded)
+
 // Bound acquisition, execution and completion, including transactions on external
 // pools that do not install the server-side limits as part of BEGIN.
 func (t *gateTransactionTrace) transaction(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {
@@ -116,7 +119,22 @@ func (t *gateTransactionTrace) transaction(ctx context.Context, db *gorm.DB, fn 
 		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
 			return errConfigure
 		}
-		return fn(tx)
+		// Keep the original transaction context for completion. Only statements
+		// after lockMasterGate use the shorter cumulative work deadline.
+		beforeGate := tx.Statement.Context
+		defer func() {
+			if t.gateWorkCancel != nil {
+				t.gateWorkCancel()
+				t.gateWorkCancel = nil
+				tx.Statement.Context = beforeGate
+			}
+		}()
+		errBody := fn(tx)
+		// Check elapsed time too: a delayed timer must not authorize COMMIT.
+		if t.gateWorkCancel != nil && time.Since(t.lockedAt) >= masterGateWorkBudget {
+			return errors.Join(errBody, errMasterGateWorkTimeout)
+		}
+		return errBody
 	})
 	if errTransaction != nil && ctx.Err() != nil {
 		return errors.Join(errTransaction, ctx.Err())
@@ -242,7 +260,7 @@ func (t *gateTransactionTrace) logResult(err error) {
 	stats, threshold := transactionDiagnostics(t.Interface)
 	timedOut := err != nil && IsLifecycleTimeout(err)
 	debug := stats != nil && log.IsLevelEnabled(log.DebugLevel)
-	reason := transactionWarningReason(err, timedOut, total >= threshold)
+	reason := transactionWarningReason(err, timedOut, total >= threshold, !t.lockedAt.IsZero())
 	if !debug && reason == "" {
 		return
 	}

@@ -48,8 +48,7 @@ func TestRebalanceMaintenanceWritesRequireFence(t *testing.T) {
 					failure := errors.New("test maintenance fence failure")
 					fences := 0
 					if errRegister := f.repo.db.Callback().Query().Before("gorm:query").Register("test:maintenance-fence", func(tx *gorm.DB) {
-						locking, ok := tx.Statement.Clauses["FOR"].Expression.(clause.Locking)
-						if tx.Statement.Table == "cluster_master_gate" && ok && locking.Strength == "NO KEY UPDATE" {
+						if isMasterGateLockQuery(tx) {
 							fences++
 							if rejectFence {
 								tx.AddError(failure)
