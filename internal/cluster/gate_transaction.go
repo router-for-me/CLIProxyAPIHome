@@ -38,6 +38,7 @@ type gateTransactionTrace struct {
 	heartbeatDB       time.Duration
 	commitDuration    time.Duration
 	rollbackDuration  time.Duration
+	rollbackRequested bool
 }
 
 type transactionLockTiming struct {
@@ -158,10 +159,9 @@ func (t *gateTransactionTrace) observeTransaction(ctx context.Context, db *gorm.
 	if _, nested := db.Statement.ConnPool.(gorm.TxCommitter); !nested {
 		body := fn
 		var completedAt time.Time
-		var rollback bool
 		fn = func(tx *gorm.DB) error {
 			err := body(tx)
-			rollback = err != nil
+			t.rollbackRequested = err != nil
 			completedAt = t.nowFunc()
 			return err
 		}
@@ -170,7 +170,7 @@ func (t *gateTransactionTrace) observeTransaction(ctx context.Context, db *gorm.
 				return
 			}
 			elapsed := t.nowFunc().Sub(completedAt)
-			if rollback {
+			if t.rollbackRequested {
 				t.rollbackDuration = elapsed
 			} else {
 				t.commitDuration = elapsed
