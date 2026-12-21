@@ -40,6 +40,8 @@ type CoordinatorOptions struct {
 	HeartbeatTimeout  time.Duration
 	OnMasterChanged   func(bool)
 	StartupRecovery   StartupRecovery
+	// CoordinationRepository serves heartbeats, election and master lookup when set.
+	CoordinationRepository *Repository
 }
 
 type electionRequest struct {
@@ -49,6 +51,7 @@ type electionRequest struct {
 
 type Coordinator struct {
 	repo              *Repository
+	coordination      *Repository
 	node              NodeIdentity
 	heartbeatInterval time.Duration
 	heartbeatTimeout  time.Duration
@@ -99,8 +102,13 @@ func NewCoordinator(repo *Repository, node NodeIdentity, opts CoordinatorOptions
 		node.Secret = generateNodeSecret()
 	}
 
+	coordination := opts.CoordinationRepository
+	if coordination == nil {
+		coordination = repo
+	}
 	return &Coordinator{
 		repo:              repo,
+		coordination:      coordination,
 		node:              node,
 		heartbeatInterval: interval,
 		heartbeatTimeout:  timeout,
@@ -144,7 +152,7 @@ func (c *Coordinator) Initialize(ctx context.Context) error {
 	if errRegister != nil {
 		return errRegister
 	}
-	if errHeartbeat := c.repo.HeartbeatHomeIncarnation(ctx, incarnation); errHeartbeat != nil {
+	if errHeartbeat := c.coordination.HeartbeatHomeIncarnation(ctx, incarnation); errHeartbeat != nil {
 		return c.retireFailedInitialization(ctx, incarnation, errHeartbeat)
 	}
 	if errRecovery := c.runStartupRecovery(ctx, incarnation); errRecovery != nil {
@@ -227,7 +235,7 @@ func (c *Coordinator) RetireHomeIncarnation(ctx context.Context) error {
 	if !initialized {
 		return nil
 	}
-	return c.repo.RetireHomeIncarnation(ctx, incarnation)
+	return c.coordination.RetireHomeIncarnation(ctx, incarnation)
 }
 
 // Start starts subsequent coordinator heartbeats after initialization.
@@ -247,15 +255,28 @@ func (c *Coordinator) Start(ctx context.Context) error {
 
 	cleanupCtx, cancelCleanup := context.WithCancel(ctx)
 	defer cancelCleanup()
-	if sqlDB, errDB := c.repo.db.DB(); errDB != nil {
-		log.Warn("cluster database pool observation unavailable")
-	} else {
+	observed := []struct {
+		db      *gorm.DB
+		backend string
+	}{{c.repo.db, c.repo.db.Dialector.Name()}}
+	if c.coordination != c.repo && c.coordination != nil && c.coordination.db != nil {
+		observed = append(observed, struct {
+			db      *gorm.DB
+			backend string
+		}{c.coordination.db, c.coordination.db.Dialector.Name() + "/coordination"})
+	}
+	for _, pool := range observed {
+		sqlDB, errDB := pool.db.DB()
+		if errDB != nil {
+			log.Warn("cluster database pool observation unavailable")
+			continue
+		}
 		poolTicker := time.NewTicker(time.Minute)
 		poolDone := make(chan struct{})
 		go func() {
 			defer close(poolDone)
-			stats, _ := transactionDiagnostics(c.repo.db.Logger)
-			observeDatabasePool(cleanupCtx, sqlDB, c.repo.db.Dialector.Name(), poolTicker.C, stats)
+			stats, _ := transactionDiagnostics(pool.db.Logger)
+			observeDatabasePool(cleanupCtx, sqlDB, pool.backend, poolTicker.C, stats)
 		}()
 		defer func() {
 			cancelCleanup()
@@ -428,7 +449,7 @@ func (c *Coordinator) UpdateClientCount(ctx context.Context, clientCount int) er
 	if !initialized {
 		return fmt.Errorf("cluster coordinator is not initialized")
 	}
-	db, errDB := c.repo.database()
+	db, errDB := c.coordination.database()
 	if errDB != nil {
 		return errDB
 	}
@@ -464,7 +485,7 @@ func (c *Coordinator) CurrentMaster(ctx context.Context) (*ClusterNodeRecord, er
 	if c == nil {
 		return nil, fmt.Errorf("cluster coordinator is nil")
 	}
-	master, _, errMaster := c.repo.CurrentMasterLease(ctx, c.heartbeatTimeout)
+	master, _, errMaster := c.coordination.CurrentMasterLease(ctx, c.heartbeatTimeout)
 	return master, errMaster
 }
 
@@ -535,7 +556,7 @@ func (c *Coordinator) heartbeatAndElect(ctx context.Context, home HomeIncarnatio
 }
 
 func (c *Coordinator) publishHeartbeat(ctx context.Context, home HomeIncarnationID) error {
-	return c.repo.heartbeatHomeIncarnation(ctx, home, &ClusterNodeRecord{
+	return c.coordination.heartbeatHomeIncarnation(ctx, home, &ClusterNodeRecord{
 		SecretHash: nodeSecretHash(c.node.Secret), ClientCount: node.GlobalRegistry().TotalCount(),
 	})
 }
@@ -555,7 +576,7 @@ func (c *Coordinator) elect(ctx context.Context, request electionRequest) error 
 		return nil
 	}
 	home := request.home
-	db, errDB := c.repo.database()
+	db, errDB := c.coordination.database()
 	if errDB != nil {
 		return errDB
 	}
