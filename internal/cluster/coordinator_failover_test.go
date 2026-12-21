@@ -310,7 +310,8 @@ func TestPostgresCoordinatorKeepsHeartbeatDuringElectionContention(t *testing.T)
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	holder := beginTimestampLockHolder(t, ctx, repo)
-	if _, _, errLock := lockMasterGate(holder); errLock != nil {
+	// Simulate a legacy holder without the shorter gate idle limit.
+	if errLock := holder.Exec("SELECT id FROM cluster_master_gate WHERE id = 1 FOR NO KEY UPDATE").Error; errLock != nil {
 		t.Fatal(errLock)
 	}
 	holderPID := make(chan postgresBackendPIDResult, 1)

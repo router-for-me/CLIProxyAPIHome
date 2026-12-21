@@ -62,6 +62,8 @@ type Coordinator struct {
 	masterKnown         bool
 	masterLease         uint64
 	masterDeadline      time.Time
+	masterTerm          int64
+	masterLeaseUntil    time.Time
 	electionEpoch       uint64
 	masterTimer         *time.Timer
 	lastElectionSuccess time.Time
@@ -430,11 +432,17 @@ func (c *Coordinator) UpdateClientCount(ctx context.Context, clientCount int) er
 	if errDB != nil {
 		return errDB
 	}
-	if errUpdate := runLifecycleTransaction(ctx, db, "home_client_count", func(tx *gorm.DB) error {
-		return tx.Model(&ClusterNodeRecord{}).
-			Where("ip = ? AND port = ? AND started_at = ?", home.IP, home.Port, home.StartedAt).
-			Update("client_count", clientCount).Error
-	}); errUpdate != nil {
+	var errUpdate error
+	if pool := postgresHomeWritePool(db); pool != nil {
+		errUpdate = writeHomeNodePostgres(ctx, db, pool, home, clientCount, nil)
+	} else {
+		errUpdate = runLifecycleTransaction(ctx, db, "home_client_count", func(tx *gorm.DB) error {
+			return tx.Model(&ClusterNodeRecord{}).
+				Where("ip = ? AND port = ? AND started_at = ?", home.IP, home.Port, home.StartedAt).
+				Update("client_count", clientCount).Error
+		})
+	}
+	if errUpdate != nil {
 		return errUpdate
 	}
 	c.requestCPANodeSnapshotRefresh()
@@ -463,29 +471,39 @@ func (c *Coordinator) CurrentMaster(ctx context.Context) (*ClusterNodeRecord, er
 // CurrentMasterLease reads the gate, node and process in one snapshot. A stale
 // flag, conflicting flags, or a replacement at the same address cannot lead.
 func (r *Repository) CurrentMasterLease(ctx context.Context, timeout time.Duration) (*ClusterNodeRecord, time.Time, error) {
+	master, err := r.currentMasterSnapshot(ctx, timeout)
+	if err != nil || master == nil {
+		return nil, time.Time{}, err
+	}
+	return &master.ClusterNodeRecord, master.LeaseUntil, nil
+}
+
+type masterLeaseSnapshot struct {
+	ClusterNodeRecord
+	ClusterMasterGateRecord
+	ProcessSeenAt *time.Time
+}
+
+func (r *Repository) currentMasterSnapshot(ctx context.Context, timeout time.Duration) (*masterLeaseSnapshot, error) {
 	db, errDB := r.database()
 	if errDB != nil {
-		return nil, time.Time{}, errDB
+		return nil, errDB
 	}
 	started := time.Now()
 	now, errNow := DatabaseNow(ctx, db)
 	if errNow != nil {
-		return nil, time.Time{}, errNow
+		return nil, errNow
 	}
-	var records []struct {
-		ClusterNodeRecord
-		ClusterMasterGateRecord
-		ProcessSeenAt *time.Time
-	}
+	var records []masterLeaseSnapshot
 	errFind := liveHomeQuery(db.WithContext(contextOrBackground(ctx)), now.Add(-timeout)).
 		Select("node.*, gate.term, gate.master_key, gate.lease_until, process.last_seen_at AS process_seen_at").
 		Joins("JOIN cluster_master_gate AS gate ON gate.id = ?", 1).
 		Where("node.is_master = ?", true).Limit(2).Scan(&records).Error
 	if errFind != nil {
-		return nil, time.Time{}, errFind
+		return nil, errFind
 	}
 	if len(records) != 1 || records[0].ProcessSeenAt == nil {
-		return nil, time.Time{}, nil
+		return nil, nil
 	}
 	master := records[0]
 	// Include the clock query and snapshot read without another round trip.
@@ -493,9 +511,9 @@ func (r *Repository) CurrentMasterLease(ctx context.Context, timeout time.Durati
 	cutoff := now.Add(-timeout)
 	if !master.validFor(rebalanceHomeKey(master.incarnation()), now) ||
 		!master.LastSeenAt.After(cutoff) || !master.ProcessSeenAt.After(cutoff) {
-		return nil, time.Time{}, nil
+		return nil, nil
 	}
-	return &master.ClusterNodeRecord, master.LeaseUntil, nil
+	return &master, nil
 }
 
 func (node ClusterNodeRecord) incarnation() HomeIncarnationID {
@@ -529,7 +547,11 @@ func (c *Coordinator) currentElectionEpoch() uint64 {
 }
 
 func (c *Coordinator) elect(ctx context.Context, request electionRequest) error {
-	if request.epoch != c.currentElectionEpoch() {
+	c.mu.RLock()
+	epoch, generation := c.electionEpoch, c.masterLease
+	previousTerm, previousUntil := c.masterTerm, c.masterLeaseUntil
+	c.mu.RUnlock()
+	if request.epoch != epoch {
 		return nil
 	}
 	home := request.home
@@ -537,7 +559,9 @@ func (c *Coordinator) elect(ctx context.Context, request electionRequest) error 
 	if errDB != nil {
 		return errDB
 	}
-	var localDeadline time.Time
+	var localDeadline, leaseUntil time.Time
+	var term int64
+	var renewing bool
 	trace := gateTransactionTrace{Interface: db.Logger, operation: "election", startedAt: time.Now()}
 	errTransaction := trace.transaction(ctx, db, func(tx *gorm.DB) error {
 		// Only pin our own identity. Locking every candidate would let a
@@ -595,12 +619,17 @@ func (c *Coordinator) elect(ctx context.Context, request electionRequest) error 
 			}
 		}
 		updates := make(map[string]any)
+		term = gate.Term
 		if !gate.validFor(masterKey, now) {
-			updates["term"] = gate.Term + 1
+			term++
+			updates["term"] = term
 			updates["master_key"] = masterKey
 			updates["last_balance_at"] = time.Time{}
+		} else {
+			// Only a verified renewal of our last committed lease may survive a timeout.
+			renewing = self.IsMaster && term == previousTerm && gate.LeaseUntil.Equal(previousUntil)
 		}
-		leaseUntil := self.LastSeenAt.Add(c.heartbeatTimeout)
+		leaseUntil = self.LastSeenAt.Add(c.heartbeatTimeout)
 		// The sampled clock can lag by one database timestamp tick.
 		localDeadline = leaseStart.Add(leaseUntil.Sub(now) - databaseTimestampStep(tx))
 		if !gate.LeaseUntil.Equal(leaseUntil) {
@@ -618,20 +647,41 @@ func (c *Coordinator) elect(ctx context.Context, request electionRequest) error 
 	})
 	trace.logResult(errTransaction)
 	if errTransaction != nil {
-		c.setMaster(false)
-		if ctx.Err() == nil && retryableCoordinatorError(errTransaction) {
-			c.mu.Lock()
-			c.electionFailures++
-			failures, lastSuccess := c.electionFailures, c.lastElectionSuccess
+		if ctx.Err() != nil || !retryableCoordinatorError(errTransaction) {
+			c.setMaster(false)
+			return errTransaction
+		}
+		// A lost COMMIT response is not evidence of a rollback. Never rely on
+		// authority proposed by this transaction or on an old local timer alone.
+		check := "not_attempted"
+		if renewing && trace.rollbackRequested && renewalTimeoutOnly(errTransaction) {
+			check = c.confirmMasterLease(ctx, home, previousTerm, previousUntil, trace.startedAt)
+		}
+		c.mu.Lock()
+		if request.epoch != c.electionEpoch || generation != c.masterLease {
 			c.mu.Unlock()
-			lastSuccessAt := "never"
-			if !lastSuccess.IsZero() {
-				lastSuccessAt = lastSuccess.Format(time.RFC3339Nano)
-			}
-			log.Warnf("cluster election unavailable, retrying after the next heartbeat | consecutive_failures=%d last_success_at=%s", failures, lastSuccessAt)
 			return nil
 		}
-		return errTransaction
+		remaining := time.Until(c.masterDeadline)
+		retain := check == "confirmed" && c.isMaster && remaining > 0 && ctx.Err() == nil
+		var changed bool
+		if !retain {
+			c.electionEpoch++
+			changed, _ = c.updateMasterLocked(time.Time{})
+			remaining = 0
+		}
+		c.electionFailures++
+		failures, lastSuccess := c.electionFailures, c.lastElectionSuccess
+		c.mu.Unlock()
+		if changed {
+			c.notifyMasterChanged(false)
+		}
+		lastSuccessAt := "never"
+		if !lastSuccess.IsZero() {
+			lastSuccessAt = lastSuccess.Format(time.RFC3339Nano)
+		}
+		log.Warnf("cluster election unavailable, retrying after the next heartbeat | consecutive_failures=%d last_success_at=%s lease_check=%s lease_retained=%t lease_remaining_ms=%.3f", failures, lastSuccessAt, check, retain, milliseconds(remaining))
+		return ctx.Err()
 	}
 	c.mu.Lock()
 	if request.epoch != c.electionEpoch || ctx.Err() != nil {
@@ -641,11 +691,54 @@ func (c *Coordinator) elect(ctx context.Context, request electionRequest) error 
 	c.electionFailures = 0
 	c.lastElectionSuccess = time.Now().UTC()
 	changed, master := c.updateMasterLocked(localDeadline)
+	if master {
+		c.masterTerm, c.masterLeaseUntil = term, leaseUntil
+	}
 	c.mu.Unlock()
 	if changed {
 		c.notifyMasterChanged(master)
 	}
 	return nil
+}
+
+// The work budget can expire alongside an unrelated error. IsLifecycleTimeout
+// alone would accept a joined error if just one branch timed out.
+func renewalTimeoutOnly(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			if !renewalTimeoutOnly(cause) {
+				return false
+			}
+		}
+		return IsLifecycleTimeout(err)
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return renewalTimeoutOnly(cause)
+	}
+	return IsLifecycleTimeout(err)
+}
+
+// Re-read only on a failed renewal, outside the failed transaction. An
+// unavailable database, a different incarnation or any lease change fails closed.
+func (c *Coordinator) confirmMasterLease(ctx context.Context, home HomeIncarnationID, term int64, until, started time.Time) string {
+	c.mu.RLock()
+	deadline := c.masterDeadline
+	active := c.isMaster && c.initialized && c.homeIncarnation == home && time.Now().Before(deadline)
+	c.mu.RUnlock()
+	budget := min(time.Until(deadline), masterGateWorkBudget, lifecycleTransactionBudget-time.Since(started))
+	if !active || budget <= 0 {
+		return "not_attempted"
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	master, err := c.repo.currentMasterSnapshot(checkCtx, c.heartbeatTimeout)
+	if err != nil || checkCtx.Err() != nil {
+		return "unavailable"
+	}
+	if master == nil || !master.matches(home) || master.Term != term || !master.LeaseUntil.Equal(until) {
+		return "mismatch"
+	}
+	return "confirmed"
 }
 
 func (c *Coordinator) heartbeatHomeIncarnation(ctx context.Context) (HomeIncarnationID, error) {
@@ -698,6 +791,7 @@ func (c *Coordinator) setMaster(next bool) {
 func (c *Coordinator) updateMasterLocked(deadline time.Time) (bool, bool) {
 	next := time.Now().Before(deadline)
 	c.masterDeadline = deadline
+	c.masterTerm, c.masterLeaseUntil = 0, time.Time{}
 	changed := !c.masterKnown || c.isMaster != next
 	c.isMaster = next
 	c.masterKnown = true

@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -22,30 +23,76 @@ func (gate ClusterMasterGateRecord) validFor(key string, now time.Time) bool {
 	return gate.Term > 0 && now.Before(gate.LeaseUntil) && key != "" && key == gate.MasterKey
 }
 
+// Keep the gate holder's next statement and idle gaps shorter than a peer's
+// lock wait. The work budget covers successive round trips, not acquisition.
+const (
+	masterGateStatementBudget = 300 * time.Millisecond
+	masterGateIdleBudget      = 400 * time.Millisecond
+	masterGateWorkBudget      = 500 * time.Millisecond
+)
+
+// A locking subquery ensures that the clock and transaction-local limits are
+// evaluated after the lock wait. The outer row also guards first-row recovery.
+// Keep the subsequent eligibility query separate: it needs a fresh snapshot.
+const postgresMasterGateSQL = `WITH locked AS (
+	SELECT * FROM cluster_master_gate WHERE id = 1 FOR NO KEY UPDATE
+)
+SELECT locked.*, clock_timestamp() AS sampled_at,
+	set_config('idle_in_transaction_session_timeout', LEAST(NULLIF(EXTRACT(EPOCH FROM
+		current_setting('idle_in_transaction_session_timeout')::interval) * 1000, 0), ?)::bigint::text, true) AS idle_limit,
+	set_config('statement_timeout', LEAST(NULLIF(EXTRACT(EPOCH FROM
+		current_setting('statement_timeout')::interval) * 1000, 0), ?)::bigint::text, true) AS statement_limit
+FROM (VALUES (1)) AS anchor(n) LEFT JOIN locked ON true`
+
+type lockedMasterGate struct {
+	ClusterMasterGateRecord
+	SampledAt time.Time
+}
+
 // lockMasterGate excludes election writers only for election itself or the final
 // rebalance fence. NO KEY UPDATE remains compatible with the legacy guard below.
 func lockMasterGate(tx *gorm.DB) (ClusterMasterGateRecord, time.Time, error) {
 	startedAt := time.Now()
-	gate := ClusterMasterGateRecord{ID: 1}
-	errLock := tx.Clauses(clause.Locking{Strength: "NO KEY UPDATE"}).First(&gate, "id = ?", 1).Error
-	if errors.Is(errLock, gorm.ErrRecordNotFound) {
-		if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&gate).Error; errCreate != nil {
-			return gate, time.Time{}, errCreate
+	postgres := tx.Dialector.Name() == "postgres"
+	var row lockedMasterGate
+	lock := func() error {
+		if !postgres {
+			return tx.Clauses(clause.Locking{Strength: "NO KEY UPDATE"}).First(&row.ClusterMasterGateRecord, "id = ?", 1).Error
 		}
-		errLock = tx.Clauses(clause.Locking{Strength: "NO KEY UPDATE"}).First(&gate, "id = ?", 1).Error
+		query := tx.Table("cluster_master_gate").Raw(postgresMasterGateSQL,
+			masterGateIdleBudget.Milliseconds(), masterGateStatementBudget.Milliseconds())
+		if errQuery := query.Take(&row).Error; errQuery != nil {
+			return errQuery
+		}
+		if row.ID == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	}
+	errLock := lock()
+	if errors.Is(errLock, gorm.ErrRecordNotFound) {
+		errLock = tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ClusterMasterGateRecord{ID: 1}).Error
+		if errLock == nil {
+			errLock = lock()
+		}
 	}
 	if trace, ok := tx.Logger.(*gateTransactionTrace); ok {
-		trace.gateWait = time.Since(startedAt)
-		if errLock == nil {
+		trace.gateWait += time.Since(startedAt)
+		if errLock == nil && trace.lockedAt.IsZero() {
 			trace.lockedAt = time.Now()
+			if postgres {
+				tx.Statement.Context, trace.gateWorkCancel = context.WithDeadline(tx.Statement.Context, trace.lockedAt.Add(masterGateWorkBudget))
+			}
 		}
 	}
 	if errLock != nil {
-		return gate, time.Time{}, errLock
+		return row.ClusterMasterGateRecord, time.Time{}, errLock
 	}
-	// Never use transaction-start time for a lease decision after waiting for a lock.
+	if postgres {
+		return row.ClusterMasterGateRecord, row.SampledAt.UTC(), nil
+	}
 	now, errNow := DatabaseNow(tx.Statement.Context, tx)
-	return gate, now, errNow
+	return row.ClusterMasterGateRecord, now, errNow
 }
 
 // lockRebalanceGate protects both new and old Home writers during rolling

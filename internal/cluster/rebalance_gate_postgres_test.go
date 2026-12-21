@@ -123,8 +123,7 @@ func TestPostgresRebalanceFinalFenceRejectsConcurrentElection(t *testing.T) {
 			}
 			if errRegister := f.repo.db.Callback().Query().Before("gorm:query").Register("test:pause-final-fence", func(tx *gorm.DB) {
 				trace, ok := tx.Logger.(*gateTransactionTrace)
-				locking, locked := tx.Statement.Clauses["FOR"].Expression.(clause.Locking)
-				if ok && trace.operation == operation && tx.Statement.Table == "cluster_master_gate" && locked && locking.Strength == "NO KEY UPDATE" {
+				if ok && trace.operation == operation && isMasterGateLockQuery(tx) {
 					close(ready)
 					select {
 					case <-resume:
