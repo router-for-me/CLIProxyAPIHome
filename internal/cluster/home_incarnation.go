@@ -129,6 +129,11 @@ func (r *Repository) heartbeatHomeIncarnation(ctx context.Context, id HomeIncarn
 	if errDB != nil {
 		return errDB
 	}
+	if node != nil {
+		if pool := postgresHomeWritePool(db); pool != nil {
+			return writeHomeNodePostgres(ctx, db, pool, id, node.ClientCount, &node.SecretHash)
+		}
+	}
 	return runLifecycleTransaction(ctx, db, "home_heartbeat", func(tx *gorm.DB) error {
 		// Acquire the liveness writer lock before evaluating database time. It remains compatible
 		// with lifecycle KEY SHARE readers, but serializes heartbeats and state transitions.

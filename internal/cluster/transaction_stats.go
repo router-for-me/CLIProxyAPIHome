@@ -35,13 +35,14 @@ type transactionStats struct {
 // Unlike a skipped stage (zero), this stage could not be measured.
 const stageUnavailable time.Duration = -1
 
+const batchHeartbeatTimingSources = " lock_wait_source=postgres lock_held_source=postgres_until_statement_end"
 const heartbeatTimingSources = " lock_wait_source=postgres lock_held_source=postgres_plus_completion"
 
 // The same stage list drives individual logs and both summary windows.
 var transactionStages = [...]string{
 	"connection_acquire", "begin", "gate_acquire", "gate_held",
 	"rebalance_acquire", "rebalance_held", "membership_lock_wait", "membership_lock_held",
-	"home_lock_wait", "home_lock_held", "heartbeat_sql", "heartbeat_db", "commit", "rollback",
+	"home_lock_wait", "home_lock_held", "heartbeat_sql", "heartbeat_db", "batch", "commit", "rollback",
 }
 
 type transactionSample struct {
@@ -49,6 +50,7 @@ type transactionSample struct {
 	failed, timedOut    bool
 	sqlCount, planCount int
 	source              string
+	implicitBatch       bool
 	stages              [len(transactionStages)]time.Duration
 }
 
@@ -57,6 +59,7 @@ type transactionSummary struct {
 	total, maximum          time.Duration
 	samples                 []time.Duration
 	sqlCount, planCount     int64
+	batches, batchSQL       int64
 	sources                 map[string]int64
 	stages                  [len(transactionStages)]struct {
 		count, unavailable int64
@@ -104,6 +107,10 @@ func (v *transactionSummary) add(sample transactionSample) {
 	if sample.timedOut {
 		v.timeouts++
 	}
+	if sample.implicitBatch {
+		v.batches++
+		v.batchSQL += int64(sample.sqlCount)
+	}
 	v.sqlCount += int64(sample.sqlCount)
 	v.planCount += int64(sample.planCount)
 	if sample.source != "" {
@@ -144,10 +151,19 @@ func (v *transactionSummary) fields() string {
 	for _, source := range slices.Sorted(maps.Keys(v.sources)) {
 		fmt.Fprintf(&fields, " connection_source_%s=%d", source, v.sources[source])
 	}
+	if v.batches > 0 {
+		if v.batches == v.count {
+			fields.WriteString(" transaction_mode=implicit_batch")
+		}
+		fmt.Fprintf(&fields, " implicit_batch_count=%d batch_sql_count=%d", v.batches, v.batchSQL)
+	}
 	for i, stage := range v.stages {
 		name := transactionStages[i]
 		if stage.unavailable > 0 {
 			fmt.Fprintf(&fields, " %s_unavailable=%d", name, stage.unavailable)
+		}
+		if name == "heartbeat_db" && v.batches == v.count && (stage.unavailable > 0 || stage.count > 0) {
+			fields.WriteString(batchHeartbeatTimingSources)
 		}
 		if stage.count == 0 {
 			continue

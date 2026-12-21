@@ -105,7 +105,7 @@ func Open(ctx context.Context, cfg PGSQLConfig) (*gorm.DB, error) {
 		}
 		return nil, errDelivery
 	}
-	return db.Set(usageDeliveryStoreKey, &postgresUsageDeliveryStore{
+	return db.Set(homeWritePoolKey, sqlDB).Set(usageDeliveryStoreKey, &postgresUsageDeliveryStore{
 		db: deliveryDB, admission: make(chan struct{}, deliveryLimit),
 	}).Session(&gorm.Session{}), nil
 }

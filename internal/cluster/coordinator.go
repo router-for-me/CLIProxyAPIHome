@@ -432,11 +432,17 @@ func (c *Coordinator) UpdateClientCount(ctx context.Context, clientCount int) er
 	if errDB != nil {
 		return errDB
 	}
-	if errUpdate := runLifecycleTransaction(ctx, db, "home_client_count", func(tx *gorm.DB) error {
-		return tx.Model(&ClusterNodeRecord{}).
-			Where("ip = ? AND port = ? AND started_at = ?", home.IP, home.Port, home.StartedAt).
-			Update("client_count", clientCount).Error
-	}); errUpdate != nil {
+	var errUpdate error
+	if pool := postgresHomeWritePool(db); pool != nil {
+		errUpdate = writeHomeNodePostgres(ctx, db, pool, home, clientCount, nil)
+	} else {
+		errUpdate = runLifecycleTransaction(ctx, db, "home_client_count", func(tx *gorm.DB) error {
+			return tx.Model(&ClusterNodeRecord{}).
+				Where("ip = ? AND port = ? AND started_at = ?", home.IP, home.Port, home.StartedAt).
+				Update("client_count", clientCount).Error
+		})
+	}
+	if errUpdate != nil {
 		return errUpdate
 	}
 	c.requestCPANodeSnapshotRefresh()

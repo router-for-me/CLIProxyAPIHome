@@ -36,6 +36,7 @@ type gateTransactionTrace struct {
 	homeLock          transactionLockTiming
 	heartbeatSQL      time.Duration
 	heartbeatDB       time.Duration
+	batchDuration     time.Duration
 	commitDuration    time.Duration
 	rollbackDuration  time.Duration
 	rollbackRequested bool
@@ -43,12 +44,16 @@ type gateTransactionTrace struct {
 
 type transactionLockTiming struct {
 	wait       time.Duration
+	serverHeld time.Duration
 	acquiredAt time.Time
 }
 
 func (l transactionLockTiming) held(end time.Time) time.Duration {
 	if l.wait == stageUnavailable {
 		return stageUnavailable
+	}
+	if l.serverHeld != 0 {
+		return l.serverHeld
 	}
 	return lockHeldDuration(l.acquiredAt, end)
 }
@@ -266,13 +271,13 @@ func (t *gateTransactionTrace) logResult(err error) {
 	}
 	sample := transactionSample{
 		elapsed: total, failed: err != nil, timedOut: timedOut,
-		sqlCount: t.sqlCount, planCount: t.planCount, source: t.connectionSource,
+		sqlCount: t.sqlCount, planCount: t.planCount, source: t.connectionSource, implicitBatch: t.batchDuration != 0,
 		stages: [len(transactionStages)]time.Duration{
 			t.connectionAcquire, t.beginDuration, t.gateWait, lockHeldDuration(t.lockedAt, finishedAt),
 			t.rebalanceWait, lockHeldDuration(t.rebalanceLockedAt, finishedAt),
 			t.membershipLock.wait, t.membershipLock.held(finishedAt),
 			t.homeLock.wait, t.homeLock.held(finishedAt),
-			t.heartbeatSQL, t.heartbeatDB, t.commitDuration, t.rollbackDuration,
+			t.heartbeatSQL, t.heartbeatDB, t.batchDuration, t.commitDuration, t.rollbackDuration,
 		},
 	}
 	if debug {
@@ -289,7 +294,12 @@ func (t *gateTransactionTrace) logResult(err error) {
 		fmt.Fprintf(&fields, " reason=%s", reason)
 	}
 	fmt.Fprintf(&fields, " total_ms=%.3f sql_count=%d plan_count=%d connection_source=%s", milliseconds(total), t.sqlCount, t.planCount, t.connectionSource)
-	if t.heartbeatSQL > 0 {
+	if sample.implicitBatch {
+		fmt.Fprintf(&fields, " transaction_mode=implicit_batch batch_sql_count=%d", t.sqlCount)
+		if t.operation == "home_heartbeat" {
+			fields.WriteString(batchHeartbeatTimingSources)
+		}
+	} else if t.heartbeatSQL > 0 {
 		fields.WriteString(heartbeatTimingSources)
 	}
 	for i, duration := range sample.stages {
@@ -297,7 +307,7 @@ func (t *gateTransactionTrace) logResult(err error) {
 			fmt.Fprintf(&fields, " %s_ms=unavailable", transactionStages[i])
 			continue
 		}
-		if t.heartbeatSQL == 0 && strings.HasPrefix(transactionStages[i], "heartbeat_") {
+		if duration == 0 && (transactionStages[i] == "batch" || strings.HasPrefix(transactionStages[i], "heartbeat_")) {
 			continue
 		}
 		fmt.Fprintf(&fields, " %s_ms=%.3f", transactionStages[i], milliseconds(duration))
