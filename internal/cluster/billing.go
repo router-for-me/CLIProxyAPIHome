@@ -561,6 +561,7 @@ func (r *Repository) ListBillingCharges(ctx context.Context, query BillingCharge
 	if errDB != nil {
 		return BillingChargeResult{}, errDB
 	}
+	db = ReadDB(db)
 	query.Limit, query.Offset = normalizeBillingPagination(query.Limit, query.Offset)
 
 	scope := billingChargeQueryScope(db.WithContext(contextOrBackground(ctx)).Model(&BillingChargeRecord{}), query)
@@ -619,6 +620,7 @@ func (r *Repository) BillingOverview(ctx context.Context, query BillingOverviewQ
 	if errDB != nil {
 		return BillingOverview{}, errDB
 	}
+	db = ReadDB(db)
 	ctx = contextOrBackground(ctx)
 
 	chargeQuery := billingChargeQueryFromOverview(query)
