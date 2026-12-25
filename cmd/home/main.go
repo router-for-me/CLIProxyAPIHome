@@ -197,14 +197,9 @@ func run() int {
 		log.Errorf("failed to open database: %v", errClusterOpen)
 		return 1
 	}
-	sqlDB, errSQLDB := clusterDB.DB()
-	if errSQLDB != nil {
-		log.Errorf("failed to get sql db: %v", errSQLDB)
-		return 1
-	}
 	defer func() {
-		if errCloseSQL := sqlDB.Close(); errCloseSQL != nil {
-			log.Warnf("failed to close sql db: %v", errCloseSQL)
+		if errCloseDB := cluster.CloseDB(clusterDB); errCloseDB != nil {
+			log.Warnf("failed to close database: %v", errCloseDB)
 		}
 	}()
 	if databaseSnapshot != nil {
