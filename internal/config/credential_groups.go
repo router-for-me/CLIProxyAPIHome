@@ -3,15 +3,16 @@ package config
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"sort"
 
+	"github.com/MoeForge/moego/json"
+	cpaconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"gopkg.in/yaml.v3"
 )
 
-// credentialGroupScopes follows expandV8Groups order before sanitization. A source
+// credentialGroupScopes follows SDK expansion order before sanitization. A source
 // never contains a sibling key or a saved copy of an API key.
 func credentialGroupScopes(families map[string]any) (map[string][]map[string]any, error) {
 	if len(families) == 0 {
@@ -19,7 +20,7 @@ func credentialGroupScopes(families map[string]any) (map[string][]map[string]any
 	}
 	result := make(map[string][]map[string]any)
 	for _, family := range v8KeyFamilies {
-		groups, ok := families[family.current].([]any)
+		groups, ok := families[family.Name].([]any)
 		if !ok {
 			continue
 		}
@@ -27,7 +28,7 @@ func credentialGroupScopes(families map[string]any) (map[string][]map[string]any
 		for _, raw := range groups {
 			group, okGroup := raw.(map[string]any)
 			if !okGroup {
-				return nil, fmt.Errorf("invalid %s credential group", family.current)
+				return nil, fmt.Errorf("invalid %s credential group", family.Name)
 			}
 			defaults := maps.Clone(group)
 			delete(defaults, "keys")
@@ -39,8 +40,8 @@ func credentialGroupScopes(families map[string]any) (map[string][]map[string]any
 			occurrences[string(signature)]++
 			// Separate identical submitted groups without tying identity to unrelated group ordering.
 			scope := map[string]any{"source": fmt.Sprintf("%x", sha256.Sum256(signature)), "partition": float64(occurrence)}
-			if family.current == "openai-compatibility" {
-				result[family.old] = append(result[family.old], scope)
+			if family.Name == "openai-compatibility" {
+				result[family.Legacy] = append(result[family.Legacy], scope)
 				continue
 			}
 			scope["group"] = defaults
@@ -52,12 +53,12 @@ func credentialGroupScopes(families map[string]any) (map[string][]map[string]any
 				for name, value := range key {
 					if name == "connection-pool" {
 						member[name] = value
-					} else if sharedKeyFields[name] {
+					} else if cpaconfig.IsAllowedV8GroupField(family.Name, name) {
 						fields[name] = value != nil
 					}
 				}
 				member["fields"] = fields
-				result[family.old] = append(result[family.old], member)
+				result[family.Legacy] = append(result[family.Legacy], member)
 			}
 		}
 	}
@@ -81,8 +82,8 @@ func SetV8CredentialGroups(root, groups map[string]any) {
 	}
 	root["api-keys"] = groups
 	for _, family := range v8KeyFamilies {
-		if _, ok := groups[family.current]; ok {
-			delete(root, family.old)
+		if _, ok := groups[family.Name]; ok {
+			delete(root, family.Legacy)
 		}
 	}
 }
@@ -95,7 +96,7 @@ func RestoreV8CredentialGroups(root map[string]any, scopes map[string]map[string
 	}
 	families := make(map[string]any)
 	for _, family := range v8KeyFamilies {
-		entries, exists := root[family.old]
+		entries, exists := root[family.Legacy]
 		if !exists {
 			continue
 		}
@@ -104,22 +105,22 @@ func RestoreV8CredentialGroups(root map[string]any, scopes map[string]map[string
 			return errEncode
 		}
 		var rows []map[string]any
-		if errDecode := groupLegacyKeys(&flat, family.current).Decode(&rows); errDecode != nil {
+		if errDecode := cpaconfig.GroupLegacyKeys(&flat, family.Name).Decode(&rows); errDecode != nil {
 			return errDecode
 		}
-		restored, changed, errRestore := restoreCredentialFamily(rows, scopes, family.current == "openai-compatibility")
+		restored, changed, errRestore := restoreCredentialFamily(rows, scopes, family.Name)
 		if errRestore != nil {
 			return errRestore
 		}
 		if changed {
-			families[family.current] = restored
+			families[family.Name] = restored
 		}
 	}
 	SetV8CredentialGroups(root, families)
 	return nil
 }
 
-func restoreCredentialFamily(rows []map[string]any, scopes map[string]map[string]any, compatibility bool) ([]map[string]any, bool, error) {
+func restoreCredentialFamily(rows []map[string]any, scopes map[string]map[string]any, provider string) ([]map[string]any, bool, error) {
 	var groups []map[string]any
 	type groupID struct {
 		source    string
@@ -146,12 +147,12 @@ func restoreCredentialFamily(rows []map[string]any, scopes map[string]map[string
 			}
 			group := maps.Clone(row)
 			delete(group, "keys")
-			if !compatibility {
+			if provider != "openai-compatibility" {
 				defaults, ok := scope["group"].(map[string]any)
 				if !ok {
 					return nil, false, fmt.Errorf("missing V8 group for credential %q", id)
 				}
-				group, key = restoreNativeGroup(group, key, defaults, scope)
+				group, key = restoreNativeGroup(provider, group, key, defaults, scope)
 			}
 			signature, errMarshal := json.Marshal(group)
 			if errMarshal != nil {
@@ -191,10 +192,22 @@ func restoreCredentialFamily(rows []map[string]any, scopes map[string]map[string
 	return groups, changed, nil
 }
 
-func restoreNativeGroup(live, key, defaults, scope map[string]any) (map[string]any, map[string]any) {
+func restoreNativeGroup(provider string, live, key, defaults, scope map[string]any) (map[string]any, map[string]any) {
 	group := maps.Clone(defaults)
 	fields, _ := scope["fields"].(map[string]any)
-	for name := range sharedKeyFields {
+	names := make(map[string]any, len(live)+len(defaults)+len(fields))
+	maps.Copy(names, defaults)
+	maps.Copy(names, live)
+	maps.Copy(names, fields)
+	for name := range names {
+		if !cpaconfig.IsAllowedV8GroupField(provider, name) {
+			// Older Home rows may have promoted a key-only option. The live
+			// key already carries its effective value after SDK regrouping.
+			if name != "name" && name != "base-url" {
+				delete(group, name)
+			}
+			continue
+		}
 		if name == "connection-pool" {
 			continue
 		}

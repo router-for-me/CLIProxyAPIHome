@@ -45,6 +45,12 @@ type gateTraceConn struct {
 func (c *gateTraceConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("unexpected prepare")
 }
+func (c *gateTraceConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if query != lifecycleTimeoutSQL {
+		return nil, errors.New("unexpected statement")
+	}
+	return driver.RowsAffected(0), nil
+}
 func (c *gateTraceConn) Close() error { c.owner.closes++; return nil }
 func (c *gateTraceConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
@@ -138,6 +144,10 @@ func TestGateTransactionStartupTimingAndOutcomes(t *testing.T) {
 			}
 			if bodyCalls > 0 && trace.beginDuration != measuredBegin {
 				t.Fatal("BEGIN timing included body or commit")
+			}
+			if trace.commitDuration != time.Duration(connector.commits)*time.Millisecond ||
+				trace.rollbackDuration != time.Duration(connector.rollbacks)*time.Millisecond && scenario != "panic" {
+				t.Fatalf("wrong completion timing: commit=%v rollback=%v", trace.commitDuration, trace.rollbackDuration)
 			}
 			switch scenario {
 			case "success":
@@ -271,7 +281,7 @@ func TestGateTransactionKeepsPinnedAndNestedConnections(t *testing.T) {
 				}
 				return failure
 			})
-			if !errors.Is(errNested, failure) || nested.connectionSource != "transaction" || nested.connectionAcquire != 0 || nested.beginDuration != 0 {
+			if !errors.Is(errNested, failure) || nested.connectionSource != "transaction" || nested.connectionAcquire != 0 || nested.beginDuration != 0 || nested.commitDuration != 0 || nested.rollbackDuration != 0 {
 				t.Fatalf("nested savepoint/acquisition behavior changed: %v %+v", errNested, nested)
 			}
 			return nil

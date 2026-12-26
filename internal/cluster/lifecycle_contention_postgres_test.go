@@ -272,9 +272,9 @@ func TestPostgresLifecycleTransitionsWaitForAdmission(t *testing.T) {
 						if errNow != nil {
 							return errNow
 						}
-						return resolveQuiescenceHomeRowTx(transitionCtx, tx, CPANodeQuiescenceRecord{
+						return resolveQuiescenceHomeEligibilityTx(transitionCtx, tx, []CPANodeQuiescenceRecord{{
 							HomeIP: lifetime.Home.IP, HomePort: lifetime.Home.Port, HomeStartedAt: lifetime.Home.StartedAt,
-						}, lifecycle, now, "test")
+						}}, lifecycle, now, "test")
 					})
 				}
 				done <- errTransition

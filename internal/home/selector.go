@@ -43,5 +43,6 @@ func selectorFromConfig(cfg *config.Config, store coreauth.SessionAffinityStore)
 		Store:            store,
 		SubagentAffinity: cfg.Routing.SessionAffinitySubagents,
 		RebindOn:         cfg.Routing.SessionAffinityRebindOn,
+		RebindOnModels:   cfg.Routing.SessionAffinityRebindOnModels,
 	})
 }

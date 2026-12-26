@@ -4,11 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	cpaauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -19,6 +16,23 @@ import (
 // but before it is persisted to storage. This allows for modification of the
 // Auth record (e.g., injecting metadata) based on external context.
 type PostAuthHook func(context.Context, *Auth) error
+
+// CopilotGrantFingerprintKey carries the long-lived credential identity in runtime projections.
+const CopilotGrantFingerprintKey = "copilot_grant_sha256"
+
+// CopilotGrantFingerprint identifies a GitHub grant across short-lived token refreshes.
+func (a *Auth) CopilotGrantFingerprint() string {
+	if a.RuntimeProjection {
+		fingerprint, _ := a.Metadata[CopilotGrantFingerprintKey].(string)
+		return fingerprint
+	}
+	grant, _ := a.Metadata["refresh_token"].(string)
+	if grant == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(grant))
+	return hex.EncodeToString(digest[:])
+}
 
 // Auth encapsulates the runtime state and metadata associated with a single credential.
 type Auth struct {
@@ -54,7 +68,8 @@ type Auth struct {
 	Metadata map[string]any `json:"metadata,omitempty"`
 	// RuntimeProjection marks an incomplete scheduling view that must never be
 	// saved as a complete credential. Full database snapshots leave this false.
-	RuntimeProjection bool `json:"-"`
+	RuntimeProjection    bool                       `json:"-"`
+	RuntimeSessionExpiry cpaauth.SessionTokenExpiry `json:"-"`
 	// RuntimeDisableCooling carries the auth-scoped cooling override in minimal
 	// projections without serializing provider metadata or secrets.
 	RuntimeDisableCooling *bool `json:"-"`
@@ -68,6 +83,10 @@ type Auth struct {
 	// LastRefreshError preserves refresh acquisition diagnostics independently
 	// from ordinary execution results while refresh backoff remains active.
 	LastRefreshError *Error `json:"last_refresh_error,omitempty"`
+	// Renewal persists only grant fingerprints and retry counters. Pending
+	// rotation patches belong to the current transaction, never the wire.
+	Renewal           cpaauth.RenewalSnapshot    `json:"renewal,omitzero"`
+	CodexRefreshPatch *cpaauth.CodexRefreshPatch `json:"-"`
 	// CreatedAt is the creation timestamp in UTC.
 	CreatedAt time.Time `json:"created_at"`
 	// UpdatedAt is the last modification timestamp in UTC.
@@ -78,6 +97,13 @@ type Auth struct {
 	NextRefreshAfter time.Time `json:"next_refresh_after"`
 	// NextRetryAfter is the earliest time a retry should retrigger.
 	NextRetryAfter time.Time `json:"next_retry_after"`
+	// CredentialCooldowns preserves SDK cooldown layers across transactions and restarts.
+	CredentialCooldowns  []cpaauth.CooldownStateRecord `json:"credential_cooldowns,omitempty"`
+	CredentialObservedAt time.Time                     `json:"credential_observed_at,omitzero"`
+	// DevinQuotaObservedAt fences exhausted reports predating a confirmed quota recovery; it is not an OAuth refresh.
+	DevinQuotaObservedAt time.Time `json:"devin_quota_observed_at,omitzero"`
+	// QuotaResetAt fences quota feedback for all models after an operator clears the credential.
+	QuotaResetAt time.Time `json:"quota_reset_at,omitzero"`
 	// ModelStates tracks per-model runtime availability data.
 	ModelStates map[string]*ModelState `json:"model_states,omitempty"`
 
@@ -115,6 +141,8 @@ type RecentRequestBucket struct {
 	Success int64  `json:"success"`
 	Failed  int64  `json:"failed"`
 }
+
+type CredentialCooldownRecord = cpaauth.CooldownStateRecord
 
 // QuotaState contains limiter tracking data for a credential.
 type QuotaState struct {
@@ -231,6 +259,7 @@ func (a *Auth) Clone() *Auth {
 		return nil
 	}
 	copyAuth := *a
+	copyAuth.CredentialCooldowns = cpaauth.CloneCredentialCooldowns(a.CredentialCooldowns)
 	copyAuth.ProxyConnectionPool = a.ProxyConnectionPool.Clone()
 	copyAuth.LastError = cloneError(a.LastError)
 	copyAuth.LastRefreshError = cloneError(a.LastRefreshError)
@@ -403,24 +432,11 @@ func (a *Auth) ProxyInfo() string {
 // Metadata is read from "disable_cooling" (or legacy "disable-cooling").
 // Callers must treat the returned pointer as read-only.
 func (a *Auth) DisableCoolingOverride() *bool {
-	if a == nil {
-		return nil
-	}
-	if a.RuntimeDisableCooling != nil {
+	if a != nil && a.RuntimeDisableCooling != nil {
 		return a.RuntimeDisableCooling
 	}
-	if a.Metadata == nil {
-		return nil
-	}
-	if val, ok := a.Metadata["disable_cooling"]; ok {
-		if parsed, okParse := parseBoolAny(val); okParse {
-			return &parsed
-		}
-	}
-	if val, ok := a.Metadata["disable-cooling"]; ok {
-		if parsed, okParse := parseBoolAny(val); okParse {
-			return &parsed
-		}
+	if disabled, ok := a.policyCredential().DisableCoolingOverride(); ok {
+		return &disabled
 	}
 	return nil
 }
@@ -429,312 +445,22 @@ func (a *Auth) DisableCoolingOverride() *bool {
 // skipped for this auth. When true, tool names are sent to Anthropic unchanged.
 // The value is read from metadata key "tool_prefix_disabled" (or "tool-prefix-disabled").
 func (a *Auth) ToolPrefixDisabled() bool {
-	if a == nil || a.Metadata == nil {
-		return false
-	}
-	for _, key := range []string{"tool_prefix_disabled", "tool-prefix-disabled"} {
-		if val, ok := a.Metadata[key]; ok {
-			if parsed, okParse := parseBoolAny(val); okParse {
-				return parsed
-			}
-		}
-	}
-	return false
+	return a.policyCredential().ToolPrefixDisabled()
 }
 
 // RequestRetryOverride returns the auth-scoped request_retry override when present.
 // The value is read from metadata key "request_retry" (or legacy "request-retry").
 // A negative value is treated as unset and falls back to the global request-retry.
 func (a *Auth) RequestRetryOverride() (int, bool) {
-	if a == nil || a.Metadata == nil {
-		return 0, false
-	}
-	if val, ok := a.Metadata["request_retry"]; ok {
-		if parsed, okParse := parseIntAny(val); okParse {
-			if parsed < 0 {
-				return 0, false
-			}
-			return parsed, true
-		}
-	}
-	if val, ok := a.Metadata["request-retry"]; ok {
-		if parsed, okParse := parseIntAny(val); okParse {
-			if parsed < 0 {
-				return 0, false
-			}
-			return parsed, true
-		}
-	}
-	return 0, false
+	return a.policyCredential().RequestRetryOverride()
 }
 
-func effectiveRequestRetry(auth *Auth, defaultRequestRetry int) int {
-	if defaultRequestRetry < 0 {
-		defaultRequestRetry = 0
-	}
-	if override, ok := auth.RequestRetryOverride(); ok {
-		return override
-	}
-	return defaultRequestRetry
-}
-
-func requestRetryRoundAllowed(auth *Auth, retryRound, defaultRequestRetry int) bool {
-	if retryRound <= 0 {
-		return true
-	}
-	return effectiveRequestRetry(auth, defaultRequestRetry) >= retryRound
-}
-
-// parseBoolAny parses a bool any.
-func parseBoolAny(val any) (bool, bool) {
-	// Validate input data before converting it into runtime state.
-	switch typed := val.(type) {
-	case bool:
-		return typed, true
-	case string:
-		trimmed := strings.TrimSpace(typed)
-		if trimmed == "" {
-			return false, false
-		}
-		parsed, err := strconv.ParseBool(trimmed)
-		if err != nil {
-			return false, false
-		}
-		return parsed, true
-	case float64:
-		return typed != 0, true
-	case json.Number:
-		parsed, err := typed.Int64()
-		if err != nil {
-			return false, false
-		}
-		return parsed != 0, true
-	default:
-		return false, false
-	}
-}
-
-// parseIntAny parses an int any.
-func parseIntAny(val any) (int, bool) {
-	// Validate input data before converting it into runtime state.
-	switch typed := val.(type) {
-	case int:
-		return typed, true
-	case int32:
-		return int(typed), true
-	case int64:
-		return int(typed), true
-	case float64:
-		return int(typed), true
-	case json.Number:
-		parsed, err := typed.Int64()
-		if err != nil {
-			return 0, false
-		}
-		return int(parsed), true
-	case string:
-		trimmed := strings.TrimSpace(typed)
-		if trimmed == "" {
-			return 0, false
-		}
-		parsed, err := strconv.Atoi(trimmed)
-		if err != nil {
-			return 0, false
-		}
-		return parsed, true
-	default:
-		return 0, false
-	}
-}
-
-// AccountInfo handles an account info.
+// AccountInfo uses the same account identity rules as standalone CPA.
 func (a *Auth) AccountInfo() (string, string) {
-	if a == nil {
-		return "", ""
-	}
-	switch a.AuthKind() {
-	case AuthKindOAuth:
-		if a.Metadata != nil {
-			if v, ok := a.Metadata["email"].(string); ok {
-				email := strings.TrimSpace(v)
-				if email != "" {
-					return "oauth", email
-				}
-			}
-		}
-		return "oauth", ""
-	case AuthKindAPIKey:
-		return "api_key", authAttributeValue(a, "api_key")
-	default:
-		return "", ""
-	}
+	return a.policyCredential().AccountInfo()
 }
 
-// ExpirationTime attempts to extract the credential expiration timestamp from metadata.
-// It inspects common absolute expiry keys, expires_in plus timestamp, and nested
-// token objects to remain compatible with legacy auth file formats.
+// ExpirationTime follows the active credential partition and its JWT expiry.
 func (a *Auth) ExpirationTime() (time.Time, bool) {
-	if a == nil {
-		return time.Time{}, false
-	}
-	if ts, ok := expirationFromMap(a.Metadata); ok {
-		return ts, true
-	}
-	return time.Time{}, false
-}
-
-var (
-	refreshLeadMu        sync.RWMutex
-	refreshLeadFactories = make(map[string]func() *time.Duration)
-)
-
-// RegisterRefreshLeadProvider handles a register refresh lead provider.
-func RegisterRefreshLeadProvider(provider string, factory func() *time.Duration) {
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	if provider == "" || factory == nil {
-		return
-	}
-	refreshLeadMu.Lock()
-	refreshLeadFactories[provider] = factory
-	refreshLeadMu.Unlock()
-}
-
-var expireKeys = [...]string{"expired", "expire", "expires_at", "expiresAt", "expiry", "expires"}
-
-// expirationFromMap derives expiration from map.
-func expirationFromMap(meta map[string]any) (time.Time, bool) {
-	// Keep validation before state changes so failures leave existing data intact.
-	if meta == nil {
-		return time.Time{}, false
-	}
-	for _, key := range expireKeys {
-		if v, ok := meta[key]; ok {
-			if ts, ok1 := parseTimeValue(v); ok1 {
-				return ts, true
-			}
-		}
-	}
-	if expiresIn, okExpiresIn := parseRelativeExpirySeconds(meta); okExpiresIn {
-		if timestamp, okTimestamp := parseRelativeExpiryTimestamp(meta); okTimestamp {
-			return timestamp.Add(time.Duration(expiresIn) * time.Second), true
-		}
-	}
-	for _, nestedKey := range []string{"token", "Token"} {
-		if nested, ok := meta[nestedKey]; ok {
-			switch val := nested.(type) {
-			case map[string]any:
-				if ts, ok1 := expirationFromMap(val); ok1 {
-					return ts, true
-				}
-			case map[string]string:
-				temp := make(map[string]any, len(val))
-				for k, v := range val {
-					temp[k] = v
-				}
-				if ts, ok1 := expirationFromMap(temp); ok1 {
-					return ts, true
-				}
-			}
-		}
-	}
-	return time.Time{}, false
-}
-
-func parseRelativeExpirySeconds(meta map[string]any) (int, bool) {
-	for _, key := range []string{"expires_in", "expiresIn"} {
-		if value, ok := meta[key]; ok {
-			if seconds, okSeconds := parseIntAny(value); okSeconds && seconds > 0 {
-				return seconds, true
-			}
-		}
-	}
-	return 0, false
-}
-
-func parseRelativeExpiryTimestamp(meta map[string]any) (time.Time, bool) {
-	for _, key := range []string{"timestamp", "issued_at", "issuedAt"} {
-		if value, ok := meta[key]; ok {
-			if timestamp, okTimestamp := parseTimeValue(value); okTimestamp && !timestamp.IsZero() {
-				return timestamp, true
-			}
-		}
-	}
-	return time.Time{}, false
-}
-
-// ProviderRefreshLead handles a provider refresh lead.
-func ProviderRefreshLead(provider string, runtime any) *time.Duration {
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	if runtime != nil {
-		if eval, ok := runtime.(interface{ RefreshLead() *time.Duration }); ok {
-			if lead := eval.RefreshLead(); lead != nil && *lead > 0 {
-				return lead
-			}
-		}
-	}
-	refreshLeadMu.RLock()
-	factory := refreshLeadFactories[provider]
-	refreshLeadMu.RUnlock()
-	if factory == nil {
-		return nil
-	}
-	if lead := factory(); lead != nil && *lead > 0 {
-		return lead
-	}
-	return nil
-}
-
-// parseTimeValue parses a time value.
-func parseTimeValue(v any) (time.Time, bool) {
-	// Validate input data before converting it into runtime state.
-	switch value := v.(type) {
-	case string:
-		s := strings.TrimSpace(value)
-		if s == "" {
-			return time.Time{}, false
-		}
-		layouts := []string{
-			time.RFC3339,
-			time.RFC3339Nano,
-			"2006-01-02 15:04:05",
-			"2006-01-02 15:04",
-			"2006-01-02T15:04:05Z07:00",
-		}
-		for _, layout := range layouts {
-			if ts, err := time.Parse(layout, s); err == nil {
-				return ts, true
-			}
-		}
-		if unix, err := strconv.ParseInt(s, 10, 64); err == nil {
-			return normaliseUnix(unix), true
-		}
-	case float64:
-		return normaliseUnix(int64(value)), true
-	case int:
-		return normaliseUnix(int64(value)), true
-	case int32:
-		return normaliseUnix(int64(value)), true
-	case int64:
-		return normaliseUnix(value), true
-	case json.Number:
-		if i, err := value.Int64(); err == nil {
-			return normaliseUnix(i), true
-		}
-		if f, err := value.Float64(); err == nil {
-			return normaliseUnix(int64(f)), true
-		}
-	}
-	return time.Time{}, false
-}
-
-// normaliseUnix handles a normalise unix.
-func normaliseUnix(raw int64) time.Time {
-	if raw <= 0 {
-		return time.Time{}
-	}
-	// Heuristic: treat values with millisecond precision (>1e12) accordingly.
-	if raw > 1_000_000_000_000 {
-		return time.UnixMilli(raw)
-	}
-	return time.Unix(raw, 0)
+	return a.policyCredential().ExpirationTime()
 }

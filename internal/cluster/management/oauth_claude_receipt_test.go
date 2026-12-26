@@ -45,7 +45,7 @@ func TestClaudeOAuthCompletionReceipt(t *testing.T) {
 	}
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(169), Subject: pkix.Name{CommonName: "OAuth fixture"},
-		DNSNames: []string{"api.anthropic.com"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		DNSNames: []string{"platform.claude.com", "api.anthropic.com"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
@@ -64,7 +64,7 @@ func TestClaudeOAuthCompletionReceipt(t *testing.T) {
 	x509.SetFallbackRoots(roots)
 	requests := make(chan map[string]string, 1)
 	tokenServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.Host != "api.anthropic.com" || r.URL.Path != "/v1/oauth/token" {
+		if r.Method != http.MethodPost || r.Host != "platform.claude.com" || r.URL.Path != "/v1/oauth/token" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -86,40 +86,15 @@ func TestClaudeOAuthCompletionReceipt(t *testing.T) {
 		t.Fatal(errListen)
 	}
 	defer proxy.Close()
+	// The SDK looks up the account on a second host after the token exchange.
 	go func() {
-		conn, errAccept := proxy.Accept()
-		if errAccept != nil {
-			return
+		for {
+			conn, errAccept := proxy.Accept()
+			if errAccept != nil {
+				return
+			}
+			go relayClaudeOAuthFixture(conn, tokenServer.Listener.Addr().String())
 		}
-		defer conn.Close()
-		greeting := make([]byte, 2)
-		if _, errRead := io.ReadFull(conn, greeting); errRead != nil {
-			return
-		}
-		methods := make([]byte, int(greeting[1]))
-		if _, errRead := io.ReadFull(conn, methods); errRead != nil {
-			return
-		}
-		_, _ = conn.Write([]byte{5, 0})
-		header := make([]byte, 5)
-		if _, errRead := io.ReadFull(conn, header); errRead != nil || header[3] != 3 {
-			return
-		}
-		destination := make([]byte, int(header[4])+2)
-		if _, errRead := io.ReadFull(conn, destination); errRead != nil || string(destination[:len(destination)-2]) != "api.anthropic.com" {
-			return
-		}
-		upstream, errDial := net.Dial("tcp", tokenServer.Listener.Addr().String())
-		if errDial != nil {
-			return
-		}
-		defer upstream.Close()
-		_, _ = conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
-		done := make(chan struct{})
-		go func() { _, _ = io.Copy(upstream, conn); _ = upstream.Close(); close(done) }()
-		_, _ = io.Copy(conn, upstream)
-		_ = conn.Close()
-		<-done
 	}()
 	runtime, errRuntime := home.NewRuntime(&config.Config{AuthDir: t.TempDir(), SDKConfig: config.SDKConfig{ProxyURL: "socks5://" + proxy.Addr().String()}})
 	if errRuntime != nil {
@@ -182,4 +157,40 @@ func TestClaudeOAuthCompletionReceipt(t *testing.T) {
 		t.Fatal("completion record retained pending secrets")
 	}
 	t.Log("Claude token exchange committed one credential and returned its exact ID through a fresh Home handler")
+}
+
+// relayClaudeOAuthFixture sends SOCKS5 connections for the Claude OAuth hosts to the local fixture.
+func relayClaudeOAuthFixture(conn net.Conn, fixtureAddr string) {
+	defer conn.Close()
+	greeting := make([]byte, 2)
+	if _, errRead := io.ReadFull(conn, greeting); errRead != nil {
+		return
+	}
+	methods := make([]byte, int(greeting[1]))
+	if _, errRead := io.ReadFull(conn, methods); errRead != nil {
+		return
+	}
+	_, _ = conn.Write([]byte{5, 0})
+	header := make([]byte, 5)
+	if _, errRead := io.ReadFull(conn, header); errRead != nil || header[3] != 3 {
+		return
+	}
+	destination := make([]byte, int(header[4])+2)
+	if _, errRead := io.ReadFull(conn, destination); errRead != nil {
+		return
+	}
+	if host := string(destination[:len(destination)-2]); host != "platform.claude.com" && host != "api.anthropic.com" {
+		return
+	}
+	upstream, errDial := net.Dial("tcp", fixtureAddr)
+	if errDial != nil {
+		return
+	}
+	defer upstream.Close()
+	_, _ = conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
+	done := make(chan struct{})
+	go func() { _, _ = io.Copy(upstream, conn); _ = upstream.Close(); close(done) }()
+	_, _ = io.Copy(conn, upstream)
+	_ = conn.Close()
+	<-done
 }

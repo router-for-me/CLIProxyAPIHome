@@ -195,8 +195,8 @@ func TestMarkResultAntigravityFullRetryHintsReuseSharedResetWindow(t *testing.T)
 	if !state.Quota.NextRecoverAt.Equal(state.NextRetryAfter) {
 		t.Fatalf("Quota.NextRecoverAt = %v, want %v", state.Quota.NextRecoverAt, state.NextRetryAfter)
 	}
-	if state.Quota.BackoffLevel != 1 {
-		t.Fatalf("BackoffLevel = %d, want first exponential level 1", state.Quota.BackoffLevel)
+	if state.Quota.BackoffLevel != 0 {
+		t.Fatalf("provider hint advanced exponential level to %d", state.Quota.BackoffLevel)
 	}
 	if attempts := store.mutationAttemptCount(); attempts != 1 {
 		t.Fatalf("mutation attempts after reset timestamp = %d, want 1", attempts)
@@ -318,8 +318,8 @@ func TestMarkResultCodexFullRetryHintsReuseSharedResetWindow(t *testing.T) {
 	if !state.Quota.NextRecoverAt.Equal(state.NextRetryAfter) {
 		t.Fatalf("Quota.NextRecoverAt = %v, want %v", state.Quota.NextRecoverAt, state.NextRetryAfter)
 	}
-	if state.Quota.BackoffLevel != 1 {
-		t.Fatalf("BackoffLevel = %d, want first exponential level 1", state.Quota.BackoffLevel)
+	if state.Quota.BackoffLevel != 0 {
+		t.Fatalf("provider hint advanced exponential level to %d", state.Quota.BackoffLevel)
 	}
 	if attempts := store.mutationAttemptCount(); attempts != 1 {
 		t.Fatalf("mutation attempts after reset timestamp = %d, want 1", attempts)
@@ -390,7 +390,7 @@ func TestMarkResultCodexRetryDelayExtendsOpenSharedWindow(t *testing.T) {
 	if !extended.Quota.NextRecoverAt.Equal(extended.NextRetryAfter) {
 		t.Fatalf("Quota.NextRecoverAt = %v, want %v", extended.Quota.NextRecoverAt, extended.NextRetryAfter)
 	}
-	if extended.Quota.BackoffLevel != 1 {
+	if extended.Quota.BackoffLevel != 0 {
 		t.Fatalf("BackoffLevel = %d, want backoff level preserved across in-window extension", extended.Quota.BackoffLevel)
 	}
 	if attempts := store.mutationAttemptCount(); attempts != 2 {
@@ -443,7 +443,7 @@ func TestMarkResultCodexRetryDelayCrossManagerExtension(t *testing.T) {
 		Error:      &Error{Message: "quota", HTTPStatus: http.StatusTooManyRequests},
 	})
 	firstSnapshot := store.persistedSnapshot().ModelStates[model]
-	if firstSnapshot == nil || !firstSnapshot.Quota.Exceeded || firstSnapshot.Quota.BackoffLevel != 1 {
+	if firstSnapshot == nil || !firstSnapshot.Quota.Exceeded || firstSnapshot.Quota.BackoffLevel != 0 {
 		t.Fatalf("initial 429 failed to establish shared quota window: %#v", firstSnapshot)
 	}
 	if attempts := store.mutationAttemptCount(); attempts != 1 {
@@ -602,7 +602,7 @@ func TestResultRoutingAndTransitionUseCapturedDisableCooling(t *testing.T) {
 			},
 		}
 
-		if needsGlobal := manager.resultNeedsGlobalTransition(auth, result, model, now, true); needsGlobal {
+		if needsGlobal := manager.applyResultTransition(auth.Clone(), result, model, now, true).RequiresAuthority; needsGlobal {
 			t.Fatal("captured disable-cooling result unexpectedly required a repeated global transition")
 		}
 		manager.applyResultTransition(auth, result, model, now, true)
@@ -617,7 +617,7 @@ func TestResultRoutingAndTransitionUseCapturedDisableCooling(t *testing.T) {
 		manager.SetConfig(&config.Config{DisableCooling: true})
 		auth := &Auth{ID: result.AuthID, Index: result.AuthID, Provider: result.Provider, Status: StatusActive}
 
-		if needsGlobal := manager.resultNeedsGlobalTransition(auth, result, model, now, false); !needsGlobal {
+		if needsGlobal := manager.applyResultTransition(auth.Clone(), result, model, now, false).RequiresAuthority; !needsGlobal {
 			t.Fatal("captured cooling-enabled result skipped its first global transition")
 		}
 		manager.applyResultTransition(auth, result, model, now, false)
@@ -653,11 +653,14 @@ func TestDisabledQuotaStateAlreadyAppliedAcceptsOtherModelQuota(t *testing.T) {
 	}
 	auth.Quota = aggregateModelQuota(auth.ModelStates)
 
-	if !disabledQuotaStateAlreadyApplied(auth, "gpt-5") {
+	m := NewManager(nil, nil, nil)
+	t.Cleanup(m.Shutdown)
+	result := quotaResult(auth.ID, "gpt-5")
+	if m.applyResultTransition(auth.Clone(), result, "gpt-5", now, true).RequiresAuthority {
 		t.Fatal("disabled quota marker was rejected because another model owns the aggregate quota")
 	}
 	auth.Quota = QuotaState{Exceeded: true, Scope: quotaScopeModel, Reason: "quota", NextRecoverAt: now.Add(2 * time.Minute), BackoffLevel: 3}
-	if disabledQuotaStateAlreadyApplied(auth, "gpt-5") {
+	if !m.applyResultTransition(auth.Clone(), result, "gpt-5", now, true).RequiresAuthority {
 		t.Fatal("disabled quota marker accepted a stale aggregate quota")
 	}
 }
@@ -1260,8 +1263,8 @@ func TestMarkResultReconcilesCoolingDisabledDuringQuotaMutation(t *testing.T) {
 	if !ok || local == nil || local.ModelStates[model] == nil || local.ModelStates[model].Unavailable || local.ModelStates[model].Quota.Exceeded {
 		t.Fatalf("local state after config race = %#v, want dispatchable", local)
 	}
-	if attempts := store.mutationAttemptCount(); attempts != 2 {
-		t.Fatalf("mutation attempts = %d, want quota transition plus compensating clear", attempts)
+	if attempts := store.mutationAttemptCount(); attempts != 1 {
+		t.Fatalf("mutation attempts = %d, want one transaction using the reloaded policy", attempts)
 	}
 }
 

@@ -79,7 +79,7 @@ func testUsagePushFenceOnlyFeedbackSurvivesRedelivery(t *testing.T, secondNode i
 	if errAfter != nil {
 		t.Fatal(errAfter)
 	}
-	if state := after.ModelStates["gpt-5"]; state.Quota.BackoffLevel != 1 || !state.Quota.NextRecoverAt.Equal(expiredAt) {
+	if state := after.ModelStates["gpt-5"]; state.Quota.BackoffLevel != auth.ModelStates["gpt-5"].Quota.BackoffLevel || !state.Quota.NextRecoverAt.Equal(expiredAt) {
 		t.Fatalf("deduplicated feedback restarted cooldown: %+v", state)
 	}
 	var count int64

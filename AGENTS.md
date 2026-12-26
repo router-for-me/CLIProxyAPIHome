@@ -1,10 +1,10 @@
 # AGENTS.md
 
-CLIProxyAPIHome is the database-backed Home control plane for CLIProxyAPI (CPA). It manages credentials, scheduling, clustering, RESP distribution, usage ingestion, request-log ingestion, and Management API access for CPA nodes.
+CLIProxyAPIHome is the database-backed control plane for CLIProxyAPI. It manages credentials, scheduling, clustering, RESP distribution, usage ingestion, request-log ingestion, and Management API access for CLIProxyAPI nodes.
 
 ## Repository
 - GitHub: https://github.com/router-for-me/CLIProxyAPIHome
-- Related CPA repository: https://github.com/router-for-me/CLIProxyAPI
+- Related CLIProxyAPI repository: https://github.com/router-for-me/CLIProxyAPI
 
 ## Commands
 ```bash
@@ -20,14 +20,14 @@ go build -o test-output ./cmd/home && rm test-output # Verify compile after Go c
 
 ## Config And Runtime
 - Default config file: `config.yaml` (template: `config.example.yaml`).
-- Home runtime state is database-backed. Without `cluster.yaml`, Home uses local SQLite (`home.db` by default, or `-sqlite-path`). With `cluster.yaml`, Home uses the configured cluster database; SQLite supports only one active Home process per database. Deployments with multiple active Homes must use PostgreSQL.
+- CLIProxyAPIHome stores runtime state in a database. Without `cluster.yaml`, it uses local SQLite (`home.db` by default, or `-sqlite-path`). With `cluster.yaml`, it uses the configured cluster database. SQLite supports only one active CLIProxyAPIHome process per database. Deployments with multiple active instances must use PostgreSQL.
 - `config.yaml` and `auth-dir` are import/export exchange formats only. Use `-import` to import local files into the database and `-export` to write database state back to files.
-- RESP password authentication has been removed. Home RESP access is mTLS-only; `allow-host` is only an IP allowlist.
+- RESP password authentication has been removed. CLIProxyAPIHome requires mTLS for RESP access. `allow-host` is only an IP allowlist.
 - The Management API is controlled by `remote-management.secret-key`; an empty key disables Management routes.
 
 ## Architecture
-- `cmd/home/` - Home command entrypoint, flags, runtime startup, cluster wiring, and graceful shutdown.
-- `internal/home/` - Runtime scheduling, credential selection, config hot reload, usage queue, request handling, and CPA-facing behavior.
+- `cmd/home/` - CLIProxyAPIHome command entrypoint, flags, runtime startup, cluster wiring, and graceful shutdown.
+- `internal/home/` - Runtime scheduling, credential selection, config hot reload, usage queue, request handling, and integration with CLIProxyAPI.
 - `internal/cluster/` - Database-backed state, migrations, repository access, coordinator, certificates, import/export, usage storage, users, API keys, channel groups, and model groups.
 - `internal/cluster/management/` - DB-backed Management API handlers.
 - `internal/managementhttp/` - Management HTTP server construction, route registration, metadata proxy storage, and control-panel integration.
@@ -39,17 +39,21 @@ go build -o test-output ./cmd/home && rm test-output # Verify compile after Go c
 - `internal/registry/` - Model registry and model definition updates.
 - `internal/watcher/` - Config synthesis, file watching, and config-diff helpers.
 - `internal/access/`, `internal/node/`, `internal/logging/` - Access providers, node registry helpers, and logging/request ID support.
-- `docs/management/` - Home Management API documentation.
+- `docs/management/` - CLIProxyAPIHome Management API documentation.
 
-## CPA Contract
-- Home is the center scheduler/aggregator for CPA nodes.
-- CPA nodes communicate with Home over RESP/mTLS to retrieve config, obtain dispatchable credentials, report usage, and push request logs.
-- When changing a CPA/Home payload shape, verify both repositories so older payloads remain backward compatible unless the task explicitly requires a breaking change.
-- Keep Home-specific implementation DB-backed. Do not reintroduce file-backed runtime writes for Management API changes.
+## CLIProxyAPI Contract
+- CLIProxyAPIHome is the central scheduler and aggregator for CLIProxyAPI nodes.
+- CLIProxyAPI nodes communicate with CLIProxyAPIHome over RESP/mTLS to retrieve config, obtain dispatchable credentials, report usage, and push request logs.
+- When changing a payload exchanged between CLIProxyAPI and CLIProxyAPIHome, verify both repositories so older payloads remain backward compatible unless the task explicitly requires a breaking change.
+- Keep CLIProxyAPIHome-specific functionality database-backed. Do not reintroduce file-backed runtime writes for Management API changes.
+
+## Shared Credential Logic
+- Implement shared credential rules once in CLIProxyAPI and expose them through its public SDK. CLIProxyAPIHome must call the SDK directly and keep only project-specific logic, such as persistence and cluster scheduling.
+- Verify that CLIProxyAPIHome inherits compatible rule changes for existing providers by updating only the CLIProxyAPI dependency in `go.mod`.
 
 ## Documentation
 - When Management API behavior, routes, request fields, or response fields change, update `docs/management/api.md` and the matching language-specific document when applicable.
-- Derive Management API docs from current Home route registration and handlers, not from stale narrative docs.
+- Derive Management API docs from the current route registration and handlers in CLIProxyAPIHome.
 - New Markdown documents should be English unless the file is explicitly language-specific.
 
 ## Code Conventions

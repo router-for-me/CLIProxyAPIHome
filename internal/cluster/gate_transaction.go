@@ -3,6 +3,9 @@ package cluster
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -11,8 +14,9 @@ import (
 )
 
 // gateTransactionTrace observes one transaction without changing SQL logging or
-// recording parameters. Acquisition includes the database round trip; held time
-// starts on receipt of the lock and includes commit or rollback completion.
+// recording parameters. Separate locking queries include their round trips;
+// the combined PostgreSQL heartbeat measures both lock phases on the server.
+// Held intervals include commit or rollback completion.
 type gateTransactionTrace struct {
 	gormlogger.Interface
 	operation         string
@@ -23,16 +27,131 @@ type gateTransactionTrace struct {
 	connectionSource  string
 	lockedAt          time.Time
 	gateWait          time.Duration
+	gateWorkCancel    context.CancelFunc
 	rebalanceLockedAt time.Time
 	rebalanceWait     time.Duration
 	sqlCount          int
 	planCount         int
+	membershipLock    transactionLockTiming
+	homeLock          transactionLockTiming
+	heartbeatSQL      time.Duration
+	heartbeatDB       time.Duration
+	batchDuration     time.Duration
+	commitDuration    time.Duration
+	rollbackDuration  time.Duration
+	rollbackRequested bool
 }
 
-// transaction observes startup without taking over database/sql connection retries.
+type transactionLockTiming struct {
+	wait       time.Duration
+	serverHeld time.Duration
+	acquiredAt time.Time
+}
+
+func (l transactionLockTiming) held(end time.Time) time.Duration {
+	if l.wait == stageUnavailable {
+		return stageUnavailable
+	}
+	if l.serverHeld != 0 {
+		return l.serverHeld
+	}
+	return lockHeldDuration(l.acquiredAt, end)
+}
+
+func lockHeldDuration(acquiredAt, end time.Time) time.Duration {
+	if acquiredAt.IsZero() {
+		return 0
+	}
+	return end.Sub(acquiredAt)
+}
+
+// firstLifecycleRow measures the locking query, including its round trip. A
+// skipped or missing row has query time but does not start a held interval.
+func firstLifecycleRow(query *gorm.DB, dest any, conditions ...any) error {
+	trace, observed := query.Logger.(*gateTransactionTrace)
+	if !observed {
+		return query.First(dest, conditions...).Error
+	}
+	start := time.Now()
+	err := query.First(dest, conditions...).Error
+	end := time.Now()
+	var timing *transactionLockTiming
+	switch dest.(type) {
+	case *CPANodeMembershipRecord:
+		timing = &trace.membershipLock
+	case *HomeProcessIncarnationRecord:
+		timing = &trace.homeLock
+	default:
+		return err
+	}
+	timing.wait += end.Sub(start)
+	if err == nil && timing.acquiredAt.IsZero() {
+		timing.acquiredAt = end
+	}
+	return err
+}
+
+// observeClusterTransaction only instruments the caller's transaction. Unlike
+// election transactions it must not install a deadline or change session limits.
+func observeClusterTransaction(ctx context.Context, db *gorm.DB, operation string, fn func(*gorm.DB) error) error {
+	trace := gateTransactionTrace{Interface: db.Logger, operation: operation, startedAt: time.Now()}
+	err := trace.observeTransaction(ctx, db, fn)
+	trace.logResult(err)
+	return err
+}
+
+var errMasterGateWorkTimeout = fmt.Errorf("master gate work budget exhausted: %w", context.DeadlineExceeded)
+
+// Bound acquisition, execution and completion, including transactions on external
+// pools that do not install the server-side limits as part of BEGIN.
+func (t *gateTransactionTrace) transaction(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {
+	if db.Dialector.Name() != "postgres" {
+		return t.observeTransaction(ctx, db, fn)
+	}
+	ctx, cancel := lifecycleContextWithTimeout(ctx, db.DefaultTransactionTimeout)
+	defer cancel()
+	// Report a stalled transaction before the overall deadline. Only capture
+	// immutable values since the transaction is still updating the trace.
+	operation, startedAt := t.operation, t.startedAt
+	stats, _ := transactionDiagnostics(t.Interface)
+	pending := time.AfterFunc(2*lifecycleLockTimeout, func() {
+		elapsed := time.Since(startedAt)
+		if stats.allowWarning(operation, "running", transactionSample{elapsed: elapsed}) {
+			log.Warnf("cluster transaction still running | operation=%s elapsed_ms=%d", operation, elapsed.Milliseconds())
+		}
+	})
+	defer pending.Stop()
+	errTransaction := t.observeTransaction(ctx, db, func(tx *gorm.DB) error {
+		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
+			return errConfigure
+		}
+		// Keep the original transaction context for completion. Only statements
+		// after lockMasterGate use the shorter cumulative work deadline.
+		beforeGate := tx.Statement.Context
+		defer func() {
+			if t.gateWorkCancel != nil {
+				t.gateWorkCancel()
+				t.gateWorkCancel = nil
+				tx.Statement.Context = beforeGate
+			}
+		}()
+		errBody := fn(tx)
+		// Check elapsed time too: a delayed timer must not authorize COMMIT.
+		if t.gateWorkCancel != nil && time.Since(t.lockedAt) >= masterGateWorkBudget {
+			return errors.Join(errBody, errMasterGateWorkTimeout)
+		}
+		return errBody
+	})
+	if errTransaction != nil && ctx.Err() != nil {
+		return errors.Join(errTransaction, ctx.Err())
+	}
+	return errTransaction
+}
+
+// observeTransaction observes startup without taking over database/sql connection retries.
 // PostgreSQL's query tracer measures BEGIN; the remaining startup time includes
 // acquisition, dialing/authentication and framework overhead. GORM owns completion.
-func (t *gateTransactionTrace) transaction(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {
+func (t *gateTransactionTrace) observeTransaction(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {
 	if t.nowFunc == nil {
 		t.nowFunc = time.Now
 	}
@@ -40,7 +159,30 @@ func (t *gateTransactionTrace) transaction(ctx context.Context, db *gorm.DB, fn 
 	if db.Error != nil {
 		return db.Error
 	}
-	// Keep configured GORM deadlines on the existing uninstrumented path.
+	// Measure GORM completion after the callback returns. A failed commit
+	// includes any cleanup by GORM. Nested savepoints do not commit the outer tx.
+	if _, nested := db.Statement.ConnPool.(gorm.TxCommitter); !nested {
+		body := fn
+		var completedAt time.Time
+		fn = func(tx *gorm.DB) error {
+			err := body(tx)
+			t.rollbackRequested = err != nil
+			completedAt = t.nowFunc()
+			return err
+		}
+		defer func() {
+			if completedAt.IsZero() {
+				return
+			}
+			elapsed := t.nowFunc().Sub(completedAt)
+			if t.rollbackRequested {
+				t.rollbackDuration = elapsed
+			} else {
+				t.commitDuration = elapsed
+			}
+		}()
+	}
+	// Let GORM apply configured deadlines without instrumenting startup.
 	if db.DefaultTransactionTimeout > 0 {
 		t.connectionSource = "unavailable"
 		return db.Transaction(fn)
@@ -120,25 +262,60 @@ func (t *gateTransactionTrace) Trace(ctx context.Context, begin time.Time, fc fu
 func (t *gateTransactionTrace) logResult(err error) {
 	finishedAt := time.Now()
 	total := finishedAt.Sub(t.startedAt)
-	var held time.Duration
-	if !t.lockedAt.IsZero() {
-		held = finishedAt.Sub(t.lockedAt)
-	}
-	var rebalanceHeld time.Duration
-	if !t.rebalanceLockedAt.IsZero() {
-		rebalanceHeld = finishedAt.Sub(t.rebalanceLockedAt)
-	}
-	slowThreshold := defaultDatabaseSlowQueryThreshold
-	if logger, ok := t.Interface.(parameterizedGORMLogger); ok {
-		if inner, okInner := logger.inner.(homeGORMLogger); okInner {
-			slowThreshold = inner.slowThreshold
-		}
-	}
-	// SQL count excludes driver-level transaction control; timings end after commit or rollback.
-	const message = "cluster transaction operation=%s success=%t total_ms=%.3f sql_count=%d plan_count=%d connection_source=%s connection_acquire_ms=%.3f begin_ms=%.3f gate_acquire_ms=%.3f gate_held_ms=%.3f rebalance_acquire_ms=%.3f rebalance_held_ms=%.3f"
-	if total >= slowThreshold {
-		log.Warnf(message, t.operation, err == nil, float64(total)/float64(time.Millisecond), t.sqlCount, t.planCount, t.connectionSource, float64(t.connectionAcquire)/float64(time.Millisecond), float64(t.beginDuration)/float64(time.Millisecond), float64(t.gateWait)/float64(time.Millisecond), float64(held)/float64(time.Millisecond), float64(t.rebalanceWait)/float64(time.Millisecond), float64(rebalanceHeld)/float64(time.Millisecond))
+	stats, threshold := transactionDiagnostics(t.Interface)
+	timedOut := err != nil && IsLifecycleTimeout(err)
+	debug := stats != nil && log.IsLevelEnabled(log.DebugLevel)
+	reason := transactionWarningReason(err, timedOut, total >= threshold, !t.lockedAt.IsZero())
+	if !debug && reason == "" {
 		return
 	}
-	log.Debugf(message, t.operation, err == nil, float64(total)/float64(time.Millisecond), t.sqlCount, t.planCount, t.connectionSource, float64(t.connectionAcquire)/float64(time.Millisecond), float64(t.beginDuration)/float64(time.Millisecond), float64(t.gateWait)/float64(time.Millisecond), float64(held)/float64(time.Millisecond), float64(t.rebalanceWait)/float64(time.Millisecond), float64(rebalanceHeld)/float64(time.Millisecond))
+	sample := transactionSample{
+		elapsed: total, failed: err != nil, timedOut: timedOut,
+		sqlCount: t.sqlCount, planCount: t.planCount, source: t.connectionSource, implicitBatch: t.batchDuration != 0,
+		stages: [len(transactionStages)]time.Duration{
+			t.connectionAcquire, t.beginDuration, t.gateWait, lockHeldDuration(t.lockedAt, finishedAt),
+			t.rebalanceWait, lockHeldDuration(t.rebalanceLockedAt, finishedAt),
+			t.membershipLock.wait, t.membershipLock.held(finishedAt),
+			t.homeLock.wait, t.homeLock.held(finishedAt),
+			t.heartbeatSQL, t.heartbeatDB, t.batchDuration, t.commitDuration, t.rollbackDuration,
+		},
+	}
+	if debug {
+		stats.record(t.operation, sample)
+	}
+	warn := reason != "" && stats.allowWarning(t.operation, reason, sample)
+	if !warn && !(debug && stats.detailsEnabled(finishedAt)) {
+		return
+	}
+
+	// Opt-in detail includes suppressed warnings without raising their log level.
+	var fields strings.Builder
+	if reason != "" {
+		fmt.Fprintf(&fields, " reason=%s", reason)
+	}
+	fmt.Fprintf(&fields, " total_ms=%.3f sql_count=%d plan_count=%d connection_source=%s", milliseconds(total), t.sqlCount, t.planCount, t.connectionSource)
+	if sample.implicitBatch {
+		fmt.Fprintf(&fields, " transaction_mode=implicit_batch batch_sql_count=%d", t.sqlCount)
+		if t.operation == "home_heartbeat" {
+			fields.WriteString(batchHeartbeatTimingSources)
+		}
+	} else if t.heartbeatSQL > 0 {
+		fields.WriteString(heartbeatTimingSources)
+	}
+	for i, duration := range sample.stages {
+		if duration < 0 {
+			fmt.Fprintf(&fields, " %s_ms=unavailable", transactionStages[i])
+			continue
+		}
+		if duration == 0 && (transactionStages[i] == "batch" || strings.HasPrefix(transactionStages[i], "heartbeat_")) {
+			continue
+		}
+		fmt.Fprintf(&fields, " %s_ms=%.3f", transactionStages[i], milliseconds(duration))
+	}
+	const message = "cluster transaction | operation=%s success=%t%s timeout=%t"
+	if warn {
+		log.Warnf(message, t.operation, err == nil, fields.String(), timedOut)
+	} else {
+		log.Debugf(message, t.operation, err == nil, fields.String(), timedOut)
+	}
 }

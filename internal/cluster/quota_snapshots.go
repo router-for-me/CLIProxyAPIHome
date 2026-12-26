@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -223,7 +225,16 @@ type QuotaCredentialSnapshot struct {
 	Windows            []QuotaWindow         `json:"-"`
 }
 
+// DevinProbeRecovery ties the daily and weekly observations to the session and lease used for the probe.
+type DevinProbeRecovery struct {
+	StartedAt       time.Time
+	IdentityVersion int64
+	SessionDigest   [sha256.Size]byte
+	Daily, Weekly   float64
+}
+
 type QuotaSnapshotWrite struct {
+	DevinRecovery          *DevinProbeRecovery
 	CredentialID           string
 	QuotaStatus            string
 	CollectionStatus       string
@@ -323,6 +334,31 @@ func upsertQuotaSnapshotDB(ctx context.Context, db *gorm.DB, input QuotaSnapshot
 	ctx = contextOrBackground(ctx)
 	updated := false
 	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		recovery := input.DevinRecovery
+		if recovery != nil {
+			if recovery.StartedAt.IsZero() || input.ObservedAt == nil || input.ExpectedProbeOwner == "" {
+				return fmt.Errorf("Devin recovery requires an observed, leased probe")
+			}
+			// Take the credential lock before the snapshot lock, in the same order as probe claims and identity changes.
+			var credential AuthRecord
+			errLock := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&credential, "uuid = ?", input.CredentialID).Error
+			if errors.Is(errLock, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			if errLock != nil {
+				return errLock
+			}
+			if quotaCredentialIdentityVersion(credential) != recovery.IdentityVersion || normalizeQuotaProviderID(credential.Provider) != "devin" {
+				return nil
+			}
+			current, errAuth := quotaAuthFromRecord(&credential)
+			if errAuth != nil {
+				return errAuth
+			}
+			if sha256.Sum256([]byte(coreauth.DevinSessionToken(current))) != recovery.SessionDigest {
+				return nil
+			}
+		}
 		var existing QuotaSnapshotRecord
 		errExisting := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&existing, "credential_id = ?", input.CredentialID).Error
 		if errExisting != nil && !errors.Is(errExisting, gorm.ErrRecordNotFound) {
@@ -330,6 +366,12 @@ func upsertQuotaSnapshotDB(ctx context.Context, db *gorm.DB, input QuotaSnapshot
 		}
 		if expectedOwner := strings.TrimSpace(input.ExpectedProbeOwner); expectedOwner != "" {
 			if errors.Is(errExisting, gorm.ErrRecordNotFound) || existing.ProbeLeaseOwner != expectedOwner {
+				return nil
+			}
+			// An expired or reacquired lease is not proof of recovery, even
+			// when the same Home owns both attempts. PostgreSQL stores microseconds.
+			if recovery != nil && (existing.ProbeLeaseExpiresAt == nil || !existing.ProbeLeaseExpiresAt.After(*input.ObservedAt) ||
+				existing.LastAttemptAt == nil || !existing.LastAttemptAt.Truncate(time.Microsecond).Equal(recovery.StartedAt.Truncate(time.Microsecond))) {
 				return nil
 			}
 		}
@@ -508,6 +550,14 @@ func upsertQuotaSnapshotDB(ctx context.Context, db *gorm.DB, input QuotaSnapshot
 			}
 			if errUpdate := tx.Model(&QuotaSnapshotRecord{}).Where("credential_id = ?", input.CredentialID).Updates(updates).Error; errUpdate != nil {
 				return errUpdate
+			}
+		}
+		if recovery != nil {
+			_, _, _, errRecover := NewRepository(tx).MutateAuth(ctx, input.CredentialID, "update", func(current *coreauth.Auth) bool {
+				return coreauth.RecoverDevinQuota(current, recovery.StartedAt, *input.ObservedAt, recovery.Daily, recovery.Weekly)
+			})
+			if errRecover != nil {
+				return errRecover
 			}
 		}
 		updated = true
@@ -708,6 +758,7 @@ func (r *Repository) claimQuotaProbe(ctx context.Context, credentialID string, o
 	errTransaction := db.WithContext(contextOrBackground(ctx)).Transaction(func(tx *gorm.DB) error {
 		targetCollectorVersion := quotaSnapshotSchemaVersion
 		var authRecord AuthRecord
+		var devinAuth *coreauth.Auth
 		identityKey := ""
 		if requireEligible {
 			errAuth := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&authRecord, "uuid = ?", credentialID).Error
@@ -722,9 +773,12 @@ func (r *Repository) claimQuotaProbe(ctx context.Context, credentialID string, o
 				return errConvert
 			}
 			provider := normalizeQuotaProviderID(authRecord.Provider)
-			credentialType := quotaCredentialType(auth)
+			credentialType := QuotaCredentialType(auth)
 			if !quotaCredentialCollectorPlanned(provider, credentialType) || authRecord.Disabled || authRecord.Status == coreauth.StatusDisabled || coreauth.RefreshBlocksDispatch(auth) {
 				return nil
+			}
+			if provider == "devin" {
+				devinAuth = auth
 			}
 			targetCollectorVersion = QuotaSnapshotVersion(provider)
 			identityKey = quotaUsageIdentityKey(provider, credentialType)
@@ -759,7 +813,11 @@ func (r *Repository) claimQuotaProbe(ctx context.Context, credentialID string, o
 			if claimActivityAt == nil && recoverAbandonedProbe {
 				claimActivityAt = quotaUTC(record.ProbeActivityAt)
 			}
-			if claimActivityAt == nil {
+			var lastProbe time.Time
+			if record.LastAttemptAt != nil {
+				lastProbe = *record.LastAttemptAt
+			}
+			if claimActivityAt == nil && !coreauth.DevinQuotaRevalidationDue(devinAuth, lastProbe, now) {
 				// Forced claims may have no recoverable activity watermark. Clear an
 				// expired orphan instead of exposing collecting indefinitely.
 				if errFind == nil && record.CollectionStatus == "collecting" {
@@ -1063,6 +1121,7 @@ func quotaAuthFromRecord(record *AuthRecord) (*coreauth.Auth, error) {
 	auth.ID = strings.TrimSpace(record.UUID)
 	auth.Index = firstNonEmptyQuotaString(record.Index, record.UUID)
 	auth.Provider = strings.TrimSpace(record.Provider)
+	coreauth.ReconcileLegacyFileAuthKind(auth)
 	return auth, nil
 }
 
@@ -1084,7 +1143,7 @@ func quotaCredentialFromAuth(record AuthRecord, auth *coreauth.Auth, snapshot Qu
 		}
 		label += " " + credentialID
 	}
-	credentialType := quotaCredentialType(auth)
+	credentialType := QuotaCredentialType(auth)
 	item := QuotaCredentialSnapshot{
 		CredentialID:     credentialID,
 		AuthIndex:        authIndex,
@@ -1864,47 +1923,47 @@ func quotaCredentialIdentityChanged(existing AuthRecord, next AuthRecord) bool {
 	if errNext != nil {
 		return true
 	}
-	return quotaCredentialType(existingAuth) != quotaCredentialType(nextAuth)
+	return QuotaCredentialType(existingAuth) != QuotaCredentialType(nextAuth)
 }
 
-func quotaCredentialType(auth *coreauth.Auth) string {
+// QuotaCredentialType maps SDK credential kinds to Home's snapshot and probe categories.
+func QuotaCredentialType(auth *coreauth.Auth) string {
 	if auth == nil {
 		return "unknown"
 	}
 	if strings.Contains(strings.ToLower(auth.Provider), "vertex") {
 		return "vertex"
 	}
-	if auth.Attributes != nil {
-		if credentialType := normalizeQuotaCredentialType(auth.Attributes["auth_kind"]); credentialType != "" {
-			return credentialType
-		}
-	}
-	if credentialType := normalizeQuotaCredentialType(firstQuotaMetadataString(auth.Metadata, "auth_kind")); credentialType != "" {
-		return credentialType
-	}
-	if auth.Attributes != nil && strings.HasPrefix(strings.TrimSpace(auth.Attributes["source"]), "config:") {
-		return "provider_api_key"
-	}
-	if auth.Metadata != nil && strings.TrimSpace(firstQuotaMetadataString(auth.Metadata, "type")) != "" {
+	if coreauth.IsCodexUseSIWC(auth) {
 		return "oauth"
 	}
-	if auth.Attributes != nil && strings.TrimSpace(auth.Attributes["api_key"]) != "" {
+	// Older Home rows can contain the quota category as their auth_kind.
+	// Resolve only explicit kinds first so legacy config and file rows keep
+	// their original quota identity when a token or an email is present.
+	legacyKind := func(value string) string {
+		if strings.EqualFold(strings.ReplaceAll(strings.TrimSpace(value), "-", "_"), "provider_api_key") {
+			return sdk.AuthKindAPIKey
+		}
+		return value
+	}
+	declared := sdk.Auth{
+		Attributes: map[string]string{sdk.AttributeAuthKind: legacyKind(auth.Attributes[sdk.AttributeAuthKind])},
+		Metadata:   map[string]any{sdk.AttributeAuthKind: legacyKind(firstQuotaMetadataString(auth.Metadata, sdk.AttributeAuthKind))},
+	}
+	switch declared.AuthKind() {
+	case sdk.AuthKindAPIKey:
 		return "provider_api_key"
+	case sdk.AuthKindOAuth:
+		return "oauth"
+	}
+	view := sdk.Auth{Provider: auth.Provider, Attributes: auth.Attributes, Metadata: auth.Metadata, FileName: auth.FileName}
+	if view.AuthSourceKind() == sdk.AuthSourceConfig || view.AuthKind() == sdk.AuthKindAPIKey {
+		return "provider_api_key"
+	}
+	if firstQuotaMetadataString(auth.Metadata, "type") != "" {
+		return "oauth"
 	}
 	return "file_auth"
-}
-
-func normalizeQuotaCredentialType(value string) string {
-	value = strings.ToLower(strings.TrimSpace(value))
-	value = strings.ReplaceAll(value, "-", "_")
-	switch value {
-	case "apikey", "api_key", "provider_api_key":
-		return "provider_api_key"
-	case "oauth", "oauth2":
-		return "oauth"
-	default:
-		return ""
-	}
 }
 
 func quotaCredentialStatus(record AuthRecord, now time.Time) string {

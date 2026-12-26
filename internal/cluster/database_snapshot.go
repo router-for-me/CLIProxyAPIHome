@@ -1154,6 +1154,10 @@ func importDatabaseSnapshotRecords(ctx context.Context, tx *gorm.DB, snapshot *V
 	if errCounts := validateDatabaseSnapshotImportCounts(tx, result, snapshot.models); errCounts != nil {
 		return DatabaseSnapshotImportResult{}, errCounts
 	}
+	if err := migrateCodexRefreshOutcomes(tx); err != nil {
+		return DatabaseSnapshotImportResult{}, err
+	}
+
 	if errSequences := resetDatabaseSnapshotSequences(tx, backend, snapshot.models); errSequences != nil {
 		return DatabaseSnapshotImportResult{}, errSequences
 	}

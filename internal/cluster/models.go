@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
@@ -611,26 +612,34 @@ func (CertificateRecord) TableName() string {
 }
 
 type AuthIndex struct {
-	UUID           string
-	Version        int64
-	ID             string
-	Index          string
-	Provider       string
-	Label          string
-	Prefix         string
-	Status         coreauth.Status
-	Disabled       bool
-	Unavailable    bool
-	RefreshBlocked bool
-	NextRetryAfter time.Time
-	Quota          coreauth.QuotaState
-	ModelStates    map[string]*coreauth.ModelState
-	BaseURL        string
-	ProxyURL       string
-	ModelsHash     string
-	Attributes     map[string]string
-	ModelMetadata  map[string]any
+	UUID                 string
+	Version              int64
+	ID                   string
+	Index                string
+	Provider             string
+	Label                string
+	Prefix               string
+	Status               coreauth.Status
+	Disabled             bool
+	Unavailable          bool
+	RefreshBlocked       bool
+	SessionExpiry        sdk.SessionTokenExpiry
+	NextRefreshAfter     time.Time
+	NextRetryAfter       time.Time
+	CredentialCooldowns  []coreauth.CredentialCooldownRecord
+	CredentialObservedAt time.Time
+	DevinQuotaObservedAt time.Time
+	QuotaResetAt         time.Time
+	Quota                coreauth.QuotaState
+	ModelStates          map[string]*coreauth.ModelState
+	BaseURL              string
+	ProxyURL             string
+	ModelsHash           string
+	Attributes           map[string]string
+	ModelMetadata        map[string]any
 	// DisableCooling carries the optional credential override. Nil inherits the
 	// Home global setting.
 	DisableCooling *bool
+
+	CredentialIdentityVersion int64
 }

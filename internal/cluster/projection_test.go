@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 )
 
@@ -139,6 +140,7 @@ func TestProjectionPreservesAntigravityCapabilityHintsAndRouteMetadata(t *testin
 			"access_token":                 "secret-access",
 			"refresh_token":                "secret-refresh",
 			"project_id":                   "proj-123",
+			"quota_project":                "projects/billing-123",
 			"base_url":                     "https://daily-cloudcode-pa.googleapis.com",
 			"user_agent":                   "antigravity/1.104.0 darwin/arm64",
 			"antigravity_capability_hints": hints,
@@ -153,17 +155,62 @@ func TestProjectionPreservesAntigravityCapabilityHintsAndRouteMetadata(t *testin
 	}
 	minimal := adapter.ListMinimalAuths()[0]
 	if !minimal.RuntimeProjection || minimal.Metadata["access_token"] != nil || minimal.Metadata["refresh_token"] != nil {
-		t.Fatalf("minimal projection leaked secrets: %#v", minimal.Metadata)
+		t.Fatal("expected a tokenless Antigravity projection")
 	}
 	if minimal.ProxyURL != "http://proxy.example.test:8080" {
 		t.Fatalf("ProxyURL = %q, want http://proxy.example.test:8080", minimal.ProxyURL)
 	}
 	if minimal.Metadata["project_id"] != "proj-123" ||
+		minimal.Metadata["quota_project"] != "billing-123" ||
 		minimal.Metadata["base_url"] != "https://daily-cloudcode-pa.googleapis.com" ||
 		minimal.Metadata["user_agent"] != "antigravity/1.104.0 darwin/arm64" {
-		t.Fatalf("minimal projection lost Antigravity route metadata: %#v", minimal.Metadata)
+		t.Fatal("minimal projection lost Antigravity route metadata")
 	}
 	if !reflect.DeepEqual(minimal.Metadata["antigravity_capability_hints"], hints) {
 		t.Fatalf("minimal projection hints = %#v, want %#v", minimal.Metadata["antigravity_capability_hints"], hints)
+	}
+
+	delete(seed.Metadata, "quota_project")
+	if _, errUpdate := repo.UpsertAuth(ctx, seed, "update"); errUpdate != nil {
+		t.Fatal(errUpdate)
+	}
+	if errRefresh := adapter.RefreshAuthIndex(ctx, seed.ID); errRefresh != nil {
+		t.Fatal(errRefresh)
+	}
+	refreshed := adapter.ListMinimalAuths()[0]
+	if got := sdk.ResolveAntigravityAICodeQuotaProject(refreshed.AntigravityCredential()); got != "proj-123" {
+		t.Fatalf("quota project after removing override = %q, want proj-123", got)
+	}
+}
+
+func TestAntigravityProjectionPreservesQuotaProjectRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		attributes map[string]string
+		metadata   map[string]any
+	}{
+		{name: "metadata override", metadata: map[string]any{"quota_project": "projects/billing", "project_id": "account"}},
+		{name: "legacy alias", metadata: map[string]any{"quotaProject": "projects/legacy"}},
+		{name: "attribute override", attributes: map[string]string{"quota_project": "override"}, metadata: map[string]any{"quota_project": "billing"}},
+		{name: "invalid override", metadata: map[string]any{"quota_project": "invalid\n", "project_id": "account"}},
+		{name: "invalid project with legacy fallback", metadata: map[string]any{"project_id": "invalid\t", "quotaProject": "legacy"}},
+		{name: "invalid project only", metadata: map[string]any{"project_id": "invalid\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := &coreauth.Auth{ID: t.Name(), Index: t.Name(), Provider: "antigravity", Attributes: tc.attributes, Metadata: tc.metadata}
+			record, err := AuthToRecord(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			full := auth.AntigravityCredential()
+			minimal := authFromIndex(authIndexFromRecord(record, auth)).AntigravityCredential()
+			for _, mode := range []string{"auto", "v1alpha"} {
+				want := sdk.AntigravitySnapshotRouteFingerprintForMode(full, mode)
+				if got := sdk.AntigravitySnapshotRouteFingerprintForMode(minimal, mode); got != want {
+					t.Errorf("%s quota project changed during projection: %q -> %q", mode,
+						sdk.ResolveAntigravityAICodeQuotaProject(full), sdk.ResolveAntigravityAICodeQuotaProject(minimal))
+				}
+			}
+		})
 	}
 }

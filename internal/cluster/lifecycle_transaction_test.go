@@ -116,6 +116,8 @@ func TestIsLifecycleTimeout(t *testing.T) {
 	}{
 		"lock timeout":        {err: &pgconn.PgError{Code: "55P03"}, want: true},
 		"statement timeout":   {err: fmt.Errorf("refresh liveness: %w", &pgconn.PgError{Code: "57014"}), want: true},
+		"idle transaction":    {err: &pgconn.PgError{Code: "25P03"}, want: true},
+		"transaction timeout": {err: &pgconn.PgError{Code: "25P04"}, want: true},
 		"budget exhausted":    {err: fmt.Errorf("refresh liveness: %w", context.DeadlineExceeded), want: true},
 		"caller canceled":     {err: context.Canceled},
 		"deadlock":            {err: &pgconn.PgError{Code: "40P01"}},

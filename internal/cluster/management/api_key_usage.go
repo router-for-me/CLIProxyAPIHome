@@ -56,7 +56,7 @@ func (h *Handler) GetAPIKeyUsage(c *gin.Context) {
 	now := time.Now()
 	out := make(map[string]map[string]apiKeyUsageEntry)
 	for _, auth := range h.runtime.CoreManager().List() {
-		if auth == nil {
+		if !auth.CanExposeConfigKey() {
 			continue
 		}
 		kind, apiKey := auth.AccountInfo()

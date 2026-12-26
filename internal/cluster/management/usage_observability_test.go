@@ -326,6 +326,52 @@ func TestListRequestEventsReturnsFrontendContract(t *testing.T) {
 	}
 }
 
+func TestListRequestEventsPluginSource(t *testing.T) {
+	handler, closeRepo := newUsageObservabilityTestHandler(t)
+	defer closeRepo()
+	engine := gin.New()
+	engine.GET("/request-events", handler.ListRequestEvents)
+
+	const clientKey = "test-client-key"
+	const shortKey = "short123"
+	for _, tc := range []struct {
+		name   string
+		apiKey string
+		source string
+		want   any
+	}{
+		{name: "missing-account", apiKey: clientKey},
+		{name: "long-client-key", apiKey: clientKey, source: clientKey, want: "test...-key"},
+		{name: "short-client-key", apiKey: shortKey, source: shortKey, want: "****"},
+		{name: "reported-account", apiKey: clientKey, source: " account ", want: "account"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"timestamp":"2026-11-29T06:25:00Z","provider":"cpa-acp","executor_type":"plugin:cpa-acp","model":"test","alias":"acp/test","request_id":%q,"api_key":%q,"source":%q}`, tc.name, tc.apiKey, tc.source)
+			if _, errAppend := handler.repo.AppendUsage(t.Context(), payload, "192.0.2.10"); errAppend != nil {
+				t.Fatal(errAppend)
+			}
+			resp := httptest.NewRecorder()
+			engine.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/request-events?request_id="+tc.name, nil))
+			if resp.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.Code)
+			}
+			if strings.Contains(resp.Body.String(), tc.apiKey) {
+				t.Fatal("request event contains the raw client API key")
+			}
+			var page struct{ Items []map[string]any }
+			if errDecode := json.Unmarshal(resp.Body.Bytes(), &page); errDecode != nil {
+				t.Fatal(errDecode)
+			}
+			if len(page.Items) != 1 {
+				t.Fatalf("got %d events, want 1", len(page.Items))
+			}
+			if source, ok := page.Items[0]["source"]; !ok || source != tc.want {
+				t.Errorf("source = %v (present %t), want %v", source, ok, tc.want)
+			}
+		})
+	}
+}
+
 func TestGetRequestEventFilterOptionsReturnsDistinctOptions(t *testing.T) {
 	handler, closeRepo := newUsageObservabilityTestHandler(t)
 	defer closeRepo()

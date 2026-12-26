@@ -11,6 +11,17 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+func isMasterGateLockQuery(tx *gorm.DB) bool {
+	if tx.Statement.Table != "cluster_master_gate" {
+		return false
+	}
+	if _, ok := tx.Statement.Dest.(*lockedMasterGate); ok {
+		return strings.Contains(tx.Statement.SQL.String(), "FOR NO KEY UPDATE")
+	}
+	locking, ok := tx.Statement.Clauses["FOR"].Expression.(clause.Locking)
+	return ok && locking.Strength == "NO KEY UPDATE"
+}
+
 func TestRebalanceFinalFenceRollsBackSpeculativeWrites(t *testing.T) {
 	for _, backend := range []struct {
 		name string
@@ -39,8 +50,7 @@ func TestRebalanceFinalFenceRollsBackSpeculativeWrites(t *testing.T) {
 					failure := errors.New("test final snapshot failure")
 					fenced := false
 					if errRegister := f.repo.db.Callback().Query().After("gorm:query").Register("test:final-fence-boundary", func(tx *gorm.DB) {
-						locking, ok := tx.Statement.Clauses["FOR"].Expression.(clause.Locking)
-						if tx.Statement.Table != "cluster_master_gate" || !ok || locking.Strength != "NO KEY UPDATE" {
+						if !isMasterGateLockQuery(tx) {
 							return
 						}
 						fenced = true
@@ -55,6 +65,9 @@ func TestRebalanceFinalFenceRollsBackSpeculativeWrites(t *testing.T) {
 							if errUpdate := tx.Session(&gorm.Session{NewDB: true}).Model(&HomeProcessIncarnationRecord{}).Where("home_ip = ?", f.homes[0].IP).Update("state", HomeIncarnationRetired).Error; errUpdate != nil {
 								tx.AddError(errUpdate)
 							}
+						}
+						if row, ok := tx.Statement.Dest.(*lockedMasterGate); ok {
+							row.SampledAt = now
 						}
 					}); errRegister != nil {
 						t.Fatal(errRegister)
@@ -103,8 +116,7 @@ func TestRebalanceElectionFenceHasBoundedSQL(t *testing.T) {
 			f.repo.db.Logger = recorder
 			fenceIndex := -1
 			if errRegister := f.repo.db.Callback().Query().After("gorm:query").Register("test:fence-sql-budget", func(tx *gorm.DB) {
-				locking, ok := tx.Statement.Clauses["FOR"].Expression.(clause.Locking)
-				if tx.Statement.Table == "cluster_master_gate" && ok && locking.Strength == "NO KEY UPDATE" {
+				if isMasterGateLockQuery(tx) {
 					// Query callbacks precede the logger's Trace for this SELECT.
 					fenceIndex = len(recorder.statements)
 				}
@@ -112,7 +124,11 @@ func TestRebalanceElectionFenceHasBoundedSQL(t *testing.T) {
 				t.Fatal(errRegister)
 			}
 			f.reconcile(t, 0)
-			if fenceIndex < 0 || len(recorder.statements)-fenceIndex != 4 {
+			planSQL, claimSQL := 4, 3
+			if backend.name == "postgres" {
+				planSQL, claimSQL = 3, 2
+			}
+			if fenceIndex < 0 || len(recorder.statements)-fenceIndex != planSQL {
 				t.Fatalf("planning election fence SQL is not bounded: index=%d statements=%v", fenceIndex, recorder.statements)
 			}
 			for _, statement := range recorder.statements[fenceIndex:] {
@@ -125,7 +141,7 @@ func TestRebalanceElectionFenceHasBoundedSQL(t *testing.T) {
 			if !claimRebalanceTestPlan(t, f, plan) {
 				t.Fatal("claim rejected")
 			}
-			if fenceIndex < 0 || len(recorder.statements)-fenceIndex != 3 {
+			if fenceIndex < 0 || len(recorder.statements)-fenceIndex != claimSQL {
 				t.Fatalf("claim election fence SQL is not bounded: index=%d statements=%v", fenceIndex, recorder.statements)
 			}
 			for _, statement := range recorder.statements[fenceIndex:] {
@@ -133,7 +149,7 @@ func TestRebalanceElectionFenceHasBoundedSQL(t *testing.T) {
 					t.Fatalf("CPA work under claim fence: %s", statement)
 				}
 			}
-			t.Log("election fence: planning=4 SQL, CLAIM=3 SQL (including lock SELECT, excluding transaction control)")
+			t.Logf("election fence: planning=%d SQL, CLAIM=%d SQL (including lock SELECT, excluding transaction control)", planSQL, claimSQL)
 		})
 	}
 }
