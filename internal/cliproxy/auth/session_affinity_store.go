@@ -3,6 +3,8 @@ package auth
 import (
 	"context"
 	"errors"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -27,10 +29,73 @@ type SessionAffinityCommit struct {
 	AuthID    string
 	TTL       time.Duration
 	// SessionKey and Provider record a successful selection for cross-model
-	// Guardian inheritance. SessionKey hashes the session without its model or provider.
-	// Empty metadata keeps ordinary affinity without recording Guardian history.
+	// inheritance (Guardian and Antigravity). SessionKey hashes the session without
+	// its model or provider. Empty metadata keeps ordinary model-scoped affinity.
 	SessionKey string
 	Provider   string
+	// AliasSessionKeys optionally indexes alternative session identifiers (such as
+	// Antigravity labels.cascade_id when distinct from sessionId) onto the same
+	// credential so cross-node subagent lookups by parent_cascade_id resolve the
+	// parent's latest binding without schema changes.
+	AliasSessionKeys []string
+	// EnforceSessionAuth guards a cold-start or cross-model commit against racing
+	// with another model binding for the same session. When true, the commit
+	// conflicts if any live binding for EnforceSessionProvider (defaulting to
+	// Provider) across EnforceSessionKey (defaulting to SessionKey) and
+	// EnforceAliasSessionKeys (defaulting to AliasSessionKeys) already points to
+	// a credential other than AuthID and ExpectedSessionAuthID.
+	EnforceSessionAuth      bool
+	EnforceSessionProvider  string
+	EnforceSessionKey       string
+	EnforceAliasSessionKeys []string
+	ExpectedSessionAuthID   string
+}
+
+// EnforceSessionTarget returns the normalized provider and sorted, deduplicated
+// session keys that must be checked when EnforceSessionAuth is enabled.
+func (c SessionAffinityCommit) EnforceSessionTarget() (string, []string) {
+	if !c.EnforceSessionAuth {
+		return "", nil
+	}
+	provider := strings.TrimSpace(c.EnforceSessionProvider)
+	if provider == "" {
+		provider = strings.TrimSpace(c.Provider)
+	}
+	primary := c.EnforceSessionKey
+	if primary == "" {
+		primary = c.SessionKey
+	}
+	aliases := c.EnforceAliasSessionKeys
+	if len(aliases) == 0 {
+		aliases = c.AliasSessionKeys
+	}
+	if provider == "" || (primary == "" && len(aliases) == 0) {
+		return "", nil
+	}
+	seen := make(map[string]struct{}, 1+len(aliases))
+	keys := make([]string, 0, 1+len(aliases))
+	if primary != "" {
+		seen[primary] = struct{}{}
+		keys = append(keys, primary)
+	}
+	for _, alias := range aliases {
+		if alias == "" {
+			continue
+		}
+		if _, exists := seen[alias]; exists {
+			continue
+		}
+		seen[alias] = struct{}{}
+		keys = append(keys, alias)
+	}
+	sort.Strings(keys)
+	return provider, keys
+}
+
+// SessionAffinityAliasKey derives a 64-character hex storage key for an alias
+// session index row without colliding with model-scoped bindings or counter rows.
+func SessionAffinityAliasKey(aliasSessionKey, provider string) string {
+	return sessionBindingKey("__alias__", aliasSessionKey, provider)
 }
 
 // SessionAffinityStore provides authoritative reads and atomic conditional writes.

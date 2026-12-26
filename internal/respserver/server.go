@@ -22,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPIHome/internal/node"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/respserver/dispatch"
 	resppush "github.com/router-for-me/CLIProxyAPIHome/internal/respserver/push"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/respserver/subscribe"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -176,7 +177,7 @@ func (s *Server) syncClusterClientCount(ctx context.Context) {
 	}
 }
 
-func (s *Server) startSubscriptionUpdates(ctx context.Context, tracked *TrackedConnection, writer *safeWriter, liveness *subscriptionLiveness) context.CancelFunc {
+func (s *Server) startSubscriptionUpdates(ctx context.Context, tracked *TrackedConnection, writer *safeWriter, legacyHeartbeat *subscriptionLiveness) context.CancelFunc {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -185,7 +186,7 @@ func (s *Server) startSubscriptionUpdates(ctx context.Context, tracked *TrackedC
 		return cancel
 	}
 
-	go func() {
+	runLegacyHeartbeat := func() {
 		heartbeatTicker := time.NewTicker(subscriptionHeartbeatInterval)
 		defer heartbeatTicker.Stop()
 
@@ -195,7 +196,7 @@ func (s *Server) startSubscriptionUpdates(ctx context.Context, tracked *TrackedC
 				return
 			case <-heartbeatTicker.C:
 				lifetime := tracked.Lifetime()
-				if errLiveness := s.refreshSubscriptionLiveness(runCtx, lifetime, liveness); errLiveness != nil {
+				if errLiveness := s.refreshSubscriptionLiveness(runCtx, lifetime, legacyHeartbeat); errLiveness != nil {
 					if cluster.IsLifecycleTimeout(errLiveness) {
 						// Tolerate transient waits only until the independent persistence deadline.
 						// Ordinary messages and telemetry never renew that deadline.
@@ -218,7 +219,10 @@ func (s *Server) startSubscriptionUpdates(ctx context.Context, tracked *TrackedC
 				}
 			}
 		}
-	}()
+	}
+	if legacyHeartbeat != nil {
+		go runLegacyHeartbeat()
+	}
 
 	if s.cluster != nil {
 		updates, unsubscribe := s.subscribeClusterUpdates()
@@ -656,10 +660,13 @@ func (s *Server) HandleConn(ctx context.Context, conn net.Conn) {
 				return
 			}
 			if cmd == "PING" {
-				// Telemetry echoes do not refresh liveness or put database work into measured RTT.
-				// Periodic heartbeats and ordinary PINGs retain their existing lifetime checks.
-				latencyPing := len(args) == 2 && strings.HasPrefix(args[1], "home-rtt/")
-				if unsubscribeConfig != nil && !latencyPing {
+				// Only an explicit client heartbeat can renew a negotiated subscription.
+				// Telemetry and malformed PINGs never touch the membership.
+				heartbeat := len(args) == 2 && args[1] == subscribe.ClientHeartbeatV1
+				if !connEnv.ClientHeartbeat {
+					heartbeat = len(args) == 1 || (len(args) == 2 && !strings.HasPrefix(args[1], "home-rtt/"))
+				}
+				if unsubscribeConfig != nil && heartbeat {
 					lifetime := tracked.Lifetime()
 					if errLiveness := s.refreshSubscriptionLiveness(connectionCtx, lifetime, liveness); errLiveness != nil {
 						if cluster.IsLifecycleTimeout(errLiveness) {
@@ -765,7 +772,12 @@ func (s *Server) HandleConn(ctx context.Context, conn net.Conn) {
 			close(pendingConfigSubscriptionReady)
 			pendingConfigSubscriptionReady = nil
 			pendingConfigSubscriptionAborted = nil
-			cancelSubscriptionUpdates = s.startSubscriptionUpdates(connectionCtx, tracked, writer, liveness)
+			legacyHeartbeat := liveness
+			if connEnv.ClientHeartbeat {
+				// The exact lifetime's watchdog stays armed even without a server ticker.
+				legacyHeartbeat = nil
+			}
+			cancelSubscriptionUpdates = s.startSubscriptionUpdates(connectionCtx, tracked, writer, legacyHeartbeat)
 		}
 	}
 }

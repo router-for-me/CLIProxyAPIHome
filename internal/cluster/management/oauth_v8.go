@@ -5,25 +5,21 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 )
 
 // StartOAuthV8 dispatches login using the provider query parameter.
 func (h *Handler) StartOAuthV8(c *gin.Context) {
-	switch strings.ToLower(strings.TrimSpace(c.Query("provider"))) {
+	provider := strings.ToLower(strings.TrimSpace(c.Query("provider")))
+	if capability, ok := grants.LookupOAuthProvider(provider); ok && capability.BrowserSession != "" {
+		h.requestBrowserLogin(c, provider)
+		return
+	}
+	switch provider {
 	case "":
 		c.JSON(http.StatusBadRequest, gin.H{"error": "provider is required"})
-	case "claude":
-		h.RequestAnthropicToken(c)
-	case "codex":
-		h.RequestCodexToken(c)
-	case "antigravity":
-		h.RequestAntigravityToken(c)
 	case "kimi", "kimi-ai":
 		h.RequestKimiToken(c)
-	case "xai":
-		h.RequestXAIToken(c)
-	case "devin":
-		h.RequestDevinToken(c)
 	case "copilot":
 		h.RequestCopilotToken(c)
 	case "meta":

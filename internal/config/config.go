@@ -6,16 +6,16 @@ package config
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"slices"
-	"sort"
 	"strings"
 	"syscall"
 
 	"github.com/google/uuid"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/crypto/bcrypt"
@@ -31,6 +31,7 @@ var ErrInvalidProviderCredentialID = errors.New("provider credential id must be 
 
 // Config represents the application's configuration, loaded from a YAML file.
 type Config struct {
+	providerGrantConfig *sdkconfig.Config
 	// RawConfig is the complete submitted configuration, not an execution-field remainder.
 	// Runtime fields below are a read projection; configuration writes update the tree.
 	RawConfig map[string]any `yaml:"-" json:"-"`
@@ -94,7 +95,9 @@ type Config struct {
 	UsageStatisticsEnabled bool `yaml:"usage-statistics-enabled" json:"usage-statistics-enabled"`
 
 	// DisableCooling disables Home request-error and quota cooldown scheduling when true.
-	DisableCooling bool `yaml:"disable-cooling" json:"disable-cooling"`
+	DisableCooling    bool                           `yaml:"disable-cooling" json:"disable-cooling"`
+	CredentialRefresh sdkauth.RefreshPolicy          `yaml:"-" json:"-"`
+	CredentialRules   sdkauth.CredentialResultPolicy `yaml:"-" json:"-"`
 
 	// AuthAutoRefreshWorkers overrides the size of the core auth auto-refresh worker pool.
 	// When <= 0, the default worker count is used.
@@ -147,7 +150,7 @@ type Config struct {
 	// Used for services that use Vertex AI-style paths but with simple API key authentication.
 	VertexCompatAPIKey []VertexCompatKey `yaml:"vertex-api-key" json:"vertex-api-key"`
 
-	// OAuthExcludedModels defines per-provider global model exclusions applied to OAuth/file-backed auth entries.
+	// OAuthExcludedModels filters each provider's OAuth/file-backed models and all local ACP routes under the "acp" key.
 	OAuthExcludedModels map[string][]string `yaml:"oauth-excluded-models,omitempty" json:"oauth-excluded-models,omitempty"`
 
 	// OAuthModelAlias defines global model name aliases for OAuth/file-backed auth channels.
@@ -161,10 +164,17 @@ type Config struct {
 	OAuthRequestScopedErrors map[string][]RequestScopedErrorRule `yaml:"oauth-request-scoped-errors,omitempty" json:"oauth-request-scoped-errors,omitempty"`
 }
 
+const (
+	// AntigravityAICodeEndpointModeV1Internal routes Antigravity to legacy daily-cloudcode-pa (v1internal).
+	AntigravityAICodeEndpointModeV1Internal = sdkconfig.AntigravityAICodeEndpointModeV1Internal
+	// AntigravityAICodeEndpointModeAuto lets verified upstream flags select the catalog protocol.
+	AntigravityAICodeEndpointModeAuto = sdkconfig.AntigravityAICodeEndpointModeAuto
+	// AntigravityAICodeEndpointModeV1Alpha probes v1alpha first and only falls back for an unsupported endpoint.
+	AntigravityAICodeEndpointModeV1Alpha = sdkconfig.AntigravityAICodeEndpointModeV1Alpha
+)
+
 // AntigravityConfig configures provider-wide Antigravity request behavior.
-type AntigravityConfig struct {
-	TOSPauseWindow string `yaml:"tos-pause-window,omitempty" json:"tos-pause-window,omitempty"`
-}
+type AntigravityConfig = sdkconfig.AntigravityConfig
 
 // TLSConfig holds HTTPS server settings.
 type TLSConfig struct {
@@ -239,7 +249,8 @@ type QuotaExceeded struct {
 // RoutingConfig configures how credentials are selected for requests.
 type RoutingConfig struct {
 	// SessionAffinityRebindOn controls failover binding changes: any, quota, or never.
-	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
+	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models,omitempty" json:"session-affinity-rebind-on-models,omitempty"`
+	SessionAffinityRebindOn       string   `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
 	// Strategy selects the credential selection strategy.
 	// Supported values: "round-robin" (default), "fill-first".
 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`
@@ -266,17 +277,7 @@ type RoutingConfig struct {
 // It maps the upstream model name (Name) to the client-visible alias (Alias).
 // When Fork is true, the alias is added as an additional model in listings while
 // keeping the original model ID available.
-type OAuthModelAlias struct {
-	Name         string `yaml:"name" json:"name"`
-	Alias        string `yaml:"alias" json:"alias"`
-	Fork         bool   `yaml:"fork,omitempty" json:"fork,omitempty"`
-	ForceMapping bool   `yaml:"force-mapping,omitempty" json:"force-mapping,omitempty"`
-
-	// Settings shared with CPA V8.
-	DisplayName string `yaml:"display-name,omitempty" json:"display-name,omitempty"`
-	// OpenAPI selects the Vertex execution endpoint without changing Home alias resolution.
-	OpenAPI *bool `yaml:"openapi,omitempty" json:"openapi,omitempty"`
-}
+type OAuthModelAlias = sdkconfig.OAuthModelAlias
 
 // ResolveOAuthModelSetting finds the best matching OAuthModelSetting for a given model.
 // An exact Alias match on the model ID takes precedence over a general Name match.
@@ -668,6 +669,11 @@ type OpenAICompatibility struct {
 	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
 }
 
+// CompatibilityIdentity returns the fields used to select a provider group.
+func (c OpenAICompatibility) CompatibilityIdentity() (string, string, bool) {
+	return c.Name, c.BaseURL, c.Disabled
+}
+
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.
 type OpenAICompatibilityAPIKey struct {
 	CredentialConfig `yaml:",inline" json:"-"`
@@ -812,32 +818,12 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 		return nil, errNormalizeIDs
 	}
 
-	// Sanitize Gemini API key configuration and migrate legacy entries.
-	cfg.SanitizeGeminiKeys()
-
-	// Sanitize native Interactions API key configuration.
-	cfg.SanitizeInteractionsKeys()
-
-	// Sanitize Vertex-compatible API keys.
-	cfg.SanitizeVertexCompatKeys()
-
-	// Sanitize Codex keys: drop entries without base-url
-	cfg.SanitizeCodexKeys()
-
-	// Sanitize xAI keys: drop entries without base-url
-	cfg.SanitizeXAIKeys()
-
-	// Sanitize Meta keys: require an API key and default the official base URL.
-	cfg.SanitizeMetaKeys()
-
-	// Sanitize Claude key headers
-	cfg.SanitizeClaudeKeys()
-
-	// Sanitize OpenAI compatibility providers: drop entries without base-url
-	cfg.SanitizeOpenAICompatibility()
+	if errKeys := cfg.NormalizeCredentials(); errKeys != nil {
+		return nil, errKeys
+	}
 
 	// Normalize OAuth provider model exclusion map.
-	cfg.OAuthExcludedModels = NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)
+	cfg.OAuthExcludedModels = sdkconfig.NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)
 
 	// Normalize global OAuth model name aliases.
 	cfg.SanitizeOAuthModelAlias()
@@ -847,6 +833,9 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 	// Return the populated configuration struct.
 	return &cfg, nil
 }
+
+// GetForceMapping returns the configured response model policy.
+func (m OpenAICompatibilityModel) GetForceMapping() bool { return m.ForceMapping }
 
 func optionalConfigFallback() *Config {
 	return &Config{
@@ -859,51 +848,12 @@ func optionalConfigFallback() *Config {
 // It trims whitespace, normalizes channel keys to lower-case, drops empty entries,
 // allows multiple aliases per upstream name, and ensures aliases are unique within each channel.
 func (cfg *Config) SanitizeOAuthModelAlias() {
-	// Resolve credential context before calling upstream OAuth services.
-	if cfg == nil || len(cfg.OAuthModelAlias) == 0 {
+	if cfg == nil {
 		return
 	}
-	out := make(map[string][]OAuthModelAlias, len(cfg.OAuthModelAlias))
-	for rawChannel, aliases := range cfg.OAuthModelAlias {
-		channel := strings.ToLower(strings.TrimSpace(rawChannel))
-		if channel == "" || len(aliases) == 0 {
-			continue
-		}
-		seenAlias := make(map[string]struct{}, len(aliases))
-		clean := make([]OAuthModelAlias, 0, len(aliases))
-		for _, entry := range aliases {
-			name := strings.TrimSpace(entry.Name)
-			alias := strings.TrimSpace(entry.Alias)
-			if name == "" || alias == "" {
-				continue
-			}
-			if strings.EqualFold(name, alias) {
-				continue
-			}
-			aliasKey := strings.ToLower(alias)
-			if _, ok := seenAlias[aliasKey]; ok {
-				continue
-			}
-			seenAlias[aliasKey] = struct{}{}
-			var openAPI *bool
-			if channel == "vertex" && entry.OpenAPI != nil {
-				value := *entry.OpenAPI
-				openAPI = &value
-			}
-			clean = append(clean, OAuthModelAlias{
-				Name:         name,
-				Alias:        alias,
-				Fork:         entry.Fork,
-				DisplayName:  strings.TrimSpace(entry.DisplayName),
-				ForceMapping: entry.ForceMapping,
-				OpenAPI:      openAPI,
-			})
-		}
-		if len(clean) > 0 {
-			out[channel] = clean
-		}
-	}
-	cfg.OAuthModelAlias = out
+	shared := sdkconfig.Config{OAuthModelAlias: cfg.OAuthModelAlias}
+	shared.SanitizeOAuthModelAlias()
+	cfg.OAuthModelAlias = shared.OAuthModelAlias
 }
 
 // NormalizeProviderCredentialIDs normalizes legacy UUID input to immutable IDs.
@@ -1017,212 +967,6 @@ func OpenAICompatibleProviderKey(name string) string {
 	return prefix + name
 }
 
-// SanitizeOpenAICompatibility removes OpenAI-compatibility provider entries that are
-// not actionable, specifically those missing a BaseURL. It trims whitespace before
-// evaluation and preserves the relative order of remaining entries.
-func (cfg *Config) SanitizeOpenAICompatibility() {
-	if cfg == nil || len(cfg.OpenAICompatibility) == 0 {
-		return
-	}
-	out := make([]OpenAICompatibility, 0, len(cfg.OpenAICompatibility))
-	for i := range cfg.OpenAICompatibility {
-		e := cfg.OpenAICompatibility[i]
-		e.Name = strings.TrimSpace(e.Name)
-		e.Prefix = normalizeModelPrefix(e.Prefix)
-		e.BaseURL = strings.TrimSpace(e.BaseURL)
-		e.Headers = NormalizeHeaders(e.Headers)
-		if e.BaseURL == "" {
-			// Skip providers with no base-url; treated as removed
-			continue
-		}
-		out = append(out, e)
-	}
-	cfg.OpenAICompatibility = out
-}
-
-// SanitizeCodexKeys removes Codex API key entries missing a BaseURL.
-// It trims whitespace and preserves order for remaining entries.
-func (cfg *Config) SanitizeCodexKeys() {
-	if cfg == nil {
-		return
-	}
-	cfg.CodexKey = sanitizeCodexKeyEntries(cfg.CodexKey)
-}
-
-// SanitizeXAIKeys removes xAI API key entries missing a BaseURL.
-// It applies the same normalization rules as codex-api-key.
-func (cfg *Config) SanitizeXAIKeys() {
-	if cfg == nil {
-		return
-	}
-	cfg.XAIKey = sanitizeCodexKeyEntries(cfg.XAIKey)
-	for i := range cfg.XAIKey {
-		cfg.XAIKey[i].AlphaSearch = false
-	}
-}
-
-// SanitizeMetaKeys normalizes Meta API key entries, defaulting BaseURL to https://api.meta.ai/v1 if empty.
-func (cfg *Config) SanitizeMetaKeys() {
-	if cfg == nil {
-		return
-	}
-	cfg.MetaKey = sanitizeMetaKeyEntries(cfg.MetaKey)
-}
-
-func sanitizeMetaKeyEntries(entries []MetaKey) []MetaKey {
-	if len(entries) == 0 {
-		return entries
-	}
-	out := make([]MetaKey, 0, len(entries))
-	for i := range entries {
-		e := entries[i]
-		e.APIKey = strings.TrimSpace(e.APIKey)
-		// meta-api-key requires a valid API key. DCA tokens require OAuth storage.
-		if e.APIKey == "" || strings.HasPrefix(e.APIKey, "dca:") {
-			continue
-		}
-		e.Prefix = normalizeModelPrefix(e.Prefix)
-		e.BaseURL = strings.TrimSpace(e.BaseURL)
-		if e.BaseURL == "" {
-			e.BaseURL = "https://api.meta.ai/v1"
-		}
-		e.Headers = NormalizeHeaders(e.Headers)
-		e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
-		e.AlphaSearch = false
-		out = append(out, e)
-	}
-	return out
-}
-
-func sanitizeCodexKeyEntries(entries []CodexKey) []CodexKey {
-	if len(entries) == 0 {
-		return entries
-	}
-	out := make([]CodexKey, 0, len(entries))
-	for i := range entries {
-		e := entries[i]
-		e.Prefix = normalizeModelPrefix(e.Prefix)
-		e.BaseURL = strings.TrimSpace(e.BaseURL)
-		e.Headers = NormalizeHeaders(e.Headers)
-		e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
-		if e.BaseURL == "" {
-			continue
-		}
-		out = append(out, e)
-	}
-	return out
-}
-
-// SanitizeClaudeKeys normalizes headers and excluded models for Claude credentials.
-func (cfg *Config) SanitizeClaudeKeys() {
-	if cfg == nil || len(cfg.ClaudeKey) == 0 {
-		return
-	}
-	for i := range cfg.ClaudeKey {
-		entry := &cfg.ClaudeKey[i]
-		entry.Prefix = normalizeModelPrefix(entry.Prefix)
-		entry.Headers = NormalizeHeaders(entry.Headers)
-		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
-	}
-}
-
-// SanitizeGeminiKeys deduplicates and normalizes Gemini credentials.
-// Distinct scheduling, model, and CPA execution options remain separate credentials.
-func (cfg *Config) SanitizeGeminiKeys() {
-	// Keep validation before state changes so failures leave existing data intact.
-	if cfg == nil {
-		return
-	}
-	cfg.GeminiKey = sanitizeGeminiKeyEntries(cfg.GeminiKey)
-}
-
-// SanitizeInteractionsKeys deduplicates and normalizes native Interactions credentials.
-func (cfg *Config) SanitizeInteractionsKeys() {
-	if cfg == nil {
-		return
-	}
-	cfg.InteractionsKey = sanitizeGeminiKeyEntries(cfg.InteractionsKey)
-}
-
-func sanitizeGeminiKeyEntries(entries []GeminiKey) []GeminiKey {
-	seen := make(map[string]struct{}, len(entries))
-	out := entries[:0]
-	for i := range entries {
-		entry := entries[i]
-		entry.APIKey = strings.TrimSpace(entry.APIKey)
-		entry.BaseURL = strings.TrimSpace(entry.BaseURL)
-		if entry.APIKey == "" && entry.BaseURL == "" {
-			continue
-		}
-		entry.Prefix = normalizeModelPrefix(entry.Prefix)
-		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
-		entry.Headers = NormalizeHeaders(entry.Headers)
-		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
-		uniqueKey := formatGeminiKeyDedupID(entry)
-		if _, exists := seen[uniqueKey]; exists {
-			continue
-		}
-		seen[uniqueKey] = struct{}{}
-		out = append(out, entry)
-	}
-	return out
-}
-
-func formatGeminiKeyDedupID(entry GeminiKey) string {
-	var b strings.Builder
-	b.WriteString(entry.APIKey)
-	b.WriteByte(0)
-	b.WriteString(entry.BaseURL)
-	b.WriteByte(0)
-	b.WriteString(entry.ProxyURL)
-	b.WriteByte(0)
-	b.WriteString(entry.Prefix)
-	b.WriteByte(0)
-	b.WriteString(FormatSortedHeaders(entry.Headers))
-	b.WriteByte(0)
-	raw, _ := yaml.Marshal(entry)
-	var options map[string]any
-	_ = yaml.Unmarshal(raw, &options)
-	delete(options, "id")
-	delete(options, "uuid")
-	encoded, _ := json.Marshal(options)
-	b.Write(encoded)
-	return b.String()
-}
-
-// FormatSortedHeaders serializes headers deterministically with null byte separators.
-func FormatSortedHeaders(headers map[string]string) string {
-	if len(headers) == 0 {
-		return ""
-	}
-	keys := make([]string, 0, len(headers))
-	for key := range headers {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	var b strings.Builder
-	for _, key := range keys {
-		b.WriteString(key)
-		b.WriteByte(0)
-		b.WriteString(headers[key])
-		b.WriteByte(0)
-	}
-	return b.String()
-}
-
-// normalizeModelPrefix normalizes a model prefix.
-func normalizeModelPrefix(prefix string) string {
-	trimmed := strings.TrimSpace(prefix)
-	trimmed = strings.Trim(trimmed, "/")
-	if trimmed == "" {
-		return ""
-	}
-	if strings.Contains(trimmed, "/") {
-		return ""
-	}
-	return trimmed
-}
-
 // looksLikeBcrypt returns true if the provided string appears to be a bcrypt hash.
 func looksLikeBcrypt(s string) bool {
 	return len(s) > 4 && (s[:4] == "$2a$" || s[:4] == "$2b$" || s[:4] == "$2y$")
@@ -1238,75 +982,6 @@ func NormalizeRemoteManagementSecret(secret string) (string, bool, error) {
 		return "", false, errHash
 	}
 	return hashed, true, nil
-}
-
-// NormalizeHeaders trims header keys and values and removes empty pairs.
-func NormalizeHeaders(headers map[string]string) map[string]string {
-	if len(headers) == 0 {
-		return nil
-	}
-	clean := make(map[string]string, len(headers))
-	for k, v := range headers {
-		key := strings.TrimSpace(k)
-		val := strings.TrimSpace(v)
-		if key == "" || val == "" {
-			continue
-		}
-		clean[key] = val
-	}
-	if len(clean) == 0 {
-		return nil
-	}
-	return clean
-}
-
-// NormalizeExcludedModels trims, lowercases, and deduplicates model exclusion patterns.
-// It preserves the order of first occurrences and drops empty entries.
-func NormalizeExcludedModels(models []string) []string {
-	if len(models) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(models))
-	out := make([]string, 0, len(models))
-	for _, raw := range models {
-		trimmed := strings.ToLower(strings.TrimSpace(raw))
-		if trimmed == "" {
-			continue
-		}
-		if _, exists := seen[trimmed]; exists {
-			continue
-		}
-		seen[trimmed] = struct{}{}
-		out = append(out, trimmed)
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-// NormalizeOAuthExcludedModels cleans provider -> excluded models mappings by normalizing provider keys
-// and applying model exclusion normalization to each entry.
-func NormalizeOAuthExcludedModels(entries map[string][]string) map[string][]string {
-	if len(entries) == 0 {
-		return nil
-	}
-	out := make(map[string][]string, len(entries))
-	for provider, models := range entries {
-		key := strings.ToLower(strings.TrimSpace(provider))
-		if key == "" {
-			continue
-		}
-		normalized := NormalizeExcludedModels(models)
-		if len(normalized) == 0 {
-			continue
-		}
-		out[key] = normalized
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 // hashSecret hashes the given secret using bcrypt.

@@ -66,9 +66,10 @@ func ingestUsagePayload(ctx context.Context, env dispatch.Env, runtime usageInge
 	if payload == "" || !gjson.Valid(payload) {
 		return dispatch.Err("invalid usage json")
 	}
+	stateOnly := gjson.Get(payload, "fail.state_only").Type == gjson.True
 	var sink home.PluginUsageSink
 	var responseHeaders http.Header
-	if runtime != nil {
+	if runtime != nil && !stateOnly {
 		sink = runtime.UsagePluginSink()
 		if sink != nil {
 			// Response headers belong to in-memory plugin feedback only. Database
@@ -92,6 +93,19 @@ func ingestUsagePayload(ctx context.Context, env dispatch.Env, runtime usageInge
 		return dispatch.Err("invalid usage json")
 	}
 	payload = enrichedPayload
+
+	// Late credential feedback belongs to an execution that was already counted.
+	// Apply it without creating a usage row, billing event, or plugin delivery.
+	if stateOnly {
+		if runtime == nil {
+			return dispatch.Err("usage feedback unavailable")
+		}
+		if errFeedback := runtime.RecordUsagePayload(ctx, payload); errFeedback != nil {
+			log.Errorf("usage feedback error: %v", errFeedback)
+			return dispatch.Err("usage feedback failed")
+		}
+		return dispatch.Integer(1)
+	}
 
 	if runtime != nil {
 		var pluginUsage pluginapi.UsageRecord

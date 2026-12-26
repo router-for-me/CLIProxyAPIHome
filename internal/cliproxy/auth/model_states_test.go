@@ -261,6 +261,42 @@ func TestDescribeModelStatesCanceledRequest(t *testing.T) {
 	}
 }
 
+func TestDispatchWithLegacyModelErrorWithoutRetryWindow(t *testing.T) {
+	const model = "fixture"
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name           string
+		httpStatus     int
+		status         Status
+		disableCooling bool
+		quota          QuotaState
+		blocked        bool
+	}{
+		{name: "cooling disabled", httpStatus: http.StatusForbidden, status: StatusError, disableCooling: true},
+		{name: "no configured retry", httpStatus: http.StatusNotImplemented, status: StatusError},
+		{name: "disabled model", httpStatus: http.StatusForbidden, status: StatusDisabled, blocked: true},
+		{name: "active quota", httpStatus: http.StatusServiceUnavailable, status: StatusError, quota: QuotaState{Exceeded: true, NextRecoverAt: now.Add(time.Hour)}, blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := NewManager(nil, nil, nil)
+			t.Cleanup(manager.Shutdown)
+			manager.SetConfig(&internalconfig.Config{DisableCooling: tc.disableCooling})
+			// This is the model state persisted by Home before SDK cooldown records.
+			state := &ModelState{Status: tc.status, Unavailable: true, Quota: tc.quota, LastError: &Error{HTTPStatus: tc.httpStatus}}
+			a := &Auth{ID: t.Name(), Provider: "codex", Status: StatusError, ModelStates: map[string]*ModelState{model: state}}
+			registerDispatchTestAuth(t, manager, a, model)
+			view := manager.DescribeModelStates(a, model, now)[0]
+			if view.Blocked != tc.blocked || !reflect.DeepEqual(view.State, state) {
+				t.Fatalf("unexpected availability or diagnostic history: %+v", view)
+			}
+			_, err := manager.Dispatch(t.Context(), []string{a.Provider}, model, Options{})
+			if (err != nil) != tc.blocked {
+				t.Fatalf("dispatch error = %v, want blocked=%t", err, tc.blocked)
+			}
+		})
+	}
+}
+
 func TestDescribeModelStatesUnregisteredKeyIsNotAliased(t *testing.T) {
 	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	manager := NewManager(nil, nil, nil)

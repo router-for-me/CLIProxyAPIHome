@@ -135,8 +135,12 @@ func TestRebalanceStageTwoSQLBudget(t *testing.T) {
 					recorder := &rebalanceSQLRecorder{Interface: f.repo.db.Logger}
 					f.repo.db.Logger = recorder
 					f.reconcile(t, 0)
-					if len(recorder.statements) != test.wantSQL {
-						t.Fatalf("planner SQL = %d, want %d: %v", len(recorder.statements), test.wantSQL, recorder.statements)
+					wantSQL := test.wantSQL
+					if backend.name == "postgres" {
+						wantSQL-- // The final gate lock also returns the database clock.
+					}
+					if len(recorder.statements) != wantSQL {
+						t.Fatalf("planner SQL = %d, want %d: %v", len(recorder.statements), wantSQL, recorder.statements)
 					}
 					if recorder.count("SELECT", "cpa_rebalance_plans") != 1 || recorder.count("INSERT", "cluster_master_gate") != 0 || recorder.count("DELETE", "") != 0 {
 						t.Fatalf("redundant planner statements: %v", recorder.statements)
@@ -327,9 +331,14 @@ func TestRebalanceStageOneElectionSQLAndFlags(t *testing.T) {
 			}
 			recorder := &rebalanceSQLRecorder{Interface: f.repo.db.Logger}
 			f.repo.db.Logger = recorder
-			for index, wantSQL := range []int{6, 5} {
+			// The owner renews the lease and repairs flags; followers only read.
+			budgets := []int{6, 4}
+			if backend.name == "postgres" {
+				budgets = []int{5, 3}
+			}
+			for index, wantSQL := range budgets {
 				recorder.statements, recorder.rows = nil, nil
-				if errBeat := f.coordinators[index].heartbeatAndElect(t.Context(), f.homes[index]); errBeat != nil {
+				if errBeat := f.coordinators[index].elect(t.Context(), electionRequest{home: f.homes[index], epoch: f.coordinators[index].currentElectionEpoch()}); errBeat != nil {
 					t.Fatal(errBeat)
 				}
 				if len(recorder.statements) != wantSQL {

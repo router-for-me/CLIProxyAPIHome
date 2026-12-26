@@ -2,12 +2,14 @@ package registry
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/ojson"
 )
 
 func TestCatalogSourcesHotReload(t *testing.T) {
@@ -16,10 +18,10 @@ func TestCatalogSourcesHotReload(t *testing.T) {
 	oldCtx := catalogRuntime.ctx
 	catalogRuntime.ctx = nil
 	catalogRuntime.Unlock()
-	oldModels := getModels()
-	codexClientCatalogStore.mu.RLock()
-	oldCodexData, oldCodexRevision := codexClientCatalogStore.data, codexClientCatalogStore.revision
-	codexClientCatalogStore.mu.RUnlock()
+	modelsCatalogStore.mu.RLock()
+	oldModels, oldIndex := modelsCatalogStore.data, modelsCatalogStore.codex
+	oldCodexData, oldCodexRevision := modelsCatalogStore.codexData, modelsCatalogStore.codexRevision
+	modelsCatalogStore.mu.RUnlock()
 	devinCatalogStore.mu.RLock()
 	oldDevinModels, oldDevinData, oldDevinRevision := devinCatalogStore.models, devinCatalogStore.rawJSON, devinCatalogStore.revision
 	devinCatalogStore.mu.RUnlock()
@@ -44,11 +46,9 @@ func TestCatalogSourcesHotReload(t *testing.T) {
 			updater.mu.Unlock()
 		}
 		modelsCatalogStore.mu.Lock()
-		modelsCatalogStore.data = oldModels
+		modelsCatalogStore.data, modelsCatalogStore.codex = oldModels, oldIndex
+		modelsCatalogStore.codexData, modelsCatalogStore.codexRevision = oldCodexData, oldCodexRevision
 		modelsCatalogStore.mu.Unlock()
-		codexClientCatalogStore.mu.Lock()
-		codexClientCatalogStore.data, codexClientCatalogStore.revision = oldCodexData, oldCodexRevision
-		codexClientCatalogStore.mu.Unlock()
 		devinCatalogStore.mu.Lock()
 		devinCatalogStore.models, devinCatalogStore.rawJSON, devinCatalogStore.revision = oldDevinModels, oldDevinData, oldDevinRevision
 		devinCatalogStore.mu.Unlock()
@@ -59,32 +59,22 @@ func TestCatalogSourcesHotReload(t *testing.T) {
 	})
 	writeSources := func(label string) CatalogSources {
 		t.Helper()
-		var general staticModelsJSON
-		if errUnmarshal := json.Unmarshal(embeddedModelsJSON, &general); errUnmarshal != nil {
-			t.Fatal(errUnmarshal)
-		}
-		general.Claude[0].ID = "claude-" + label
-		var codex codexClientModelsPayload
-		if errUnmarshal := json.Unmarshal(embeddedCodexClientModelsJSON, &codex); errUnmarshal != nil {
-			t.Fatal(errUnmarshal)
-		}
-		codex.Models[0]["slug"] = "codex-" + label
-		write := func(name string, value any) string {
+		write := func(name string, original []byte, field, value string) string {
 			t.Helper()
-			data, errMarshal := json.Marshal(value)
-			if errMarshal != nil {
-				t.Fatal(errMarshal)
+			doc := ojson.NewDoc(slices.Clone(original))
+			if errSet := doc.Set(field, value); errSet != nil {
+				t.Fatal(errSet)
 			}
 			path := filepath.Join(t.TempDir(), name+".json")
-			if errWrite := os.WriteFile(path, data, 0600); errWrite != nil {
+			if errWrite := os.WriteFile(path, doc.Bytes(), 0600); errWrite != nil {
 				t.Fatal(errWrite)
 			}
 			return path
 		}
 		return CatalogSources{
-			Catalog:      write("general", general),
-			CodexCatalog: write("codex", codex),
-			DevinCatalog: write("devin", map[string]any{"devin": []map[string]string{{"id": "devin/" + label}}}),
+			Catalog:      write("general", embeddedModelsJSON, "claude.0.id", "claude-"+label),
+			CodexCatalog: write("codex", embeddedCodexClientModelsJSON, "models.0.slug", "codex-"+label),
+			DevinCatalog: write("devin", []byte(`{"devin":[{}]}`), "devin.0.id", "devin/"+label),
 		}
 	}
 	await := func(label string) {
@@ -94,13 +84,9 @@ func TestCatalogSourcesHotReload(t *testing.T) {
 		ticker := time.NewTicker(time.Millisecond)
 		defer ticker.Stop()
 		for {
-			var codex codexClientModelsPayload
 			data, _ := GetCodexClientModelsSnapshot()
-			if errUnmarshal := json.Unmarshal(data, &codex); errUnmarshal != nil {
-				t.Fatal(errUnmarshal)
-			}
 			devin := GetDevinModels()
-			if getModels().Claude[0].ID == "claude-"+label && len(codex.Models) > 0 && codex.Models[0]["slug"] == "codex-"+label && len(devin) == 1 && devin[0].ID == label {
+			if getModels().Claude[0].ID == "claude-"+label && ojson.GetBytes(data, "models.0.slug").String() == "codex-"+label && len(devin) == 1 && devin[0].ID == label {
 				return
 			}
 			select {

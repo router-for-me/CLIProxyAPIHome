@@ -2,19 +2,19 @@ package home
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/watcher/synthesizer"
-	"github.com/tidwall/gjson"
 )
 
 func TestCodexConfigurationUpdateCapabilityFollowsSelectedHomeCredential(t *testing.T) {
-	const model = "opaque-home-model"
+	const model = "gpt-6.3-astra"
 	cfg := &config.Config{CodexKey: []config.CodexKey{
 		{APIKey: "enabled-key", Models: []config.CodexModel{{Name: model, SupportConfigurationUpdate: true}}},
 		{APIKey: "disabled-key", Models: []config.CodexModel{{Name: model}}},
@@ -48,10 +48,23 @@ func TestCodexConfigurationUpdateCapabilityFollowsSelectedHomeCredential(t *test
 	if len(byKey) != 2 {
 		t.Fatalf("synthesized credentials = %v", byKey)
 	}
+	oauth := &coreauth.Auth{
+		ID: "codex-oauth-effort", Provider: "codex", Status: coreauth.StatusActive,
+		Attributes: map[string]string{"plan_type": "plus"},
+		Metadata:   map[string]any{"access_token": "test-token"},
+	}
+	if _, errRegister := manager.Register(t.Context(), oauth); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	runtime.registerModelsForAuth(oauth)
+	manager.RefreshSchedulerEntry(oauth.ID)
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(oauth.ID) })
+	byKey["oauth"] = oauth.ID
 	for _, tc := range []struct {
 		key     string
 		support bool
 	}{
+		{key: "oauth", support: true},
 		{key: "enabled-key", support: true},
 		{key: "disabled-key"},
 	} {
@@ -68,7 +81,7 @@ func TestCodexConfigurationUpdateCapabilityFollowsSelectedHomeCredential(t *test
 			if errMarshal != nil {
 				t.Fatal(errMarshal)
 			}
-			if field := gjson.GetBytes(payload, "support_configuration_update"); !field.Exists() || field.Bool() != tc.support {
+			if field := ojson.GetBytes(payload, "support_configuration_update"); !field.Exists() || field.Bool() != tc.support {
 				t.Fatalf("dispatch wire missing explicit capability: %s", payload)
 			}
 		})

@@ -1,9 +1,13 @@
 package config
 
 import (
+	"fmt"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
 	cpaconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"gopkg.in/yaml.v3"
 )
@@ -21,6 +25,7 @@ func TestSDKExecutionOptionsWithoutHomeFields(t *testing.T) {
 		{reflect.TypeOf(Config{}), "Payload"},
 		{reflect.TypeOf(CodexKey{}), "ConnectionPool"},
 		{reflect.TypeOf(CodexKey{}), "DisableCodexCloaking"},
+		{reflect.TypeOf(CodexKey{}), "HTTPToWebsockets"},
 		{reflect.TypeOf(ClaudeKey{}), "Cloak"},
 		{reflect.TypeOf(ClaudeKey{}), "ExperimentalCCHSigning"},
 		{reflect.TypeOf(ClaudeKey{}), "RebuildMidSystemMessage"},
@@ -136,7 +141,7 @@ func TestClaudeCloakPatternsTypedSDKProjection(t *testing.T) {
 			},
 		},
 	}}}
-	options, errProject := CredentialExecutionOptions(entry)
+	options, errProject := credentials.ExecutionOptionsFromConfig("claude", entry.RawConfig, nil)
 	if errProject != nil {
 		t.Fatal(errProject)
 	}
@@ -172,14 +177,14 @@ func TestSDKCredentialOptionsRespectGroupAndKeyOwnership(t *testing.T) {
 		"connection-pool": map[string]any{"enabled": false},
 		"refresh_token":   "must-not-be-forwarded",
 	}
-	group, errGroup := CredentialConfigFromOptions(OpenAICompatibility{}, options)
+	group, errGroup := credentials.ConfigFromStoredOptions("openai-compatibility", OpenAICompatibility{}, options)
 	if errGroup != nil {
 		t.Fatal(errGroup)
 	}
 	if _, exists := group["weight"]; exists {
 		t.Fatal("key weight leaked into its provider group")
 	}
-	key, errKey := CredentialConfigFromOptions(OpenAICompatibilityAPIKey{}, options)
+	key, errKey := credentials.ConfigFromStoredOptions("openai-compatibility-key", OpenAICompatibilityAPIKey{}, options)
 	if errKey != nil {
 		t.Fatal(errKey)
 	}
@@ -187,8 +192,8 @@ func TestSDKCredentialOptionsRespectGroupAndKeyOwnership(t *testing.T) {
 		t.Fatal("group models leaked into its key entry")
 	}
 	key["refresh_token"] = "must-not-be-forwarded"
-	entry := OpenAICompatibilityAPIKey{CredentialConfig: CredentialConfig{RawConfig: key}}
-	projected, errProject := CredentialExecutionOptions(entry)
+	group["api-key-entries"] = []any{key}
+	projected, errProject := credentials.ExecutionOptionsFromConfig("openai-compatibility", group, nil)
 	if errProject != nil {
 		t.Fatal(errProject)
 	}
@@ -226,7 +231,9 @@ func TestSDKExecutionCredentialDedupRetainsNestedOptions(t *testing.T) {
 `), &cfg); errDecode != nil {
 		t.Fatal(errDecode)
 	}
-	cfg.SanitizeVertexCompatKeys()
+	if err := cfg.NormalizeCredentials(); err != nil {
+		t.Fatal(err)
+	}
 	if len(cfg.VertexCompatAPIKey) != 2 {
 		t.Fatal("deduplication discarded a nested SDK option override")
 	}
@@ -284,5 +291,34 @@ client:
 	}
 	if _, exists := reloaded.RawConfig["client"]; exists {
 		t.Fatal("replacement retained an old configuration subtree")
+	}
+}
+
+func TestCredentialSDKWeightConfig(t *testing.T) {
+	for _, tc := range []struct {
+		weight string
+		valid  bool
+	}{
+		{"0", true}, {"-1", true}, {strconv.Itoa(cpaconfig.MaxCredentialWeight), true},
+		{strconv.Itoa(cpaconfig.MaxCredentialWeight + 1), false}, {"1.5", false}, {`"7"`, false}, {"null", false},
+	} {
+		for _, template := range []string{
+			"config-version: 8\napi-keys:\n  codex:\n    - keys: [{api-key: fixture, weight: %s}]\n",
+			"codex-api-key: [{api-key: fixture, weight: %s}]\n",
+			"openai-compatibility: [{name: gateway, base-url: https://example.invalid, api-key-entries: [{api-key: fixture, weight: %s}]}]\n",
+		} {
+			data := []byte(fmt.Sprintf(template, tc.weight))
+			_, errCPA := cpaconfig.ParseConfigBytes(data)
+			var cfg Config
+			errHome := yaml.Unmarshal(data, &cfg)
+			if (errCPA == nil) != tc.valid || (errHome == nil) != tc.valid {
+				t.Errorf("%sCPA error %v, Home error %v, expected valid=%v", data, errCPA, errHome, tc.valid)
+			}
+			if strings.HasPrefix(template, "config-version") {
+				if err := ValidateV8Config(data); (err == nil) != tc.valid {
+					t.Errorf("V8 management weight=%s validity mismatch: %v", tc.weight, err)
+				}
+			}
+		}
 	}
 }

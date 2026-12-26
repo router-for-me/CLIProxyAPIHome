@@ -1,7 +1,11 @@
 package cluster
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -9,10 +13,46 @@ import (
 	"gorm.io/gorm"
 )
 
+func sessionAffinityEnforceAdvisoryLockKeys(provider string, keys []string) []int64 {
+	lockKeys := make([]int64, 0, len(keys))
+	for _, key := range keys {
+		sum := sha256.Sum256([]byte("session_affinity_enforce:" + provider + ":" + key))
+		lockKeys = append(lockKeys, int64(binary.BigEndian.Uint64(sum[:8])))
+	}
+	slices.Sort(lockKeys)
+	return slices.Compact(lockKeys)
+}
+
 // compareAndSwapPostgresSessionBindingTx uses one atomic statement, except for
 // tracked cold bindings, which require two statements in the caller's transaction.
 // Cold and warm commits both lock the binding before its shared counter.
-func compareAndSwapPostgresSessionBindingTx(tx *gorm.DB, commit coreauth.SessionAffinityCommit) (bool, error) {
+func compareAndSwapPostgresSessionBindingTx(tx *gorm.DB, commit coreauth.SessionAffinityCommit, aliasKeys []string, enforceProvider string, enforceKeys []string) (bool, error) {
+	if commit.EnforceSessionAuth && enforceProvider != "" && len(enforceKeys) > 0 {
+		// Acquire transaction-scoped advisory locks in ascending key order before
+		// taking any session_affinity row locks. This serializes concurrent
+		// cold-start commits across primary, alias, and mixed-pool paths without
+		// deadlock so the READ COMMITTED conflict check below observes any
+		// winning commit immediately.
+		for _, lockKey := range sessionAffinityEnforceAdvisoryLockKeys(enforceProvider, enforceKeys) {
+			if errLock := tx.Exec("SELECT pg_advisory_xact_lock(?)", lockKey).Error; errLock != nil {
+				return false, errLock
+			}
+		}
+		for _, enforceKey := range enforceKeys {
+			var latest SessionAffinityRecord
+			errLatest := tx.Select("credential_id").
+				Where("session_key = ? AND provider = ? AND selection_sequence > 0 AND credential_id <> ''", enforceKey, enforceProvider).
+				Where("expires_at > (SELECT clock_timestamp())").
+				Order("selection_sequence DESC").Take(&latest).Error
+			if errLatest != nil && !errors.Is(errLatest, gorm.ErrRecordNotFound) {
+				return false, errLatest
+			}
+			if latest.CredentialID != "" && latest.CredentialID != commit.AuthID && latest.CredentialID != commit.ExpectedSessionAuthID {
+				return false, nil
+			}
+		}
+	}
+
 	// PostgreSQL stores microseconds; round positive sub-microsecond TTLs up.
 	ttlMicros := commit.TTL.Microseconds()
 	if commit.TTL%time.Microsecond != 0 {
@@ -89,5 +129,37 @@ func compareAndSwapPostgresSessionBindingTx(tx *gorm.DB, commit coreauth.Session
 	if result.RowsAffected != 1 && commit.ExpectedRevision == "" {
 		return false, fmt.Errorf("session affinity binding disappeared after locking")
 	}
-	return result.RowsAffected == 1, nil
+	if result.RowsAffected != 1 {
+		return false, nil
+	}
+	for _, aliasSessionKey := range aliasKeys {
+		aliasKey := coreauth.SessionAffinityAliasKey(aliasSessionKey, commit.Provider)
+		aliasRevision := uuid.NewString()
+		if errEnsure := tx.Exec(`INSERT INTO session_affinity (key, credential_id, revision, expires_at)
+			VALUES (?, ?, ?, clock_timestamp() + (? * INTERVAL '1 microsecond'))
+			ON CONFLICT (key) DO NOTHING`, aliasKey, commit.AuthID, aliasRevision, ttlMicros).Error; errEnsure != nil {
+			return false, errEnsure
+		}
+		errAlias := tx.Exec(`WITH lease AS (
+			SELECT key, clock_timestamp() AS now, (? * INTERVAL '1 microsecond') AS ttl
+			FROM session_affinity WHERE key = ? FOR UPDATE
+		), next_selection AS (
+			INSERT INTO session_affinity AS counter (key, credential_id, revision, selection_sequence, expires_at)
+			SELECT ?, '', '', 1, lease.now + lease.ttl FROM lease
+			ON CONFLICT (key) DO UPDATE SET
+				selection_sequence = counter.selection_sequence + 1,
+				expires_at = GREATEST(counter.expires_at, EXCLUDED.expires_at)
+			RETURNING selection_sequence
+		)
+		UPDATE session_affinity SET
+			revision = ?, credential_id = ?, expires_at = lease.now + lease.ttl,
+			session_key = ?, provider = ?, selection_sequence = next_selection.selection_sequence
+		FROM next_selection, lease WHERE session_affinity.key = lease.key`,
+			ttlMicros, aliasKey, sessionAffinitySequenceKey(aliasSessionKey),
+			aliasRevision, commit.AuthID, aliasSessionKey, commit.Provider).Error
+		if errAlias != nil {
+			return false, errAlias
+		}
+	}
+	return true, nil
 }
