@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // ErrCooldownMutationUnsupported indicates that the auth store cannot apply an
@@ -102,9 +104,10 @@ func (m *Manager) ClearQuotaCooldown(ctx context.Context, credentialID, model st
 	if credentialID == "" {
 		return result, errors.New("auth manager: missing auth id")
 	}
-	requestedModel := canonicalModelKey(model)
+	requestedModel := strings.TrimSpace(model)
+	fallbackKey := canonicalModelKey(requestedModel)
 	result.CredentialID = credentialID
-	result.Model = requestedModel
+	result.Model = fallbackKey
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -114,22 +117,18 @@ func (m *Manager) ClearQuotaCooldown(ctx context.Context, credentialID, model st
 	mutation, errMutate := m.mutateCooldownState(ctx, credentialID, now, false, func(auth *Auth) bool {
 		modelKeys := []string(nil)
 		if requestedModel != "" {
-			resolvedModel := requestedModel
+			// A suffix can be part of a published alias. Resolve the full route as dispatch does.
+			resolvedModel := fallbackKey
 			if resolved := m.resolveDispatchModel(auth, requestedModel); resolved.Key != "" {
 				resolvedModel = resolved.Key
 			}
 			result.Model = resolvedModel
-			modelKeys = append(modelKeys, resolvedModel)
-			if native, ok := publishedNativeSourceModelKey(auth, resolvedModel); ok {
-				modelKeys = append(modelKeys, native)
-			}
-			if requestedModel != resolvedModel && !isPublishedSourceModelKey(auth, resolvedModel) {
-				// Clear the pre-upstream-key route state too so rolling upgrades do
-				// not leave non-published routes blocked by their compatibility fallback.
-				modelKeys = append(modelKeys, requestedModel)
-			}
+			modelKeys = credentialModelKeys(auth, resolvedModel, requestedModel).ResetKeys()
 		}
 		transition = clearQuotaCooldownState(auth, modelKeys, now, false)
+		if requestedModel == "" && transition.changed() {
+			auth.QuotaResetAt = now
+		}
 		return transition.changed()
 	})
 	if errMutate != nil {
@@ -141,8 +140,8 @@ func (m *Manager) ClearQuotaCooldown(ctx context.Context, credentialID, model st
 	return result, nil
 }
 
-// ClearDisabledCooldownStates clears request-error and quota cooldown state
-// covered by the global or auth-scoped disable-cooling setting.
+// ClearDisabledCooldownStates reconciles ordinary cooldowns with disable-cooling
+// and converts active Devin account quotas when model-level cooling is enabled.
 // Cluster-backed stores are mutated through StateMutator so the persisted row
 // remains authoritative across Home nodes.
 func (m *Manager) ClearDisabledCooldownStates(ctx context.Context) error {
@@ -180,14 +179,14 @@ func (m *Manager) clearDisabledCooldownStates(ctx context.Context, forceFence bo
 	}
 	m.resultPersistMu.Unlock()
 
+	now := time.Now().UTC()
 	m.mu.RLock()
 	store := m.store
 	authIDs := make([]string, 0, len(m.auths))
 	for authID, auth := range m.auths {
 		_, needsFence := fenceAuthIDs[authID]
 		if strings.TrimSpace(authID) != "" &&
-			m.quotaCooldownDisabledForAuth(auth) &&
-			(needsFence || hasDisabledCooldownState(auth)) {
+			((m.quotaCooldownDisabledForAuth(auth) && (needsFence || hasDisabledCooldownState(auth, now))) || m.needsDevinQuotaRescope(auth, now)) {
 			authIDs = append(authIDs, authID)
 		}
 	}
@@ -197,7 +196,6 @@ func (m *Manager) clearDisabledCooldownStates(ctx context.Context, forceFence bo
 		return nil
 	}
 
-	now := time.Now().UTC()
 	mutator, hasMutator := store.(StateMutator)
 	if !hasMutator || mutator == nil {
 		if forceFence {
@@ -254,7 +252,7 @@ func (m *Manager) clearDisabledCooldownStates(ctx context.Context, forceFence bo
 	failedAuthIDs := make(map[string]struct{})
 	for _, authID := range authIDs {
 		_, errMutate := m.mutateCooldownState(ctx, authID, now, true, func(auth *Auth) bool {
-			return clearDisabledCooldownState(auth, now)
+			return m.applyCoolingPolicy(auth, now)
 		})
 		if errMutate != nil {
 			failedAuthIDs[authID] = struct{}{}
@@ -300,7 +298,7 @@ func (m *Manager) clearLocalDisabledCooldownState(ctx context.Context, authID st
 		unlockUpdate()
 		return nil, false
 	}
-	changed := clearDisabledCooldownState(auth, now)
+	changed := m.applyCoolingPolicy(auth, now)
 	snapshot := auth.Clone()
 	m.mu.Unlock()
 	unlockUpdate()
@@ -311,9 +309,19 @@ func (m *Manager) clearLocalDisabledCooldownState(ctx context.Context, authID st
 	return snapshot, changed
 }
 
-func hasDisabledCooldownState(auth *Auth) bool {
+func (m *Manager) applyCoolingPolicy(auth *Auth, now time.Time) bool {
+	if m.quotaCooldownDisabledForAuth(auth) {
+		return clearDisabledCooldownState(auth, now)
+	}
+	return m.needsDevinQuotaRescope(auth, now) && rescopeDevinQuota(auth, now)
+}
+
+func hasDisabledCooldownState(auth *Auth, now time.Time) bool {
 	if auth == nil {
 		return false
+	}
+	if len(auth.CredentialCooldowns) != 0 && !RefreshBlocksDispatch(auth) && !auth.Disabled && auth.Status != StatusDisabled {
+		return sdk.ClearDisabledCredentialCooldowns(sdkSchedulingAuth(auth, now, false), now)
 	}
 	hasForceQuotaModel := false
 	for _, state := range auth.ModelStates {
@@ -332,10 +340,7 @@ func hasDisabledCooldownState(auth *Auth) bool {
 		if state.Status == StatusDisabled {
 			continue
 		}
-		status := statusCodeFromResult(state.LastError)
-		legacyRequestError := status == 0 && !state.Quota.Exceeded
-		quotaOwnsRetry := state.Quota.Exceeded && state.NextRetryAfter.Equal(state.Quota.NextRecoverAt)
-		if !state.NextRetryAfter.IsZero() && !quotaOwnsRetry && (legacyRequestError || isRequestErrorCooldownStatus(status)) {
+		if sdk.LegacyRequestCooldown(sdkError(state.LastError), sdkQuota(state.Quota), state.NextRetryAfter) {
 			return true
 		}
 	}
@@ -351,15 +356,20 @@ func hasDisabledCooldownState(auth *Auth) bool {
 	if RefreshBlocksDispatch(auth) {
 		return false
 	}
-	authStatus := statusCodeFromResult(auth.LastError)
-	legacyRequestError := authStatus == 0 && !auth.Quota.Exceeded
-	quotaOwnsRetry := auth.Quota.Exceeded && auth.NextRetryAfter.Equal(auth.Quota.NextRecoverAt)
-	return !auth.NextRetryAfter.IsZero() && !quotaOwnsRetry && (legacyRequestError || isRequestErrorCooldownStatus(authStatus))
+	return sdk.LegacyRequestCooldown(sdkError(auth.LastError), sdkQuota(auth.Quota), auth.NextRetryAfter)
 }
 
 func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 	if auth == nil {
 		return false
+	}
+	if len(auth.CredentialCooldowns) > 0 && !RefreshBlocksDispatch(auth) && !auth.Disabled && auth.Status != StatusDisabled {
+		view := sdkSchedulingAuth(auth, now, false)
+		if !sdk.ClearDisabledCredentialCooldowns(view, now) {
+			return false
+		}
+		copySDKAvailability(auth, view, now, true)
+		return true
 	}
 	preserveRefreshAcquisition := !auth.Disabled && auth.Status != StatusDisabled && RefreshBlocksDispatch(auth)
 	refreshStatus := auth.Status
@@ -404,7 +414,7 @@ func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 	disabledQuota := auth.Quota
 	authStatus := statusCodeFromResult(auth.LastError)
 	preserveAuthState := auth.LastError != nil &&
-		!isRequestErrorCooldownStatus(authStatus) &&
+		!sdk.LegacyRequestCooldownStatus(authStatus) &&
 		!authErrorMirroredByModel(auth)
 	preservedUnavailable := auth.Unavailable
 	preservedRetryAfter := auth.NextRetryAfter
@@ -414,10 +424,7 @@ func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 		if state == nil || state.Status == StatusDisabled || isForceCooldownResultError(state.LastError) {
 			continue
 		}
-		status := statusCodeFromResult(state.LastError)
-		legacyRequestError := status == 0 && !state.Quota.Exceeded
-		quotaOwnsRetry := state.Quota.Exceeded && state.NextRetryAfter.Equal(state.Quota.NextRecoverAt)
-		if state.NextRetryAfter.IsZero() || quotaOwnsRetry || (!legacyRequestError && !isRequestErrorCooldownStatus(status)) {
+		if !sdk.LegacyRequestCooldown(sdkError(state.LastError), sdkQuota(state.Quota), state.NextRetryAfter) {
 			continue
 		}
 		if state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) {
@@ -432,10 +439,8 @@ func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 		changed = true
 	}
 
-	legacyAuthRequestError := authStatus == 0 && !auth.Quota.Exceeded
-	quotaOwnsAuthRetry := auth.Quota.Exceeded && auth.NextRetryAfter.Equal(auth.Quota.NextRecoverAt)
-	clearAuthRetry := !wasDisabled && !preserveRefreshAcquisition && !isForceCooldownResultError(auth.LastError) && len(auth.ModelStates) == 0 && !auth.NextRetryAfter.IsZero() &&
-		!quotaOwnsAuthRetry && (legacyAuthRequestError || isRequestErrorCooldownStatus(authStatus))
+	clearAuthRetry := !wasDisabled && !preserveRefreshAcquisition && len(auth.ModelStates) == 0 &&
+		sdk.LegacyRequestCooldown(sdkError(auth.LastError), sdkQuota(auth.Quota), auth.NextRetryAfter)
 	if clearAuthRetry {
 		if auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now) {
 			auth.Unavailable = true
@@ -478,118 +483,31 @@ func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 	return true
 }
 
-func isRequestErrorCooldownStatus(status int) bool {
-	switch status {
-	case http.StatusPaymentRequired,
-		http.StatusForbidden,
-		http.StatusNotFound,
-		http.StatusRequestTimeout,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
-		return true
-	default:
-		return false
-	}
-}
-
 func clearQuotaCooldownState(auth *Auth, models []string, now time.Time, clearCredentialQuota bool) cooldownClearTransition {
-	transition := cooldownClearTransition{}
-	if auth == nil {
-		return transition
+	// Old Home rows can have a display-only credential aggregate. Retain its
+	// exact header when clearing model quotas during a rolling upgrade.
+	preserveHeader := !clearCredentialQuota && auth.Quota.Reason != "credential_quota" && hasLegacyCredentialQuota(auth)
+	legacyClear := clearCredentialQuota && auth.Quota.Reason != "credential_quota" && hasLegacyCredentialQuota(auth)
+	view := sdkSchedulingAuth(auth, now, false)
+	if legacyClear {
+		view.Quota = sdkQuota(aggregateModelQuota(auth.ModelStates))
+		view.Unavailable, view.NextRetryAfter = false, time.Time{}
 	}
-
-	wasDisabled := auth.Disabled || auth.Status == StatusDisabled
-	disabledStatus := auth.Status
-	disabledMessage := auth.StatusMessage
-	disabledLastError := cloneError(auth.LastError)
-	disabledUnavailable := auth.Unavailable
-	disabledRetryAfter := auth.NextRetryAfter
-
-	preserveLegacyCredentialQuota := !clearCredentialQuota && hasLegacyCredentialQuota(auth)
-	clearLegacyCredentialQuota := clearCredentialQuota && (auth.Quota.Exceeded || !auth.Quota.NextRecoverAt.IsZero())
-	preservedAuthQuota := auth.Quota
-	preservedAuthStatus := auth.Status
-	preservedAuthMessage := auth.StatusMessage
-	preservedAuthLastError := cloneError(auth.LastError)
-	preservedAuthUnavailable := auth.Unavailable
-	preservedAuthRetryAfter := auth.NextRetryAfter
-	preserveNonQuotaAuthError := auth.LastError != nil && statusCodeFromResult(auth.LastError) != http.StatusTooManyRequests && !authErrorMirroredByModel(auth)
-
-	if len(models) > 0 {
-		seen := make(map[string]struct{}, len(models))
-		for _, modelID := range models {
-			modelID = canonicalModelKey(modelID)
-			if modelID == "" {
-				continue
-			}
-			if _, exists := seen[modelID]; exists {
-				continue
-			}
-			seen[modelID] = struct{}{}
-			if state := auth.ModelStates[modelID]; clearModelQuotaCooldown(state, now) {
-				transition.clearedModels = append(transition.clearedModels, modelID)
-			}
-		}
-		sort.Strings(transition.clearedModels)
+	reset := sdk.ResetCredentialQuota(view, models, now)
+	if legacyClear && !view.Quota.Exceeded && !view.Unavailable && !auth.Disabled && !hasModelError(auth, now) {
+		view.Status, view.StatusMessage, view.LastError = sdk.StatusActive, "", nil
+	}
+	if !reset.Account && len(reset.Models) == 0 && !legacyClear {
+		return cooldownClearTransition{}
+	}
+	if preserveHeader {
+		copySDKModelAvailability(auth, view)
+		auth.CredentialCooldowns = sdk.CredentialCooldowns(view, now, false)
 	} else {
-		allModels := make([]string, 0, len(auth.ModelStates))
-		for modelID := range auth.ModelStates {
-			allModels = append(allModels, modelID)
-		}
-		sort.Strings(allModels)
-		for _, modelID := range allModels {
-			state := auth.ModelStates[modelID]
-			if !clearModelQuotaCooldown(state, now) {
-				continue
-			}
-			transition.clearedModels = append(transition.clearedModels, modelID)
-		}
+		copySDKAvailability(auth, view, now, false)
 	}
-	if clearLegacyCredentialQuota {
-		auth.Quota = QuotaState{}
-		transition.clearedCredential = true
-	}
-
-	if !transition.changed() {
-		return transition
-	}
-
-	updateAggregatedAvailability(auth, now)
-	if preserveLegacyCredentialQuota {
-		auth.Quota = preservedAuthQuota
-	}
-	switch {
-	case wasDisabled:
-		auth.Disabled = true
-		auth.Status = disabledStatus
-		auth.StatusMessage = disabledMessage
-		auth.LastError = disabledLastError
-		auth.Unavailable = disabledUnavailable
-		auth.NextRetryAfter = disabledRetryAfter
-	case preserveLegacyCredentialQuota:
-		auth.Status = preservedAuthStatus
-		auth.StatusMessage = preservedAuthMessage
-		auth.LastError = preservedAuthLastError
-		auth.Unavailable = preservedAuthUnavailable
-		auth.NextRetryAfter = preservedAuthRetryAfter
-	case preserveNonQuotaAuthError:
-		auth.Status = preservedAuthStatus
-		auth.StatusMessage = preservedAuthMessage
-		auth.LastError = preservedAuthLastError
-		auth.Unavailable = preservedAuthUnavailable
-		auth.NextRetryAfter = preservedAuthRetryAfter
-	case !auth.Quota.Exceeded && !hasModelError(auth, now):
-		auth.Status = StatusActive
-		auth.StatusMessage = ""
-		auth.LastError = nil
-		auth.Unavailable = false
-		auth.NextRetryAfter = time.Time{}
-	}
-	reconcileAuthErrorAfterQuotaClear(auth)
 	auth.UpdatedAt = now
-	return transition
+	return cooldownClearTransition{clearedModels: reset.Models, clearedCredential: reset.Account || legacyClear}
 }
 
 func hasLegacyCredentialQuota(auth *Auth) bool {
@@ -625,35 +543,6 @@ func hasLegacyCredentialQuota(auth *Auth) bool {
 		!strings.EqualFold(strings.TrimSpace(auth.Quota.Reason), "quota") ||
 		!auth.Quota.NextRecoverAt.Equal(recoverAt) ||
 		auth.Quota.BackoffLevel != maxBackoffLevel
-}
-
-func clearModelQuotaCooldown(state *ModelState, now time.Time) bool {
-	if state == nil || (!state.Quota.Exceeded && state.Quota.NextRecoverAt.IsZero()) {
-		return false
-	}
-	quotaOwnsAvailability := state.LastError == nil || statusCodeFromResult(state.LastError) == http.StatusTooManyRequests
-	clearModelQuotaState(state, now)
-	if state.Status != StatusDisabled && quotaOwnsAvailability {
-		state.Status = StatusActive
-		state.StatusMessage = ""
-		state.LastError = nil
-		state.Unavailable = false
-		state.NextRetryAfter = time.Time{}
-	}
-	return true
-}
-
-func clearModelQuotaState(state *ModelState, now time.Time) bool {
-	if state == nil || (!state.Quota.Exceeded && state.Quota.NextRecoverAt.IsZero()) {
-		return false
-	}
-	state.Quota = QuotaState{}
-	// Keep the execution timestamp unchanged. Older Home versions merge model
-	// states only by UpdatedAt, so advancing it for a reset would let the cleared
-	// quota snapshot overwrite a newer local 401/403/404/5xx state during a
-	// rolling upgrade. QuotaResetAt carries the mutation timestamp instead.
-	state.QuotaResetAt = now
-	return true
 }
 
 func authErrorMirroredByModel(auth *Auth) bool {
@@ -697,90 +586,6 @@ func reconcileAuthErrorAfterQuotaClear(auth *Auth) {
 	auth.LastError = cloneError(latest.LastError)
 }
 
-func mergePersistedCooldownModelStates(persisted, local map[string]*ModelState) map[string]*ModelState {
-	merged := make(map[string]*ModelState, len(persisted)+len(local))
-	for model, state := range persisted {
-		merged[model] = state.Clone()
-	}
-	for model, localState := range local {
-		if localState == nil {
-			continue
-		}
-		merged[model] = MergePersistedModelState(merged[model], localState)
-	}
-	if len(merged) == 0 {
-		return nil
-	}
-	return merged
-}
-
-// MergePersistedModelState combines authoritative persisted quota state with
-// newer execution-only state accumulated by one Home instance.
-func MergePersistedModelState(persistedState, localState *ModelState) *ModelState {
-	if persistedState == nil {
-		if localState == nil {
-			return nil
-		}
-		return localState.Clone()
-	}
-	if localState == nil {
-		return persistedState.Clone()
-	}
-
-	if !persistedState.QuotaResetAt.IsZero() {
-		// A reset owns quota state even when a repeated in-window 429 gave the
-		// local copy a newer execution timestamp.
-		if modelHasNonQuotaState(localState) {
-			return mergePersistedQuotaIntoLocalState(persistedState, localState)
-		}
-		return persistedState.Clone()
-	}
-	if persistedState.Quota.Exceeded {
-		// Shared quota remains authoritative. Preserve a newer local non-quota
-		// error without shortening the persisted quota recovery window.
-		if localState.UpdatedAt.After(persistedState.UpdatedAt) && modelHasNonQuotaState(localState) {
-			return mergePersistedQuotaIntoLocalState(persistedState, localState)
-		}
-		return persistedState.Clone()
-	}
-	if localState.UpdatedAt.After(persistedState.UpdatedAt) {
-		return localState.Clone()
-	}
-	return persistedState.Clone()
-}
-
-func mergePersistedQuotaIntoLocalState(persistedState, localState *ModelState) *ModelState {
-	merged := localState.Clone()
-	merged.Quota = persistedState.Quota
-	merged.QuotaResetAt = persistedState.QuotaResetAt
-	if !persistedState.Quota.Exceeded {
-		return merged
-	}
-
-	merged.Unavailable = true
-	persistedRetry := persistedState.NextRetryAfter
-	if persistedState.Quota.NextRecoverAt.After(persistedRetry) {
-		persistedRetry = persistedState.Quota.NextRecoverAt
-	}
-	if persistedRetry.After(merged.NextRetryAfter) {
-		merged.NextRetryAfter = persistedRetry
-	}
-	return merged
-}
-
-func modelHasNonQuotaState(state *ModelState) bool {
-	if state == nil {
-		return false
-	}
-	if state.Status == StatusDisabled {
-		return true
-	}
-	if state.LastError != nil {
-		return statusCodeFromResult(state.LastError) != http.StatusTooManyRequests
-	}
-	return state.Status == StatusError && !state.Quota.Exceeded
-}
-
 func (m *Manager) adoptPersistedCooldownState(persisted *Auth, now time.Time) (*Auth, bool) {
 	if m == nil || persisted == nil {
 		return nil, false
@@ -798,11 +603,16 @@ func (m *Manager) adoptPersistedCooldownState(persisted *Auth, now time.Time) (*
 	}
 
 	persistedClone := persisted.Clone()
+	MergePersistedCredentialFeedback(persistedClone, local, now)
 	persistedLegacyCredentialQuota := hasLegacyCredentialQuota(persistedClone)
 	persistedGlobalError := persistedClone.LastError != nil && statusCodeFromResult(persistedClone.LastError) != http.StatusTooManyRequests && !authErrorMirroredByModel(persistedClone)
 	if persistedClone.StateVersion > 0 && persistedClone.StateVersion > local.StateVersion {
 		m.adoptPersistedCredentialLocked(local, persistedClone)
 	}
+	local.CredentialCooldowns = persistedClone.CredentialCooldowns
+	local.CredentialObservedAt = persistedClone.CredentialObservedAt
+	local.DevinQuotaObservedAt = persistedClone.DevinQuotaObservedAt
+	local.QuotaResetAt = persistedClone.QuotaResetAt
 	local.StateVersion = persistedClone.StateVersion
 	local.Disabled = persistedClone.Disabled
 	local.Status = persistedClone.Status
@@ -814,7 +624,7 @@ func (m *Manager) adoptPersistedCooldownState(persisted *Auth, now time.Time) (*
 	local.NextRefreshAfter = persistedClone.NextRefreshAfter
 	local.NextRetryAfter = persistedClone.NextRetryAfter
 	local.Quota = persistedClone.Quota
-	local.ModelStates = mergePersistedCooldownModelStates(persistedClone.ModelStates, local.ModelStates)
+	local.ModelStates = persistedClone.ModelStates
 	local.UpdatedAt = persistedClone.UpdatedAt
 
 	if !local.Disabled && local.Status != StatusDisabled {

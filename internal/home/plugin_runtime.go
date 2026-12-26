@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 
 	cpaauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -12,6 +13,7 @@ import (
 	homeauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/watcher/synthesizer"
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 )
@@ -167,7 +169,22 @@ func (r *Runtime) pluginLoginPollAuths(resp pluginapi.AuthLoginPollResponse) ([]
 	return auths, nil
 }
 
-func (r *Runtime) tryRegisterPluginModelsForAuth(auth *homeauth.Auth, provider string, excluded []string, result sdkpluginhost.AuthModelResult) bool {
+func pluginAuthRegistrationStillCurrent(current, expected *homeauth.Auth) bool {
+	if current == nil || expected == nil {
+		return false
+	}
+	if current.Disabled || current.Status == homeauth.StatusDisabled {
+		return false
+	}
+	return current.StateVersion == expected.StateVersion &&
+		current.CredentialIdentityVersion == expected.CredentialIdentityVersion &&
+		strings.EqualFold(strings.TrimSpace(current.Provider), strings.TrimSpace(expected.Provider)) &&
+		current.Prefix == expected.Prefix &&
+		current.AuthKind() == expected.AuthKind() &&
+		maps.Equal(current.Attributes, expected.Attributes)
+}
+
+func (r *Runtime) tryRegisterPluginModelsForAuth(auth *homeauth.Auth, provider string, excluded []string, result sdkpluginhost.AuthModelResult, expectedEpoch uint64) bool {
 	if !result.Handled {
 		return false
 	}
@@ -177,8 +194,32 @@ func (r *Runtime) tryRegisterPluginModelsForAuth(auth *homeauth.Auth, provider s
 	}
 
 	activeAuth := auth
-	if result.Auth != nil && r.coreManager != nil {
-		activeAuth = r.applyPluginModelAuthUpdate(auth, pluginAuthToHomeAuth(result.Auth))
+	if result.Auth != nil {
+		update := pluginAuthToHomeAuth(result.Auth)
+		if r.coreManager != nil {
+			var committed bool
+			activeAuth, committed = r.applyPluginModelAuthUpdateFenced(auth, update, expectedEpoch)
+			if !committed {
+				return true
+			}
+		} else if update != nil && (update.Disabled || update.Status == homeauth.StatusDisabled) {
+			activeAuth = auth.Clone()
+			activeAuth.Disabled = true
+			activeAuth.Status = homeauth.StatusDisabled
+		}
+	}
+	if activeAuth == nil || activeAuth.Disabled || activeAuth.Status == homeauth.StatusDisabled {
+		if r.coreManager != nil {
+			r.coreManager.PublishIfRegistrationCurrent(auth.ID, func(current *homeauth.Auth) bool {
+				return current.Disabled || current.Status == homeauth.StatusDisabled
+			}, func() bool {
+				return registry.GetGlobalRegistry().UnregisterClientIfEpochCurrent(auth.ID, expectedEpoch)
+			})
+			r.coreManager.SetModelAliasHints(auth, nil)
+		} else {
+			registry.GetGlobalRegistry().UnregisterClientIfEpochCurrent(auth.ID, expectedEpoch)
+		}
+		return true
 	}
 	providerKey := strings.ToLower(strings.TrimSpace(result.Provider))
 	if activeProvider := strings.ToLower(strings.TrimSpace(activeAuth.Provider)); activeProvider != "" {
@@ -193,33 +234,118 @@ func (r *Runtime) tryRegisterPluginModelsForAuth(auth *homeauth.Auth, provider s
 		activeExcluded = excluded
 	}
 
-	models, candidates := applyOAuthModelConfig(cfg, providerKey, activeAuthKind, pluginModelsToHomeModels(result.Models), activeExcluded)
+	models, candidates := applyOAuthModelConfig(cfg, providerKey, activeAuthKind, pluginModelsToHomeModels(result.Models), activeExcluded, activeAuth)
 	forcePrefix := cfg != nil && cfg.ForceModelPrefix
-	r.registerResolvedModelsForAuth(activeAuth, providerKey, applyModelPrefixes(models, activeAuth.Prefix, forcePrefix), candidates)
+	channelOAuthPicker := !strings.EqualFold(strings.TrimSpace(activeAuthKind), homeauth.AuthKindAPIKey)
+	r.registerPluginResolvedModelsForAuthFenced(activeAuth, providerKey, expectedEpoch, applyModelPrefixes(models, activeAuth.Prefix, forcePrefix), candidates, channelOAuthPicker)
 	return true
 }
 
-func (r *Runtime) applyPluginModelAuthUpdate(auth, update *homeauth.Auth) *homeauth.Auth {
-	update.ID = auth.ID
-	if update.Provider == "" {
-		update.Provider = auth.Provider
+func (r *Runtime) registerPluginResolvedModelsForAuthFenced(a *homeauth.Auth, providerKey string, expectedEpoch uint64, models, candidates []*ModelInfo, channelOAuthPicker bool) {
+	if r == nil || a == nil || a.ID == "" {
+		return
 	}
-	if update.FileName == "" {
-		update.FileName = auth.FileName
+	publish := func() bool {
+		return registry.GetGlobalRegistry().RegisterClientWithChannelCandidatesIfEpochCurrent(a.ID, providerKey, expectedEpoch, models, candidates, channelOAuthPicker, nil)
 	}
-	if update.Attributes == nil {
-		update.Attributes = make(map[string]string)
+	var published bool
+	if r.coreManager != nil {
+		published = r.coreManager.PublishIfRegistrationCurrent(a.ID, func(current *homeauth.Auth) bool {
+			return pluginAuthRegistrationStillCurrent(current, a)
+		}, publish)
+	} else {
+		published = publish()
 	}
-	for key, value := range auth.Attributes {
-		if _, exists := update.Attributes[key]; !exists {
-			update.Attributes[key] = value
+	if !published {
+		return
+	}
+	if r.coreManager != nil {
+		modelIDs := make([]string, 0, len(models))
+		for _, model := range models {
+			if model != nil {
+				modelIDs = append(modelIDs, model.ID)
+			}
 		}
+		r.coreManager.SetModelAliasHints(a, modelIDs)
 	}
-	updated, errUpdate := r.coreManager.Update(context.Background(), update)
-	if errUpdate != nil || updated == nil {
-		return auth
+}
+
+func (r *Runtime) applyPluginModelAuthUpdateFenced(auth, update *homeauth.Auth, expectedEpoch uint64) (*homeauth.Auth, bool) {
+	if r == nil || r.coreManager == nil || auth == nil || update == nil {
+		return auth, true
 	}
-	return updated
+	superseded := false
+	updated, changed, errUpdate := r.coreManager.MutateByID(context.Background(), auth.ID, func(current *homeauth.Auth) (bool, error) {
+		if !pluginAuthRegistrationStillCurrent(current, auth) || registry.GetGlobalRegistry().ClientRegistrationEpoch(auth.ID) != expectedEpoch {
+			superseded = true
+			return false, nil
+		}
+		if strings.TrimSpace(update.Provider) != "" {
+			current.Provider = update.Provider
+		}
+		if strings.TrimSpace(update.FileName) != "" {
+			current.FileName = update.FileName
+		}
+		if strings.TrimSpace(update.Label) != "" {
+			current.Label = update.Label
+		}
+		if update.Prefix != "" {
+			current.Prefix = update.Prefix
+		}
+		if update.ProxyURL != "" {
+			current.ProxyURL = update.ProxyURL
+		}
+		if update.Status != "" {
+			current.Status = update.Status
+		}
+		if update.StatusMessage != "" {
+			current.StatusMessage = update.StatusMessage
+		}
+		current.Disabled = update.Disabled
+		if current.Disabled {
+			current.Status = homeauth.StatusDisabled
+		}
+		current.Unavailable = update.Unavailable
+		if !update.NextRefreshAfter.IsZero() {
+			current.NextRefreshAfter = update.NextRefreshAfter
+		}
+		if len(update.Metadata) > 0 {
+			if current.Metadata == nil {
+				current.Metadata = make(map[string]any, len(update.Metadata))
+			}
+			for key, value := range update.Metadata {
+				current.Metadata[key] = value
+			}
+		}
+		if len(update.Attributes) > 0 {
+			if current.Attributes == nil {
+				current.Attributes = make(map[string]string, len(update.Attributes))
+			}
+			for key, value := range update.Attributes {
+				current.Attributes[key] = value
+			}
+		}
+		return true, nil
+	})
+	if superseded {
+		return nil, false
+	}
+	if errUpdate != nil {
+		if _, exists := r.coreManager.GetByID(auth.ID); !exists {
+			return nil, false
+		}
+		log.Warnf("plugin model registration for auth %s failed to commit auth update: %v", auth.ID, errUpdate)
+		return auth, true
+	}
+	if changed && updated != nil {
+		return updated, true
+	}
+	return auth, true
+}
+
+// PluginModelsForProvider returns static model definitions registered by Home-loaded plugins for providerKey.
+func (r *Runtime) PluginModelsForProvider(providerKey string) []*ModelInfo {
+	return r.pluginModelsForProvider(providerKey)
 }
 
 func (r *Runtime) pluginModelsForProvider(providerKey string) []*ModelInfo {
@@ -473,7 +599,7 @@ func pluginModelsToHomeModels(models []sdkpluginhost.ModelInfo) []*ModelInfo {
 }
 
 func pluginModelToHomeModel(model sdkpluginhost.ModelInfo) *ModelInfo {
-	return &ModelInfo{
+	info := &ModelInfo{
 		ID:                         model.ID,
 		Object:                     model.Object,
 		Created:                    model.Created,
@@ -494,6 +620,11 @@ func pluginModelToHomeModel(model sdkpluginhost.ModelInfo) *ModelInfo {
 		Thinking:                   pluginThinkingToHomeThinking(model.Thinking),
 		UserDefined:                model.UserDefined,
 	}
+	// The released SDK can predate plugin Decisions declarations.
+	if declared, ok := any(model).(interface{ GetSupportsDecisions() bool }); ok {
+		info.SupportsDecisions = declared.GetSupportsDecisions()
+	}
+	return info
 }
 
 func pluginThinkingToHomeThinking(thinking *sdkpluginhost.ThinkingSupport) *registry.ThinkingSupport {
@@ -505,6 +636,7 @@ func pluginThinkingToHomeThinking(thinking *sdkpluginhost.ThinkingSupport) *regi
 		Max:            thinking.Max,
 		ZeroAllowed:    thinking.ZeroAllowed,
 		DynamicAllowed: thinking.DynamicAllowed,
+		DisableType:    thinking.DisableType,
 		Levels:         cloneStringSlice(thinking.Levels),
 	}
 }
@@ -556,4 +688,50 @@ func (r *Runtime) PluginHost() *sdkpluginhost.Host {
 		return nil
 	}
 	return r.pluginHost
+}
+
+type hostPluginAuthParser struct {
+	host *sdkpluginhost.Host
+}
+
+func (p hostPluginAuthParser) ParseAuth(ctx context.Context, req pluginapi.AuthParseRequest) (*homeauth.Auth, bool, error) {
+	if p.host == nil {
+		return nil, false, nil
+	}
+	auth, handled, errParse := p.host.ParseAuth(ctx, req)
+	if auth == nil {
+		return nil, handled, errParse
+	}
+	return pluginAuthToHomeAuth(auth), handled, errParse
+}
+
+func (p hostPluginAuthParser) ParseAuths(ctx context.Context, req pluginapi.AuthParseRequest) ([]*homeauth.Auth, bool, error) {
+	if p.host == nil {
+		return nil, false, nil
+	}
+	auths, handled, errParse := p.host.ParseAuths(ctx, req)
+	if errParse != nil || !handled {
+		return nil, handled, errParse
+	}
+	return pluginAuthsToHomeAuths(auths), handled, nil
+}
+
+// NewImportPluginAuthParser initializes a short-lived plugin host for offline
+// CLI local-state imports so plugin-owned auth files are parsed identically to runtime.
+func NewImportPluginAuthParser(ctx context.Context, cfg *config.Config, authDir string) (synthesizer.PluginAuthParser, func()) {
+	if cfg == nil || !cfg.Plugins.Enabled {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rtCfg := pluginRuntimeConfig(cfg)
+	if trimmedAuthDir := strings.TrimSpace(authDir); trimmedAuthDir != "" {
+		rtCfg.AuthDir = trimmedAuthDir
+	}
+	host := sdkpluginhost.New()
+	host.ApplyConfig(ctx, rtCfg)
+	return hostPluginAuthParser{host: host}, func() {
+		host.ShutdownAll()
+	}
 }

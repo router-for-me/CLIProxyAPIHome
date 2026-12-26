@@ -10,6 +10,56 @@ import (
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
 
+func TestPublishedRouteUsesExactSourceForDispatchAndCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		selector  Selector
+		providers []string
+	}{
+		{"single", &FillFirstSelector{}, []string{"copilot"}},
+		{"mixed", &FillFirstSelector{}, []string{"copilot", "devin"}},
+		{"scan", firstCandidateSelector{}, []string{"copilot"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			m := NewManager(nil, tc.selector, nil)
+			a := &Auth{ID: t.Name(), Index: t.Name(), Provider: "copilot", Status: StatusActive,
+				ModelStates: map[string]*ModelState{"copilot/base": {
+					Status: StatusError, Unavailable: true, NextRetryAfter: now.Add(time.Hour),
+					Quota: QuotaState{Exceeded: true, NextRecoverAt: now.Add(time.Hour)}, UpdatedAt: now,
+				}}}
+			reg := registry.GetGlobalRegistry()
+			base := &registry.ModelInfo{ID: "public", SourceModelID: "copilot/base"}
+			literal := &registry.ModelInfo{ID: "public(high)", SourceModelID: "copilot/alternate"}
+			reg.RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{base, literal})
+			t.Cleanup(func() { reg.UnregisterClient(a.ID) })
+			if _, err := m.Register(WithSkipPersist(t.Context()), a); err != nil {
+				t.Fatal(err)
+			}
+			decision, err := m.Dispatch(t.Context(), tc.providers, "public(high)", Options{})
+			if err != nil || decision == nil || decision.UpstreamModel != "copilot/alternate(high)" {
+				t.Fatalf("literal route inherited the base cooldown: %v, %v", decision, err)
+			}
+			for _, request := range []string{"public", "public(128)", "public(8192)"} {
+				if _, errDispatch := m.Dispatch(t.Context(), tc.providers, request, Options{}); errDispatch == nil {
+					t.Errorf("%q ignored the base cooldown", request)
+				}
+			}
+			reg.RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{base})
+			m.RefreshSchedulerEntry(a.ID)
+			if _, errDispatch := m.Dispatch(t.Context(), tc.providers, "public(high)", Options{}); errDispatch == nil {
+				t.Fatal("withdrawn alias still bypassed the base cooldown")
+			}
+			m.scheduler.mu.Lock()
+			defer m.scheduler.mu.Unlock()
+			p := m.scheduler.providers["copilot"]
+			if len(p.literalRoutes) != 0 || len(p.modelShards) > 1 {
+				t.Fatalf("retained unregistered routes: %d literals, %d shards", len(p.literalRoutes), len(p.modelShards))
+			}
+		})
+	}
+}
+
 func TestPublishedSourceStateCompatibility(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	legacy := &ModelState{
@@ -258,6 +308,53 @@ func TestPublishedClearQuotaCooldownPreservesReboundAliasTarget(t *testing.T) {
 					t.Fatalf("unrelated source %q was cleared by no-op reset of %q", sourceA, sourceA)
 				}
 			}
+		})
+	}
+}
+
+func TestPublishedClearQuotaCooldownUsesExactRoute(t *testing.T) {
+	for _, provider := range []string{"copilot", "devin"} {
+		t.Run(provider, func(t *testing.T) {
+			base, alternate := provider+"/base", provider+"/alternate"
+			now := time.Now().UTC()
+			auth := &Auth{
+				ID: t.Name(), Provider: provider, Status: StatusActive,
+				ModelStates: map[string]*ModelState{
+					base:      quotaCooldownModelState(now, time.Hour),
+					alternate: quotaCooldownModelState(now, time.Hour),
+				},
+			}
+			store := &fakeMutatorStore{persisted: auth.Clone()}
+			manager := NewManager(store, nil, nil)
+			reg := registry.GetGlobalRegistry()
+			reg.RegisterClient(auth.ID, provider, []*registry.ModelInfo{
+				{ID: "public", SourceModelID: base},
+				{ID: "public(high)", SourceModelID: alternate},
+			})
+			t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+			if _, errRegister := manager.Register(WithSkipPersist(t.Context()), auth); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+
+			reset := func(route, want string) {
+				t.Helper()
+				got, errClear := manager.ClearQuotaCooldown(t.Context(), auth.ID, route)
+				if errClear != nil || !got.Cleared || got.Model != want || !reflect.DeepEqual(got.ClearedModels, []string{want}) {
+					t.Fatalf("ClearQuotaCooldown(%q) = (%+v, %v), want only %q cleared", route, got, errClear, want)
+				}
+			}
+			reset("public(high)", alternate)
+			local, _ := manager.GetByID(auth.ID)
+			for _, snapshot := range []*Auth{local, store.persistedSnapshot()} {
+				if _, blocked, _, _ := dispatchModelBlockStatus(snapshot, alternate, "public(high)", now); blocked {
+					t.Fatal("literal alias remained blocked")
+				}
+				if _, blocked, _, _ := dispatchModelBlockStatus(snapshot, base, "public", now); !blocked {
+					t.Fatal("literal alias reset also cleared the base route")
+				}
+			}
+			// A recognized suffix without an exact route still falls back to the base.
+			reset("public(128)", base)
 		})
 	}
 }

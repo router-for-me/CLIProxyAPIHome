@@ -19,10 +19,10 @@ func TestDatabaseNowQueryUsesClockTimestampForPostgres(t *testing.T) {
 	}
 }
 
-func TestDatabaseNowQueryKeepsCurrentTimestampForSQLite(t *testing.T) {
+func TestDatabaseNowQueryUsesMillisecondsForSQLite(t *testing.T) {
 	db := &gorm.DB{Config: &gorm.Config{Dialector: sqlite.Open(":memory:")}}
-	if got := databaseNowQuery(db); got != "SELECT CURRENT_TIMESTAMP" {
-		t.Fatalf("database now query = %q, want CURRENT_TIMESTAMP", got)
+	if got := databaseNowQuery(db); got != "SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')" {
+		t.Fatalf("database now query = %q, want fractional UTC timestamp", got)
 	}
 }
 

@@ -8,7 +8,9 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/watcher/synthesizer"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -53,8 +55,26 @@ func (r *Repository) ListAuthsUnscoped(ctx context.Context, tx *gorm.DB) ([]*cor
 	return auths, nil
 }
 
+// configuredEndpointSource excludes the resolved SDK default from the identity
+// of an implicit endpoint. An explicit URL stays distinct even when it happened
+// to equal a previous default and both keys shared the same source hash.
+func configuredEndpointSource(auth *coreauth.Auth) string {
+	if auth == nil || auth.Attributes["compat_name"] != "" || sdkconfig.DefaultCredentialBaseURL(auth.Provider) == "" ||
+		!strings.HasPrefix(auth.Attributes["source"], "config:") || strings.TrimSpace(auth.Attributes["api_key"]) == "" {
+		return ""
+	}
+	base := strings.TrimSpace(auth.Attributes["base_url"])
+	if config.CredentialUsesDefaultBaseURL(auth.Metadata) {
+		base = ""
+	} else if base == "" {
+		return ""
+	}
+	source, _ := synthesizer.NewStableIDGenerator().Next("configured-endpoint", auth.Attributes["api_key"], base)
+	return source
+}
+
 // ReuseGeneratedProviderCredentialIDs maps generated IDs back to existing provider credentials.
-// Exact current sources are claimed before the legacy Gemini source fallback is considered.
+// Match the configured endpoint before falling back to historical source hashes.
 func ReuseGeneratedProviderCredentialIDs(existing, next []*coreauth.Auth) {
 	existingBySource := make(map[string][]*coreauth.Auth, len(existing))
 	for _, auth := range existing {
@@ -67,6 +87,11 @@ func ReuseGeneratedProviderCredentialIDs(existing, next []*coreauth.Auth) {
 		}
 		key := auth.Provider + "\x00" + source
 		existingBySource[key] = append(existingBySource[key], auth)
+		if endpoint := configuredEndpointSource(auth); endpoint != "" {
+			alias := auth.Provider + "\x00" + endpoint
+			existingBySource[alias] = append(existingBySource[alias], auth)
+			existingBySource[alias+"\x00"+source] = append(existingBySource[alias+"\x00"+source], auth)
+		}
 		if legacySource := synthesizer.LegacyGeminiConfigSource(auth); legacySource == source {
 			currentSource := synthesizer.GeminiConfigSource(auth)
 			if currentSource != "" && currentSource != source {
@@ -110,6 +135,16 @@ func ReuseGeneratedProviderCredentialIDs(existing, next []*coreauth.Auth) {
 		}
 	}
 
+	// First preserve exact matches, including collision suffixes. Only then
+	// reuse an endpoint whose effective URL or collision suffix has changed.
+	for _, auth := range next {
+		if endpoint := configuredEndpointSource(auth); endpoint != "" {
+			claim(auth, endpoint+"\x00"+strings.TrimSpace(auth.Attributes["source"]))
+		}
+	}
+	for _, auth := range next {
+		claim(auth, configuredEndpointSource(auth))
+	}
 	for _, auth := range next {
 		if auth != nil && auth.Attributes != nil {
 			claim(auth, strings.TrimSpace(auth.Attributes["source"]))
@@ -142,6 +177,10 @@ func (r *Repository) reconcileProviderAuthsWithLockedActivationGateTx(ctx contex
 	if tx == nil {
 		return fmt.Errorf("database connection is nil")
 	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return fmt.Errorf("%w: provider config key is required", ErrCredentialValidation)
+	}
 	existing, errList := r.ListAuthsUnscoped(ctx, tx)
 	if errList != nil {
 		return errList
@@ -162,13 +201,13 @@ func (r *Repository) reconcileProviderAuthsWithLockedActivationGateTx(ctx contex
 		if errUUID != nil || parsed.String() != auth.ID {
 			return fmt.Errorf("%w: provider credential id must be a canonical UUID", ErrCredentialValidation)
 		}
-		if !isProviderAuthForConfigKey(auth, key) {
+		if CredentialConfigKey(auth) != key {
 			return fmt.Errorf("%w: credential does not belong to provider config key %s", ErrCredentialValidation, key)
 		}
 		if _, duplicate := nextIDs[auth.ID]; duplicate {
 			return fmt.Errorf("%w: duplicate provider credential id: %s", ErrCredentialIdentityConflict, auth.ID)
 		}
-		if previous := existingByID[auth.ID]; previous != nil && (!isProviderAuthForConfigKey(previous, key) || previous.Provider != auth.Provider) {
+		if previous := existingByID[auth.ID]; previous != nil && (CredentialConfigKey(previous) != key || previous.Provider != auth.Provider) {
 			return fmt.Errorf("%w: provider credential id belongs to another auth: %s", ErrCredentialIdentityConflict, auth.ID)
 		}
 		nextIDs[auth.ID] = struct{}{}
@@ -176,7 +215,7 @@ func (r *Repository) reconcileProviderAuthsWithLockedActivationGateTx(ctx contex
 
 	providerIDs := make([]string, 0, len(existing))
 	for _, auth := range existing {
-		if isProviderAuthForConfigKey(auth, key) {
+		if CredentialConfigKey(auth) == key {
 			providerIDs = append(providerIDs, auth.ID)
 		}
 	}
@@ -186,7 +225,7 @@ func (r *Repository) reconcileProviderAuthsWithLockedActivationGateTx(ctx contex
 	}
 
 	for _, auth := range existing {
-		if !isProviderAuthForConfigKey(auth, key) {
+		if CredentialConfigKey(auth) != key {
 			continue
 		}
 		if _, active := activeByID[auth.ID]; !active {
@@ -229,7 +268,7 @@ func (r *Repository) lockAllProviderAuthsForReconciliationTx(ctx context.Context
 	}
 	credentialIDs := make([]string, 0, len(existing))
 	for _, auth := range existing {
-		if isAnyProviderConfigAuth(auth) {
+		if CredentialConfigKey(auth) != "" {
 			credentialIDs = append(credentialIDs, auth.ID)
 		}
 	}
@@ -287,31 +326,4 @@ func mapCredentialConcurrencyOrphan(err error) error {
 		return fmt.Errorf("%w: %w", ErrCredentialConcurrencyOrphan, err)
 	}
 	return err
-}
-
-func isProviderAuthForConfigKey(auth *coreauth.Auth, key string) bool {
-	if auth == nil || auth.Attributes == nil {
-		return false
-	}
-	source := strings.TrimSpace(auth.Attributes["source"])
-	switch strings.TrimSpace(key) {
-	case "gemini-api-key":
-		return auth.Provider == "gemini" && strings.HasPrefix(source, "config:gemini[")
-	case "interactions-api-key":
-		return auth.Provider == "gemini-interactions" && strings.HasPrefix(source, "config:interactions[")
-	case "vertex-api-key":
-		return auth.Provider == "vertex" && strings.HasPrefix(source, "config:vertex-apikey[")
-	case "codex-api-key":
-		return auth.Provider == "codex" && strings.HasPrefix(source, "config:codex[")
-	case "xai-api-key":
-		return auth.Provider == "xai" && strings.HasPrefix(source, "config:xai[")
-	case "meta-api-key":
-		return auth.Provider == "meta" && strings.HasPrefix(source, "config:meta[")
-	case "claude-api-key":
-		return auth.Provider == "claude" && strings.HasPrefix(source, "config:claude[")
-	case "openai-compatibility":
-		return isOpenAICompatConfigAuth(auth)
-	default:
-		return false
-	}
 }

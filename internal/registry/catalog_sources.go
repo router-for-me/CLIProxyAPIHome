@@ -2,7 +2,6 @@ package registry
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -172,7 +172,8 @@ func publishCatalogBytes(data []byte) ([]string, error) {
 	if errValidate := validateModelsCatalog(&parsed); errValidate != nil {
 		return nil, errValidate
 	}
-	old := getModels()
+	modelsCatalogStore.mu.Lock()
+	old := modelsCatalogStore.data
 	if old != nil {
 		if len(parsed.Devin) == 0 {
 			parsed.Devin = old.Devin
@@ -184,11 +185,10 @@ func publishCatalogBytes(data []byte) ([]string, error) {
 			parsed.Copilot = old.Copilot
 		}
 	}
-	changed := detectChangedProviders(old, &parsed)
-	modelsCatalogStore.mu.Lock()
+	parsed.ApplyCodexEffortUpdates(modelsCatalogStore.codex)
 	modelsCatalogStore.data = &parsed
 	modelsCatalogStore.mu.Unlock()
-	return changed, nil
+	return detectChangedProviders(old, &parsed), nil
 }
 
 var generalCatalogUpdater = &catalogUpdater{
@@ -198,7 +198,10 @@ var generalCatalogUpdater = &catalogUpdater{
 var codexCatalogUpdater = &catalogUpdater{
 	fetch: catalogFetcher(func() []string { return codexClientModelsURLs }, ValidateCodexClientModelsJSON),
 	publish: func(data []byte) ([]string, error) {
-		_, errLoad := loadCodexClientModelsFromBytes(data, "catalog")
+		changed, errLoad := loadCodexClientModelsFromBytes(data, "catalog")
+		if errLoad == nil && changed {
+			return []string{"codex"}, nil
+		}
 		return nil, errLoad
 	},
 }

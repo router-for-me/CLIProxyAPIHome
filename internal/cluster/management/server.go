@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/pluginauth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/watcher/synthesizer"
 )
 
 type Handler struct {
@@ -27,6 +28,7 @@ type Handler struct {
 	pluginStoreAuth       *pluginauth.Service
 	quotaRecollect        QuotaRecollectTrigger
 	heavyStatisticsSlots  chan struct{}
+	pluginAuthParser      synthesizer.PluginAuthParser
 }
 
 // NewHandler creates a new handler.

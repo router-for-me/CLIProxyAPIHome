@@ -94,7 +94,15 @@ type rebalanceHomeSnapshot struct {
 }
 
 func (s rebalanceHomeSnapshot) leaderValid(gate ClusterMasterGateRecord, now time.Time) bool {
-	return gate.Term > 0 && now.Before(gate.LeaseUntil) && s.masterKey != "" && s.masterKey == gate.MasterKey
+	return gate.validFor(s.masterKey, now)
+}
+
+// Retain invalid process rows so duplicate master flags are detected even
+// when one of the processes has already been fenced.
+func liveHomeQuery(tx *gorm.DB, cutoff time.Time) *gorm.DB {
+	return tx.Table("cluster AS node").
+		Joins("LEFT JOIN home_process_incarnation AS process ON process.home_ip = node.ip AND process.home_port = node.port AND process.started_at = node.started_at AND process.state = ? AND process.last_seen_at > ?", HomeIncarnationActive, cutoff).
+		Where("node.last_seen_at > ?", cutoff)
 }
 
 // loadRebalanceHomes reads election eligibility and Home capabilities in one snapshot.
@@ -109,11 +117,9 @@ func loadRebalanceHomes(tx *gorm.DB, now time.Time, timeout time.Duration) (reba
 		ProcessActive bool
 		Capabilities  JSONB
 	}
-	cutoff := now.Add(-timeout)
-	errFind := tx.Table("cluster AS node").
+	errFind := liveHomeQuery(tx, now.Add(-timeout)).
 		Select("node.ip, node.port, node.started_at, node.is_master, node.last_seen_at, process.last_seen_at AS process_seen_at, process.home_ip IS NOT NULL AS process_active, process.capabilities").
-		Joins("LEFT JOIN home_process_incarnation AS process ON process.home_ip = node.ip AND process.home_port = node.port AND process.started_at = node.started_at AND process.state = ? AND process.last_seen_at >= ?", HomeIncarnationActive, cutoff).
-		Where("node.last_seen_at >= ?", cutoff).Scan(&records).Error
+		Scan(&records).Error
 	if errFind != nil {
 		return rebalanceHomeSnapshot{}, errFind
 	}
@@ -278,7 +284,7 @@ func (r *Repository) ReconcileRebalances(ctx context.Context, home HomeIncarnati
 		if errGate != nil {
 			return errGate
 		}
-		if gate.MasterKey != rebalanceHomeKey(home) || gate.Term <= 0 || !now.Before(gate.LeaseUntil) {
+		if !gate.validFor(rebalanceHomeKey(home), now) {
 			return nil
 		}
 		snapshot, errHomes := loadRebalanceHomes(tx, now, timeout)
@@ -541,7 +547,7 @@ func (h *RESPHandler) HandleRebalance(ctx context.Context, lifetime ConnectionLi
 	trace := gateTransactionTrace{Interface: h.repo.db.Logger, operation: "rebalance_" + strings.ToLower(action), startedAt: time.Now()}
 	errTransaction := trace.transaction(ctx, h.repo.db, func(tx *gorm.DB) (errResult error) {
 		// Local dispatch contention must not hold the cluster-wide election gate.
-		if errLifetime := h.repo.LockActiveConcurrencyLifetimeTx(ctx, tx, lifetime); errLifetime != nil {
+		if errLifetime := h.repo.LockActiveConcurrencyLifetimeTx(tx.Statement.Context, tx, lifetime); errLifetime != nil {
 			return errLifetime
 		}
 		if action == "LATENCY" {
@@ -551,7 +557,7 @@ func (h *RESPHandler) HandleRebalance(ctx context.Context, lifetime ConnectionLi
 			if errFirst := tx.Clauses(clause.Locking{Strength: "NO KEY UPDATE"}).First(&client, "fingerprint = ? AND connected_at = ?", lifetime.Fingerprint, lifetime.ConnectedAt).Error; errFirst != nil {
 				return errFirst
 			}
-			now, errNow := DatabaseNow(ctx, tx)
+			now, errNow := DatabaseNow(tx.Statement.Context, tx)
 			if errNow != nil {
 				return errNow
 			}

@@ -12,6 +12,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
@@ -48,19 +49,23 @@ func TestAntigravityOAuthRefreshErrorClassification(t *testing.T) {
 		{
 			name:         "invalid grant",
 			body:         `{"error":"invalid_grant","error_description":"Bad Request"}`,
-			wantTerminal: true,
+			wantTerminal: false,
 		},
 		{
 			name:         "expired description",
 			body:         `{"error":"bad_request","error_description":"Token has been expired or revoked."}`,
-			wantTerminal: true,
+			wantTerminal: false,
 		},
 		{
 			name:         "revoked refresh token description",
 			body:         `{"error":"bad_request","error_description":"The refresh_token has been revoked."}`,
-			wantTerminal: true,
+			wantTerminal: false,
 		},
 		{
+			name:         "explicit invalid grant with revoked refresh token",
+			body:         `{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`,
+			wantTerminal: true,
+		}, {
 			name:         "other bad request",
 			body:         `{"error":"invalid_request","error_description":"Malformed request"}`,
 			wantTerminal: false,
@@ -98,6 +103,80 @@ func TestAntigravityOAuthRefreshErrorClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestAntigravityOAuthRefresh408And429NeverTerminal(t *testing.T) {
+	t.Parallel()
+
+	for _, statusCode := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests} {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{name: "generic", body: `{"error":"rate_limit_exceeded","error_description":"Try again later"}`},
+			{name: "invalid_grant_body", body: `{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`},
+		} {
+			t.Run(http.StatusText(statusCode)+"_"+tc.name, func(t *testing.T) {
+				errDirect := antigravityOAuthRefreshError(statusCode, []byte(tc.body))
+				if isTerminalRefreshAuthError(errDirect) {
+					t.Fatalf("antigravityOAuthRefreshError(%d, %s) was classified terminal: %v", statusCode, tc.body, errDirect)
+				}
+				var authErr *Error
+				if errors.As(errDirect, &authErr) && authErr.Code == refreshAuthErrorCode && authErr.HTTPStatus == http.StatusUnauthorized {
+					t.Fatalf("antigravityOAuthRefreshError(%d) wrapped as unauthorizedRefreshError: %#v", statusCode, authErr)
+				}
+
+				auth := &Auth{
+					ID:       "ag-refresh-guard",
+					Provider: "antigravity",
+					Metadata: map[string]any{"refresh_token": "rt-test"},
+				}
+				_, errRefresh := refreshCredential(context.Background(), nil, auth, refreshTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: statusCode,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+						Request:    req,
+					}, nil
+				}))
+				if errRefresh == nil {
+					t.Fatalf("refreshCredential(%d) = nil, want non-nil transient error", statusCode)
+				}
+				if isTerminalRefreshAuthError(errRefresh) {
+					t.Fatalf("refreshCredential(%d, %s) must NEVER be terminal: %v", statusCode, tc.body, errRefresh)
+				}
+			})
+		}
+	}
+
+	// Finding 13: plain non-*Error types implementing StatusCode() int for HTTP 408/429
+	// must never be classified terminal even when carrying "invalid_grant" text or wrapped
+	// inside providerRefreshError (whose outer StatusCode() is 503) or errors.Join.
+	for _, statusCode := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests} {
+		plain := &plainRefreshStatusError{status: statusCode, msg: "invalid_grant: token revoked"}
+		if isTerminalRefreshAuthError(plain) {
+			t.Fatalf("plain %d error with invalid_grant text must NEVER be terminal", statusCode)
+		}
+		wrapped := &providerRefreshError{
+			diagnostic: "invalid_grant",
+			cause:      plain,
+		}
+		if isTerminalRefreshAuthError(wrapped) {
+			t.Fatalf("providerRefreshError wrapping plain %d invalid_grant error must NEVER be terminal", statusCode)
+		}
+		joined := errors.Join(errors.New("invalid_grant"), plain)
+		if isTerminalRefreshAuthError(joined) {
+			t.Fatalf("errors.Join containing plain %d error must NEVER be terminal", statusCode)
+		}
+	}
+}
+
+type plainRefreshStatusError struct {
+	status int
+	msg    string
+}
+
+func (e *plainRefreshStatusError) Error() string   { return e.msg }
+func (e *plainRefreshStatusError) StatusCode() int { return e.status }
 
 func TestRefreshAntigravityPreservesTransportAndReadErrors(t *testing.T) {
 	t.Parallel()
@@ -139,16 +218,16 @@ func TestRefreshAntigravityPreservesTransportAndReadErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			auth := &Auth{Provider: "antigravity", Metadata: map[string]any{"refresh_token": "refresh-token"}}
-			_, errRefresh := refreshAntigravity(context.Background(), nil, auth, tc.transport)
+			_, errRefresh := refreshCredential(context.Background(), nil, auth, tc.transport)
 			if errRefresh == nil {
-				t.Fatal("refreshAntigravity() error = nil")
+				t.Fatal("refreshCredential() error = nil")
 			}
 			if !strings.HasPrefix(errRefresh.Error(), "antigravity refresh failed: stage="+tc.stage) {
-				t.Fatalf("refreshAntigravity() error = %q, want stage %q", errRefresh, tc.stage)
+				t.Fatalf("refreshCredential() error = %q, want stage %q", errRefresh, tc.stage)
 			}
 			var providerErr *providerRefreshError
 			if !errors.As(errRefresh, &providerErr) || providerErr.StatusCode() != http.StatusServiceUnavailable {
-				t.Fatalf("refreshAntigravity() error = %T/%v, want provider 503", errRefresh, errRefresh)
+				t.Fatalf("refreshCredential() error = %T/%v, want provider 503", errRefresh, errRefresh)
 			}
 
 			ApplyRefreshFailureState(auth, errRefresh, time.Now().UTC())
@@ -1491,7 +1570,7 @@ func TestApplyResultTransitionPreservesRefreshAcquisitionState(t *testing.T) {
 				t.Fatal("refresh-failed auth became dispatchable before a successful refresh")
 			}
 
-			applyRefreshSuccessState(auth, retryAt)
+			ApplyRefreshSuccessState(auth, retryAt)
 			if blocked, _, _ := isAuthBlockedForModel(auth, test.result.Model, retryAt); blocked {
 				t.Fatalf("successful refresh did not restore dispatch: %#v", auth)
 			}
@@ -1515,7 +1594,7 @@ func TestRuntimeRefreshBlockPreventsDispatchAndClearsAfterRefresh(t *testing.T) 
 		t.Fatal("minimal refresh-block projection was dispatchable")
 	}
 
-	applyRefreshSuccessState(auth, now)
+	ApplyRefreshSuccessState(auth, now)
 	if auth.Unavailable || auth.RuntimeRefreshBlocked || auth.Status != StatusActive {
 		t.Fatalf("successful refresh left runtime block behind: %#v", auth)
 	}
@@ -1546,7 +1625,7 @@ func TestApplyRefreshSuccessStatePreservesLegacyCredentialQuota(t *testing.T) {
 		},
 	}
 
-	resumed := applyRefreshSuccessState(auth, now)
+	resumed := ApplyRefreshSuccessState(auth, now)
 
 	if len(resumed) != 0 {
 		t.Fatalf("resumed models = %v, want none", resumed)
@@ -1593,7 +1672,7 @@ func TestApplyRefreshSuccessStateClearsExpiredLegacyCredentialQuota(t *testing.T
 		},
 	}
 
-	resumed := applyRefreshSuccessState(auth, now)
+	resumed := ApplyRefreshSuccessState(auth, now)
 
 	if len(resumed) != 0 {
 		t.Fatalf("resumed models = %v, want none", resumed)
@@ -1634,7 +1713,7 @@ func TestApplyRefreshSuccessStateClearsUnauthorizedModelCooldown(t *testing.T) {
 		},
 	}
 
-	resumed := applyRefreshSuccessState(auth, now)
+	resumed := ApplyRefreshSuccessState(auth, now)
 
 	if len(resumed) != 1 || resumed[0] != "gpt-5" {
 		t.Fatalf("resumed models = %v, want [gpt-5]", resumed)
@@ -1677,7 +1756,7 @@ func TestApplyRefreshSuccessStatePreservesLegacyCredentialQuotaAfterUnauthorized
 		},
 	}
 
-	resumed := applyRefreshSuccessState(auth, now)
+	resumed := ApplyRefreshSuccessState(auth, now)
 
 	if len(resumed) != 0 {
 		t.Fatalf("resumed models = %v, want none", resumed)
@@ -1728,7 +1807,7 @@ func TestApplyRefreshSuccessStatePreservesLegacyCredentialQuotaAfterUnauthorized
 		},
 	}
 
-	resumed := applyRefreshSuccessState(auth, now)
+	resumed := ApplyRefreshSuccessState(auth, now)
 
 	if len(resumed) != 1 || resumed[0] != "gpt-5" {
 		t.Fatalf("resumed models = %v, want [gpt-5]", resumed)
@@ -1749,7 +1828,7 @@ func TestApplyRefreshSuccessStatePreservesLegacyCredentialQuotaAfterUnauthorized
 }
 
 func TestAuthSupportsBuiltInRefreshMetaUsesDCAToken(t *testing.T) {
-	if authSupportsBuiltInRefresh(&Auth{Provider: "meta", Metadata: map[string]any{"access_token": "LLM|key"}}) {
+	if grants.BuiltInRefreshReason((&Auth{Provider: "meta", Metadata: map[string]any{"access_token": "LLM|key"}}).policyCredential()) == "" {
 		t.Fatal("Meta without DCA token should not advertise built-in refresh")
 	}
 	auth := &Auth{
@@ -1760,7 +1839,7 @@ func TestAuthSupportsBuiltInRefreshMetaUsesDCAToken(t *testing.T) {
 			"expired":      time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
 		},
 	}
-	if !authSupportsBuiltInRefresh(auth) {
+	if grants.BuiltInRefreshReason(auth.policyCredential()) != "" {
 		t.Fatal("Meta with dca_token should advertise built-in refresh")
 	}
 }
@@ -1816,10 +1895,10 @@ func TestRefreshMetaNoopsWithoutDCAToken(t *testing.T) {
 		},
 	}
 	updated, errRefresh := refreshCredential(context.Background(), nil, auth, nil)
-	if errRefresh != nil {
-		t.Fatalf("refreshCredential() error = %v", errRefresh)
+	if errRefresh != nil || updated != nil {
+		t.Fatalf("expected a skipped Meta refresh, got update=%t err=%v", updated != nil, errRefresh)
 	}
-	if updated.Metadata["api_key"] != "LLM|existing" {
-		t.Fatalf("API-key-only Meta refresh mutated metadata: %#v", updated.Metadata)
+	if auth.Metadata["api_key"] != "LLM|existing" {
+		t.Fatal("API-key-only Meta refresh mutated metadata")
 	}
 }

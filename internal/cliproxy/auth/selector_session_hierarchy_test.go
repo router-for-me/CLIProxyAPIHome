@@ -112,13 +112,13 @@ func TestExtractSessionIDsHierarchy(t *testing.T) {
 			wantFallback: "",
 		},
 		{
-			name: "Trim whitespace and newlines around valid ID",
+			name: "SDK rejects control characters in explicit IDs",
 			headers: http.Header{
 				"X-Session-ID":        []string{"\n  valid-child \r\n"},
 				"X-Parent-Session-ID": []string{"\tvalid-parent\t"},
 			},
-			wantPrimary:  "header:valid-child",
-			wantFallback: "header:valid-parent",
+			wantPrimary:  "",
+			wantFallback: "",
 		},
 		{
 			name: "Avoid double prefix for user in payload",

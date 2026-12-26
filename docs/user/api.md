@@ -752,6 +752,7 @@ Leaving a model undescribed is a normal outcome, not a gap to be filled in later
 | --- | --- | --- |
 | `reasoning.status` | string | `supported`, `unsupported`, or `unknown`. |
 | `reasoning.levels[]` | array | Optional reasoning effort levels the model accepts. |
+| `reasoning.modes[]` | array | Optional client work modes declared by the model, such as `ultra` and `persistent`. These are not `reasoning.effort` values. |
 | `reasoning.budget` | object | Optional thinking budget with `min`, `max`, `can_disable`, `dynamic`. Individual keys are omitted when the model did not state them. |
 | `tool_calling.status` | string | `supported`, `unsupported`, or `unknown`. |
 | `structured_output.status` | string | `supported`, `unsupported`, or `unknown`. Whether the model can be constrained to a caller-supplied schema. Resolved server-side from the parameter list; clients must not re-derive it. |
@@ -895,6 +896,8 @@ Discount metadata is not returned in this version. Clients must not derive, infe
 | `first_observed_at` / `last_observed_at` | string | RFC3339 bounds of the observations actually found, which can be much narrower than the window. `last_observed_at` may also appear on an `insufficient_data` model. |
 
 When `status` is `insufficient_data`, no rate, latency, or throughput is published. Clients must render this as "not enough data", never as full availability. The summary is cluster-wide model health and is cached briefly in-process; it contains no per-user request data.
+
+For a published ACP route, pricing uses the plugin ID as the provider. At the same rule specificity, the full registered model ID takes precedence over its public `acp/` ID. Each service tier's ladder includes fallback prices for input lengths where a higher-priority rule does not apply. Availability counts local ACP executions under the public ID, including requests with reasoning suffixes.
 
 ## Billing
 

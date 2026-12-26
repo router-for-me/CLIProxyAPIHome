@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -34,7 +35,7 @@ func (m *Manager) CodexContinuityCandidates(ctx context.Context, model string, o
 	if errContext := ctx.Err(); errContext != nil {
 		return nil, errContext
 	}
-	policy, validPolicy := NormalizeCredentialPolicy(credentialPolicyFromOptions(opts))
+	policy, validPolicy := sdk.NormalizeCredentialPolicy(credentialPolicyFromOptions(opts))
 	if !validPolicy {
 		return nil, &Error{Code: "unsupported_credential_policy", Message: "unsupported credential policy"}
 	}
@@ -70,7 +71,7 @@ func (m *Manager) CodexContinuityCandidates(ctx context.Context, model string, o
 		if weighted && authWeight(auth) <= 0 || isUnauthorizedAuthState(auth) || RefreshBlocksDispatch(auth) {
 			continue
 		}
-		if applyRetryRound && !requestRetryRoundAllowed(auth, requestRetryRoundFromOptions(opts), defaultRetry) {
+		if applyRetryRound && !sdk.RequestRetryRoundAllowed(auth, requestRetryRoundFromOptions(opts), defaultRetry) {
 			continue
 		}
 		if !registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, modelKey) {
@@ -98,7 +99,7 @@ func (m *Manager) CodexContinuityCandidates(ctx context.Context, model string, o
 		}
 		item := pluginapi.SchedulerContinuityCandidate{
 			ID: auth.ID, Provider: "codex", Priority: authPriority(auth), Status: string(auth.Status),
-			InCooldown: blocked, Attributes: schedulerSafeAttributes(auth.Attributes),
+			InCooldown: blocked, Attributes: sdk.SchedulerSafeAttributes(auth.Attributes),
 		}
 		if blocked {
 			item.CooldownReason = "quota"

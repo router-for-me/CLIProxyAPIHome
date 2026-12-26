@@ -30,14 +30,7 @@ func TestBeginFingerprintCancellationLocksMembershipQuiescenceBeforeHomes(t *tes
 		t.Fatal(errParticipation)
 	}
 
-	var order []string
-	lockCtx := context.WithValue(ctx, quiescenceLockOrderContextKey{}, func(step string) {
-		order = append(order, step)
-	})
-	if _, errBegin := repo.BeginFingerprintCancellation(lockCtx, member.CertificateFingerprint); errBegin != nil {
-		t.Fatal(errBegin)
-	}
-	assertQuiescenceLockOrder(t, order)
+	assertBatchedCancellation(t, repo, member)
 }
 
 func TestBeginFingerprintCancellationLockOrderPostgres(t *testing.T) {
@@ -65,14 +58,44 @@ func TestBeginFingerprintCancellationLockOrderPostgres(t *testing.T) {
 		t.Fatal(errParticipation)
 	}
 
+	assertBatchedCancellation(t, repo, member)
+}
+
+func assertBatchedCancellation(t *testing.T, repo *Repository, member CPANodeMembershipRecord) {
+	t.Helper()
+	var inserts, reads, updates int
+	if errRegister := repo.db.Callback().Create().After("gorm:create").Register("test:count-quiescence-inserts", func(tx *gorm.DB) {
+		if tx.Statement.Table == (CPANodeQuiescenceRecord{}).TableName() {
+			inserts++
+		}
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	if errRegister := repo.db.Callback().Query().After("gorm:query").Register("test:count-home-reads", func(tx *gorm.DB) {
+		if tx.Statement.Table == (HomeProcessIncarnationRecord{}).TableName() {
+			reads++
+		}
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	if errRegister := repo.db.Callback().Update().After("gorm:update").Register("test:count-eligibility-updates", func(tx *gorm.DB) {
+		if tx.Statement.Table == (HomeProcessIncarnationRecord{}).TableName() || tx.Statement.Table == (CPANodeQuiescenceRecord{}).TableName() {
+			updates++
+		}
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
 	var order []string
-	lockCtx := context.WithValue(ctx, quiescenceLockOrderContextKey{}, func(step string) {
+	lockCtx := context.WithValue(t.Context(), quiescenceLockOrderContextKey{}, func(step string) {
 		order = append(order, step)
 	})
 	if _, errBegin := repo.BeginFingerprintCancellation(lockCtx, member.CertificateFingerprint); errBegin != nil {
 		t.Fatal(errBegin)
 	}
 	assertQuiescenceLockOrder(t, order)
+	if inserts != 1 || reads != 1 || updates != 0 {
+		t.Fatalf("two recent Homes: inserts=%d reads=%d updates=%d, want 1/1/0", inserts, reads, updates)
+	}
 }
 
 func assertQuiescenceLockOrder(t *testing.T, order []string) {

@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"math"
 	"net/http"
 	"testing"
 	"time"
@@ -96,7 +95,7 @@ func TestMarkResultQuotaBackoffEscalatesAfterWindowExpiry(t *testing.T) {
 	}
 }
 
-func TestQuotaCooldownAfterFailureKeepsBackoffFloorForShortRetryDelay(t *testing.T) {
+func TestProviderRetryHintUsesSDKFloorWithoutEscalating(t *testing.T) {
 	now := time.Date(2026, time.August, 29, 0, 0, 0, 0, time.UTC)
 	retryAfter := time.Second
 	for _, provider := range []string{"antigravity", "codex"} {
@@ -105,12 +104,13 @@ func TestQuotaCooldownAfterFailureKeepsBackoffFloorForShortRetryDelay(t *testing
 			RetryAfter: &retryAfter,
 		}
 		quota := QuotaState{}
-		for index, wantDelay := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second} {
+		for index := range 4 {
+			const wantDelay = 10 * time.Second
 			deadline, level := quotaCooldownAfterFailure(quota, now, result)
 			if delay := deadline.Sub(now); delay != wantDelay {
 				t.Fatalf("%s failure %d delay = %v, want %v", provider, index+1, delay, wantDelay)
 			}
-			if wantLevel := index + 1; level != wantLevel {
+			if wantLevel := 0; level != wantLevel {
 				t.Fatalf("%s failure %d BackoffLevel = %d, want %d", provider, index+1, level, wantLevel)
 			}
 			quota.NextRecoverAt = deadline
@@ -144,36 +144,5 @@ func TestQuotaCooldownAfterFailureCodexOpenWindowExtendsAndNeverShortens(t *test
 	deadline, level = quotaCooldownAfterFailure(open, now, Result{Provider: "codex", ResetAt: &futureReset})
 	if !deadline.Equal(futureReset) || level != 3 {
 		t.Fatalf("longer reset timestamp failed to extend open window: deadline = %v, level = %d", deadline, level)
-	}
-}
-
-func TestNextQuotaCooldownLadder(t *testing.T) {
-	cases := []struct {
-		prevLevel    int
-		wantCooldown time.Duration
-		wantLevel    int
-	}{
-		{-3, time.Second, 1},
-		{0, time.Second, 1},
-		{1, 2 * time.Second, 2},
-		{5, 32 * time.Second, 6},
-		{10, 1024 * time.Second, 11},
-		{11, quotaBackoffMax, 11},
-		{20, quotaBackoffMax, 20},
-		{62, quotaBackoffMax, 62},
-		{63, quotaBackoffMax, 63},
-		{64, quotaBackoffMax, 64},
-		{100, quotaBackoffMax, 100},
-		{math.MaxInt, quotaBackoffMax, math.MaxInt},
-	}
-	for _, tc := range cases {
-		cooldown, level := nextQuotaCooldown(tc.prevLevel, false)
-		if cooldown != tc.wantCooldown || level != tc.wantLevel {
-			t.Fatalf("nextQuotaCooldown(%d) = (%v, %d), want (%v, %d)", tc.prevLevel, cooldown, level, tc.wantCooldown, tc.wantLevel)
-		}
-	}
-
-	if cooldown, level := nextQuotaCooldown(4, true); cooldown != 0 || level != 4 {
-		t.Fatalf("nextQuotaCooldown with cooling disabled = (%v, %d), want (0, 4)", cooldown, level)
 	}
 }

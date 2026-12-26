@@ -168,6 +168,8 @@ func registerClusterManagementRoutes(r *RouteRegistry, handler *clustermanagemen
 	r.Set(http.MethodPatch, "/plugin-store-auth/:id", handler.UpdatePluginStoreAuth)
 	r.Set(http.MethodDelete, "/plugin-store-auth/:id", handler.DeletePluginStoreAuth)
 
+	r.Set(http.MethodGet, "/observability/transaction-details", handler.GetTransactionDetails)
+	r.Set(http.MethodPut, "/observability/transaction-details", handler.PutTransactionDetails)
 	r.Set(http.MethodGet, "/observability/logs", handler.GetLogsV8)
 	r.Set(http.MethodDelete, "/observability/logs", handler.DeleteLogs)
 

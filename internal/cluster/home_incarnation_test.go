@@ -323,19 +323,13 @@ func assertNoActiveHomeIncarnations(t *testing.T, repo *Repository) {
 
 func TestDatabaseNowIgnoresProcessClock(t *testing.T) {
 	repo := newCredentialFoundationTestRepository(t)
-	now, errNow := DatabaseNow(context.Background(), repo.db)
+	expected := time.Date(2024, 3, 1, 12, 0, 0, 987000000, time.UTC)
+	setSQLiteLifecycleTestClock(t, repo, &expected)
+	now, errNow := DatabaseNow(t.Context(), repo.db)
 	if errNow != nil {
 		t.Fatal(errNow)
 	}
-	var raw string
-	if errScan := repo.db.Raw("SELECT CURRENT_TIMESTAMP").Scan(&raw).Error; errScan != nil {
-		t.Fatal(errScan)
-	}
-	expected, errParse := time.Parse("2006-01-02 15:04:05", raw)
-	if errParse != nil {
-		t.Fatal(errParse)
-	}
-	if !now.Equal(expected.UTC()) {
-		t.Fatalf("database now = %s, want %s", now, expected.UTC())
+	if !now.Equal(expected) {
+		t.Fatalf("database now = %s, want %s", now, expected)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -347,31 +348,16 @@ func (h *Handler) synthesizeAPIKeyBody(key string, body []byte) ([]*coreauth.Aut
 	if errNormalizeIDs := cfg.NormalizeProviderCredentialIDs(); errNormalizeIDs != nil {
 		return nil, errNormalizeIDs
 	}
-	cfg.SanitizeGeminiKeys()
-	cfg.SanitizeInteractionsKeys()
-	cfg.SanitizeVertexCompatKeys()
-	cfg.SanitizeCodexKeys()
-	cfg.SanitizeXAIKeys()
-	cfg.SanitizeMetaKeys()
-	cfg.SanitizeClaudeKeys()
-	cfg.SanitizeOpenAICompatibility()
-	return synthesizeConfigAuths(cfg), nil
-}
-
-// synthesizeConfigAuths handles a synthesize config auths.
-func synthesizeConfigAuths(cfg *appconfig.Config) []*coreauth.Auth {
-	// Normalize source data before building the derived payload.
+	if errKeys := cfg.NormalizeCredentials(); errKeys != nil {
+		return nil, errKeys
+	}
 	now := time.Now().UTC()
 	sctx := &synthesizer.SynthesisContext{
 		Config:      cfg,
 		Now:         now,
 		IDGenerator: synthesizer.NewStableIDGenerator(),
 	}
-	auths, errSynthesize := synthesizer.NewConfigSynthesizer().Synthesize(sctx)
-	if errSynthesize != nil {
-		return nil
-	}
-	return auths
+	return synthesizer.NewConfigSynthesizer().Synthesize(sctx)
 }
 
 // replaceAPIKeyAuths handles a replace api key auths.
@@ -574,27 +560,7 @@ func isAPIKeyAuthForKey(auth *coreauth.Auth, key string) bool {
 			return false
 		}
 	}
-	source := strings.TrimSpace(auth.Attributes["source"])
-	switch key {
-	case "gemini-api-key":
-		return auth.Provider == "gemini" && strings.HasPrefix(source, "config:gemini[")
-	case "interactions-api-key":
-		return auth.Provider == "gemini-interactions" && strings.HasPrefix(source, "config:interactions[")
-	case "claude-api-key":
-		return auth.Provider == "claude" && strings.HasPrefix(source, "config:claude[")
-	case "codex-api-key":
-		return auth.Provider == "codex" && strings.HasPrefix(source, "config:codex[")
-	case "xai-api-key":
-		return auth.Provider == "xai" && strings.HasPrefix(source, "config:xai[")
-	case "meta-api-key":
-		return auth.Provider == "meta" && strings.HasPrefix(source, "config:meta[")
-	case "vertex-api-key":
-		return auth.Provider == "vertex" && strings.HasPrefix(source, "config:vertex-apikey[")
-	case "openai-compatibility":
-		return strings.TrimSpace(auth.Attributes["compat_name"]) != "" || (strings.HasPrefix(source, "config:") && strings.TrimSpace(auth.Attributes["provider_key"]) != "" && auth.Provider != "vertex")
-	default:
-		return false
-	}
+	return key != "" && cluster.CredentialConfigKey(auth) == key
 }
 
 // apiKeyAuthToMap converts api key auth to map.
@@ -686,7 +652,7 @@ func apiKeyExcludedModels(auth *coreauth.Auth) []string {
 	if raw == "" {
 		return nil
 	}
-	return appconfig.NormalizeExcludedModels(strings.Split(raw, ","))
+	return sdkconfig.NormalizeExcludedModels(strings.Split(raw, ","))
 }
 
 // credentialAPIKeyModels extracts config-like model aliases from stored model metadata.

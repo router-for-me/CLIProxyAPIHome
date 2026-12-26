@@ -3,7 +3,6 @@ package management
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -14,7 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/watcher/synthesizer"
@@ -245,11 +246,6 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		respondError(c, http.StatusBadRequest, "invalid body", errDecode)
 		return
 	}
-	values, errValues := decodeOAuthFieldPatchValues(body)
-	if errValues != nil {
-		respondError(c, http.StatusBadRequest, "invalid body", errValues)
-		return
-	}
 	concurrencyPatch, errConcurrencyPatch := decodeConcurrencyPolicyPatchRequest(body)
 	if errConcurrencyPatch != nil {
 		respondError(c, http.StatusBadRequest, "invalid body", errConcurrencyPatch)
@@ -257,7 +253,7 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	}
 	ctx, cancel := h.requestContext(c)
 	defer cancel()
-	auth, errAuth := h.findOAuthAuth(ctx, authIdentifierFromBodyAndRequest(c, values))
+	auth, errAuth := h.findOAuthAuth(ctx, authIdentifierFromBodyAndRequest(c, body))
 	if errAuth != nil {
 		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuth)
 		return
@@ -376,6 +372,11 @@ func (h *Handler) synthesizeOAuthPayload(raw []byte, fileUUID string, originalFi
 		IDGenerator: synthesizer.NewStableIDGenerator(),
 		ClusterMode: true,
 	}
+	if h.pluginAuthParser != nil {
+		sctx.PluginAuthParser = h.pluginAuthParser
+	} else if h.runtime != nil {
+		sctx.PluginAuthParser = h.runtime
+	}
 	sctx.UUIDForAuth = func(auth *coreauth.Auth) string {
 		_ = auth
 		return fileUUID
@@ -426,10 +427,7 @@ func isOAuthPayloadAuth(auth *coreauth.Auth, fileUUID string) bool {
 	if auth == nil || fileUUID == "" {
 		return false
 	}
-	if strings.TrimSpace(auth.ID) == fileUUID {
-		return true
-	}
-	return false
+	return strings.TrimSpace(auth.ID) == fileUUID
 }
 
 // findOAuthAuth handles a find o auth auth.
@@ -473,20 +471,29 @@ func authIdentifierFromRequest(c *gin.Context) authIdentifier {
 }
 
 // authIdentifierFromBodyAndRequest derives auth identifier from body and request.
-func authIdentifierFromBodyAndRequest(c *gin.Context, body map[string]any) authIdentifier {
-	identifier := authIdentifierFromRequest(c)
-	for _, key := range []string{"id", "uuid", "auth_index", "index"} {
-		if identifier.ID == "" {
-			identifier.ID = stringFromAny(body[key])
-		}
-	}
-	if identifier.Name == "" {
-		for _, key := range []string{"name", "file", "filename"} {
-			identifier.Name = stringFromAny(body[key])
-			if identifier.Name != "" {
-				break
+func authIdentifierFromBodyAndRequest(c *gin.Context, body map[string]json.RawMessage) authIdentifier {
+	// Decode only Home selectors here. The SDK handles credential values.
+	first := func(keys ...string) string {
+		for _, key := range keys {
+			if raw, ok := body[key]; ok {
+				var value any
+				decoder := json.NewDecoder(bytes.NewReader(raw))
+				decoder.UseNumber()
+				if err := decoder.Decode(&value); err == nil {
+					if id := stringFromAny(value); id != "" {
+						return id
+					}
+				}
 			}
 		}
+		return ""
+	}
+	identifier := authIdentifierFromRequest(c)
+	if identifier.ID == "" {
+		identifier.ID = first("id", "uuid", "auth_index", "index")
+	}
+	if identifier.Name == "" {
+		identifier.Name = first("name", "file", "filename")
 	}
 	return identifier
 }
@@ -542,27 +549,15 @@ func isOAuthAuth(auth *coreauth.Auth) bool {
 
 // applyAuthDisabledStatus updates disabled status fields and persisted metadata.
 func applyAuthDisabledStatus(auth *coreauth.Auth, disabled bool) {
-	if auth == nil {
-		return
+	if auth != nil {
+		auth.SetCredentialDisabled(disabled)
+		auth.UpdatedAt = time.Now()
 	}
-	auth.Disabled = disabled
-	if disabled {
-		auth.Status = coreauth.StatusDisabled
-		auth.StatusMessage = "disabled via management API"
-	} else {
-		auth.Status = coreauth.StatusActive
-		auth.StatusMessage = ""
-	}
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	auth.Metadata["disabled"] = disabled
-	auth.UpdatedAt = time.Now()
 }
 
 // authFileEntry handles an auth file entry.
 func authFileEntry(auth *coreauth.Auth) gin.H {
-	// Validate request inputs before mutating persisted state.
+	fields := auth.CredentialFields()
 	entry := gin.H{
 		"id":             auth.ID,
 		"auth_index":     auth.ID,
@@ -579,19 +574,22 @@ func authFileEntry(auth *coreauth.Auth) gin.H {
 		"source":         "db",
 		"prefix":         prefixFromAuth(auth),
 		"proxy_url":      proxyURLFromAuth(auth),
-		"websockets":     websocketsFromAuth(auth),
+		"websockets":     fields.Websockets != nil && *fields.Websockets,
 	}
 	if email := stringFromAny(auth.Metadata["email"]); email != "" {
 		entry["email"] = email
 	}
-	if priority := priorityFromAuth(auth); priority != nil {
-		entry["priority"] = *priority
+	if fields.Priority != nil {
+		entry["priority"] = *fields.Priority
 	}
-	if weight := weightFromAuth(auth); weight != nil {
-		entry["weight"] = *weight
+	if fields.Weight != nil {
+		entry["weight"] = int(*fields.Weight)
 	}
-	if note := noteFromAuth(auth); note != "" {
-		entry["note"] = note
+	if fields.Note != "" {
+		entry["note"] = fields.Note
+	}
+	if fields.HTTPToWebsockets != nil {
+		entry["http_to_websockets"] = *fields.HTTPToWebsockets
 	}
 	if !auth.CreatedAt.IsZero() {
 		entry["created_at"] = auth.CreatedAt
@@ -608,8 +606,8 @@ func authFileEntry(auth *coreauth.Auth) gin.H {
 	if requestRetry, ok := auth.RequestRetryOverride(); ok {
 		entry["request-retry"] = requestRetry
 	}
-	if strings.EqualFold(strings.TrimSpace(auth.Provider), "xai") || hasUsingAPIInAuth(auth) {
-		entry["using_api"] = usingAPIFromAuth(auth)
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "xai") || fields.UsingAPI != nil {
+		entry["using_api"] = fields.UsingAPI != nil && *fields.UsingAPI
 	}
 	return entry
 }
@@ -634,175 +632,15 @@ func authFileDisplayName(auth *coreauth.Auth) string {
 
 // applyOAuthFieldPatch applies an o auth field patch.
 func applyOAuthFieldPatch(auth *coreauth.Auth, fields map[string]json.RawMessage) (bool, error) {
-	// Resolve credential context before calling upstream OAuth services.
-	normalizedFields := make(map[string]json.RawMessage, len(fields))
-	pathOwners := make(map[string]string, len(fields))
-	canonicalOwners := make(map[string]bool, len(fields))
-	orderedPaths := make([]string, 0, len(fields))
-	for key, rawValue := range fields {
-		fieldPath := strings.TrimSpace(key)
-		if fieldPath == "" {
-			return false, fmt.Errorf("field name is required")
-		}
-		parts := strings.Split(fieldPath, ".")
-		for index := range parts {
-			parts[index] = strings.TrimSpace(parts[index])
-			if parts[index] == "" {
-				return false, fmt.Errorf("invalid field path: %s", fieldPath)
-			}
-		}
-		originalRoot := parts[0]
-		parts[0] = canonicalOAuthMetadataKey(originalRoot)
-		metadataPath := strings.Join(parts, ".")
-		isCanonical := originalRoot == parts[0]
-
-		if previousKey, exists := pathOwners[metadataPath]; exists {
-			previousCanonical := canonicalOwners[metadataPath]
-			if previousCanonical != isCanonical {
-				if isCanonical {
-					normalizedFields[metadataPath] = rawValue
-					pathOwners[metadataPath] = key
-					canonicalOwners[metadataPath] = true
-				}
-				continue
-			}
-			return false, fmt.Errorf("fields %s and %s resolve to the same metadata path", previousKey, key)
-		}
-		normalizedFields[metadataPath] = rawValue
-		pathOwners[metadataPath] = key
-		canonicalOwners[metadataPath] = isCanonical
-		orderedPaths = append(orderedPaths, metadataPath)
+	if len(fields) == 0 {
+		return false, nil
 	}
-	sort.Strings(orderedPaths)
-	for parentIndex, parentPath := range orderedPaths {
-		for childIndex := parentIndex + 1; childIndex < len(orderedPaths); childIndex++ {
-			childPath := orderedPaths[childIndex]
-			if strings.HasPrefix(childPath, parentPath+".") {
-				return false, fmt.Errorf("fields %s and %s overlap", pathOwners[parentPath], pathOwners[childPath])
-			}
-		}
+	patch, err := grants.ParseCredentialFieldPatch(fields)
+	if err != nil {
+		return false, err
 	}
-	decodedValues := make(map[string]any, len(normalizedFields))
-	for _, metadataPath := range orderedPaths {
-		rawValue := normalizedFields[metadataPath]
-		fieldPath := pathOwners[metadataPath]
-		value, errDecode := decodeOAuthFieldPatchValue(rawValue)
-		if errDecode != nil {
-			return false, fmt.Errorf("invalid field %s", fieldPath)
-		}
-		if rootOAuthField(metadataPath) == "request_retry" {
-			if metadataPath != "request_retry" {
-				return false, fmt.Errorf("invalid field %s", fieldPath)
-			}
-			if value != nil {
-				number, okNumber := value.(json.Number)
-				if !okNumber {
-					return false, fmt.Errorf("invalid field %s", fieldPath)
-				}
-				parsed, errInt := number.Int64()
-				if errInt != nil {
-					return false, fmt.Errorf("invalid field %s", fieldPath)
-				}
-				normalized := int(parsed)
-				if int64(normalized) != parsed {
-					return false, fmt.Errorf("invalid field %s", fieldPath)
-				}
-				if normalized < 0 {
-					value = nil
-				} else {
-					value = normalized
-				}
-			}
-		}
-		if rootOAuthField(metadataPath) == "excluded_models" {
-			if metadataPath != "excluded_models" {
-				return false, fmt.Errorf("invalid field %s", fieldPath)
-			}
-			if value != nil {
-				models, okModels := value.([]any)
-				if !okModels {
-					return false, fmt.Errorf("invalid field %s", fieldPath)
-				}
-				for _, model := range models {
-					if _, okString := model.(string); !okString {
-						return false, fmt.Errorf("invalid field %s", fieldPath)
-					}
-				}
-			}
-		}
-		decodedValues[metadataPath] = value
-	}
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	changed := false
-	touchedRoots := make(map[string]struct{}, len(normalizedFields))
-	for _, metadataPath := range orderedPaths {
-		value := decodedValues[metadataPath]
-		if root := rootOAuthField(metadataPath); root != "" {
-			if legacy := legacyOAuthMetadataKey(root); legacy != "" {
-				delete(auth.Metadata, legacy)
-			}
-		}
-		if metadataPath == "request_retry" {
-			if value == nil {
-				delete(auth.Metadata, "request_retry")
-				if root := rootOAuthField(metadataPath); root != "" {
-					touchedRoots[root] = struct{}{}
-				}
-				changed = true
-				continue
-			}
-		}
-		if metadataPath == "weight" {
-			if value == nil {
-				delete(auth.Metadata, "weight")
-				touchedRoots["weight"] = struct{}{}
-				changed = true
-				continue
-			}
-		}
-		if metadataPath == "headers" {
-			applyOAuthHeadersPatch(auth, value)
-		} else if errSet := setOAuthMetadataValue(auth.Metadata, metadataPath, value); errSet != nil {
-			return false, errSet
-		}
-		if root := rootOAuthField(metadataPath); root != "" {
-			touchedRoots[root] = struct{}{}
-		}
-		changed = true
-	}
-	if changed {
-		if errSync := syncOAuthMetadataFields(auth, touchedRoots); errSync != nil {
-			return false, errSync
-		}
-	}
-	return changed, nil
-}
-
-func decodeOAuthFieldPatchValues(fields map[string]json.RawMessage) (map[string]any, error) {
-	values := make(map[string]any, len(fields))
-	for key, rawValue := range fields {
-		value, errDecode := decodeOAuthFieldPatchValue(rawValue)
-		if errDecode != nil {
-			return nil, fmt.Errorf("invalid field %s", key)
-		}
-		values[key] = value
-	}
-	return values, nil
-}
-
-func decodeOAuthFieldPatchValue(raw json.RawMessage) (any, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var value any
-	if errDecode := decoder.Decode(&value); errDecode != nil {
-		return nil, errDecode
-	}
-	return value, nil
+	auth.ApplyCredentialFieldPatch(patch)
+	return true, nil
 }
 
 func removeOAuthFieldPatchIdentifierFields(fields map[string]json.RawMessage) {
@@ -821,348 +659,6 @@ func removeOAuthFieldPatchConcurrencyFields(fields map[string]json.RawMessage) {
 			delete(fields, key)
 		}
 	}
-}
-
-func canonicalOAuthMetadataKey(key string) string {
-	switch key {
-	case "api-key":
-		return "api_key"
-	case "base-url":
-		return "base_url"
-	case "disable-cooling":
-		return "disable_cooling"
-	case "excluded-models":
-		return "excluded_models"
-	case "fingerprint-profile":
-		return "fingerprint_profile"
-	case "model-aliases":
-		return "model_aliases"
-	case "proxy-url":
-		return "proxy_url"
-	case "request-retry":
-		return "request_retry"
-	case "request-scoped-errors":
-		return "request_scoped_errors"
-	case "tool-prefix-disabled":
-		return "tool_prefix_disabled"
-	case "using-api":
-		return "using_api"
-	default:
-		return key
-	}
-}
-
-func legacyOAuthMetadataKey(canonicalKey string) string {
-	switch canonicalKey {
-	case "api_key":
-		return "api-key"
-	case "base_url":
-		return "base-url"
-	case "disable_cooling":
-		return "disable-cooling"
-	case "excluded_models":
-		return "excluded-models"
-	case "fingerprint_profile":
-		return "fingerprint-profile"
-	case "model_aliases":
-		return "model-aliases"
-	case "proxy_url":
-		return "proxy-url"
-	case "request_retry":
-		return "request-retry"
-	case "request_scoped_errors":
-		return "request-scoped-errors"
-	case "tool_prefix_disabled":
-		return "tool-prefix-disabled"
-	case "using_api":
-		return "using-api"
-	default:
-		return ""
-	}
-}
-
-func rootOAuthField(path string) string {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return ""
-	}
-	if idx := strings.Index(path, "."); idx >= 0 {
-		return strings.TrimSpace(path[:idx])
-	}
-	return path
-}
-
-func setOAuthMetadataValue(metadata map[string]any, path string, value any) error {
-	if metadata == nil {
-		return fmt.Errorf("metadata is nil")
-	}
-	parts := strings.Split(path, ".")
-	current := metadata
-	for i, rawPart := range parts {
-		part := strings.TrimSpace(rawPart)
-		if part == "" {
-			return fmt.Errorf("invalid field path: %s", path)
-		}
-		if i == len(parts)-1 {
-			current[part] = value
-			return nil
-		}
-		next, ok := current[part].(map[string]any)
-		if !ok {
-			next = make(map[string]any)
-			current[part] = next
-		}
-		current = next
-	}
-	return nil
-}
-
-func applyOAuthHeadersPatch(auth *coreauth.Auth, value any) {
-	if auth == nil {
-		return
-	}
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	headers, ok := oauthHeadersStringMap(value)
-	if !ok {
-		auth.Metadata["headers"] = value
-		return
-	}
-	currentHeaders := coreauth.ExtractCustomHeadersFromMetadata(auth.Metadata)
-	nextHeaders := make(map[string]string, len(currentHeaders))
-	for name, value := range currentHeaders {
-		nextHeaders[name] = value
-	}
-	for key, value := range headers {
-		name := strings.TrimSpace(key)
-		if name == "" {
-			continue
-		}
-		headerValue := strings.TrimSpace(value)
-		if headerValue == "" {
-			delete(nextHeaders, name)
-			continue
-		}
-		nextHeaders[name] = headerValue
-	}
-	if len(nextHeaders) == 0 {
-		delete(auth.Metadata, "headers")
-		return
-	}
-	metadataHeaders := make(map[string]any, len(nextHeaders))
-	for name, value := range nextHeaders {
-		metadataHeaders[name] = value
-	}
-	auth.Metadata["headers"] = metadataHeaders
-}
-
-func oauthHeadersStringMap(value any) (map[string]string, bool) {
-	switch typed := value.(type) {
-	case map[string]string:
-		return typed, true
-	case map[string]any:
-		headers := make(map[string]string, len(typed))
-		for name, rawValue := range typed {
-			headerValue, ok := rawValue.(string)
-			if !ok {
-				return nil, false
-			}
-			headers[name] = headerValue
-		}
-		return headers, true
-	default:
-		return nil, false
-	}
-}
-
-func syncOAuthMetadataFields(auth *coreauth.Auth, touchedRoots map[string]struct{}) error {
-	if auth == nil || len(touchedRoots) == 0 {
-		return nil
-	}
-	if _, ok := touchedRoots["prefix"]; ok {
-		auth.Prefix = stringFromAny(auth.Metadata["prefix"])
-	}
-	if _, ok := touchedRoots["proxy_url"]; ok {
-		auth.ProxyURL = stringFromAny(auth.Metadata["proxy_url"])
-	}
-	if _, ok := touchedRoots["headers"]; ok {
-		syncOAuthHeaderAttributes(auth)
-	}
-	if _, ok := touchedRoots["priority"]; ok {
-		syncOAuthPriorityAttribute(auth)
-	}
-	if _, ok := touchedRoots["weight"]; ok {
-		syncOAuthWeightAttribute(auth)
-	}
-	if _, ok := touchedRoots["note"]; ok {
-		syncOAuthNoteAttribute(auth)
-	}
-	if _, ok := touchedRoots["websockets"]; ok {
-		syncOAuthWebsocketsAttribute(auth)
-	}
-	if _, ok := touchedRoots["using_api"]; ok {
-		syncOAuthUsingAPIAttribute(auth)
-	}
-	if _, ok := touchedRoots["disabled"]; ok {
-		syncOAuthDisabledState(auth)
-	}
-	if _, ok := touchedRoots["excluded_models"]; ok {
-		if errSync := synthesizer.SyncOAuthExcludedModelsAttributes(auth); errSync != nil {
-			return errSync
-		}
-	}
-	return nil
-}
-
-func syncOAuthHeaderAttributes(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	for key := range auth.Attributes {
-		if strings.HasPrefix(key, "header:") {
-			delete(auth.Attributes, key)
-		}
-	}
-	for name, value := range coreauth.ExtractCustomHeadersFromMetadata(auth.Metadata) {
-		auth.Attributes["header:"+name] = value
-	}
-}
-
-func syncOAuthPriorityAttribute(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	priority, ok := oauthIntValue(auth.Metadata["priority"])
-	if !ok || priority == 0 {
-		delete(auth.Attributes, "priority")
-		return
-	}
-	auth.Attributes["priority"] = strconv.Itoa(priority)
-}
-
-func syncOAuthWeightAttribute(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	weight, ok := oauthIntValue(auth.Metadata["weight"])
-	if !ok || weight < 0 {
-		delete(auth.Attributes, "weight")
-		return
-	}
-	auth.Attributes["weight"] = strconv.Itoa(weight)
-}
-
-func oauthIntValue(value any) (int, bool) {
-	switch typed := value.(type) {
-	case int:
-		return typed, true
-	case int64:
-		return int(typed), true
-	case float64:
-		return int(typed), true
-	case json.Number:
-		if i, errInt := typed.Int64(); errInt == nil {
-			return int(i), true
-		}
-	case string:
-		if i, errAtoi := strconv.Atoi(strings.TrimSpace(typed)); errAtoi == nil {
-			return i, true
-		}
-	}
-	return 0, false
-}
-
-func syncOAuthNoteAttribute(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	note, ok := auth.Metadata["note"].(string)
-	if !ok {
-		delete(auth.Attributes, "note")
-		return
-	}
-	note = strings.TrimSpace(note)
-	if note == "" {
-		delete(auth.Attributes, "note")
-		return
-	}
-	auth.Attributes["note"] = note
-}
-
-func syncOAuthWebsocketsAttribute(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	websockets, ok := oauthBoolValue(auth.Metadata["websockets"])
-	if !ok {
-		delete(auth.Attributes, "websockets")
-		return
-	}
-	auth.Attributes["websockets"] = strconv.FormatBool(websockets)
-}
-
-func syncOAuthUsingAPIAttribute(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	usingAPI, ok := oauthBoolValue(auth.Metadata["using_api"])
-	if !ok {
-		delete(auth.Attributes, "using_api")
-		return
-	}
-	auth.Attributes["using_api"] = strconv.FormatBool(usingAPI)
-}
-
-func oauthBoolValue(value any) (bool, bool) {
-	switch typed := value.(type) {
-	case bool:
-		return typed, true
-	case string:
-		parsed, errParse := strconv.ParseBool(strings.TrimSpace(typed))
-		if errParse == nil {
-			return parsed, true
-		}
-	}
-	return false, false
-}
-
-func syncOAuthDisabledState(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	disabled, ok := oauthBoolValue(auth.Metadata["disabled"])
-	if !ok {
-		return
-	}
-	auth.Disabled = disabled
-	if disabled {
-		auth.Status = coreauth.StatusDisabled
-		if strings.TrimSpace(auth.StatusMessage) == "" {
-			auth.StatusMessage = "disabled via management API"
-		}
-		return
-	}
-	auth.Status = coreauth.StatusActive
-	auth.StatusMessage = ""
 }
 
 // multipartHeaders handles a multipart headers.
@@ -1198,47 +694,6 @@ func stringFromAny(value any) string {
 	}
 }
 
-// priorityFromAuth derives priority from auth.
-func priorityFromAuth(auth *coreauth.Auth) *int {
-	if auth == nil {
-		return nil
-	}
-	if auth.Attributes != nil {
-		if priorityRaw := strings.TrimSpace(auth.Attributes["priority"]); priorityRaw != "" {
-			if priority, errAtoi := strconv.Atoi(priorityRaw); errAtoi == nil {
-				return &priority
-			}
-		}
-	}
-	if auth.Metadata != nil {
-		if priorityRaw, ok := auth.Metadata["priority"].(float64); ok {
-			priority := int(priorityRaw)
-			return &priority
-		}
-	}
-	return nil
-}
-
-// weightFromAuth derives an explicit non-negative routing weight from auth.
-func weightFromAuth(auth *coreauth.Auth) *int {
-	if auth == nil {
-		return nil
-	}
-	if auth.Attributes != nil {
-		if weightRaw := strings.TrimSpace(auth.Attributes["weight"]); weightRaw != "" {
-			if weight, errAtoi := strconv.Atoi(weightRaw); errAtoi == nil && weight >= 0 {
-				return &weight
-			}
-		}
-	}
-	if auth.Metadata != nil {
-		if weight, ok := oauthIntValue(auth.Metadata["weight"]); ok && weight >= 0 {
-			return &weight
-		}
-	}
-	return nil
-}
-
 func prefixFromAuth(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
@@ -1264,85 +719,6 @@ func proxyURLFromAuth(auth *coreauth.Auth) string {
 			return proxyURL
 		}
 		return stringFromAny(auth.Metadata["proxy-url"])
-	}
-	return ""
-}
-
-func websocketsFromAuth(auth *coreauth.Auth) bool {
-	if auth == nil {
-		return false
-	}
-	if auth.Attributes != nil {
-		if websockets, ok := oauthBoolValue(auth.Attributes["websockets"]); ok {
-			return websockets
-		}
-	}
-	if auth.Metadata != nil {
-		if websockets, ok := oauthBoolValue(auth.Metadata["websockets"]); ok {
-			return websockets
-		}
-	}
-	return false
-}
-
-func hasUsingAPIInAuth(auth *coreauth.Auth) bool {
-	if auth == nil {
-		return false
-	}
-	if auth.Attributes != nil {
-		if _, ok := oauthBoolValue(auth.Attributes["using_api"]); ok {
-			return true
-		}
-		if _, ok := oauthBoolValue(auth.Attributes["using-api"]); ok {
-			return true
-		}
-	}
-	if auth.Metadata != nil {
-		if _, ok := oauthBoolValue(auth.Metadata["using_api"]); ok {
-			return true
-		}
-		if _, ok := oauthBoolValue(auth.Metadata["using-api"]); ok {
-			return true
-		}
-	}
-	return false
-}
-
-func usingAPIFromAuth(auth *coreauth.Auth) bool {
-	if auth == nil {
-		return false
-	}
-	if auth.Attributes != nil {
-		if usingAPI, ok := oauthBoolValue(auth.Attributes["using_api"]); ok {
-			return usingAPI
-		}
-		if usingAPI, ok := oauthBoolValue(auth.Attributes["using-api"]); ok {
-			return usingAPI
-		}
-	}
-	if auth.Metadata != nil {
-		if usingAPI, ok := oauthBoolValue(auth.Metadata["using_api"]); ok {
-			return usingAPI
-		}
-		if usingAPI, ok := oauthBoolValue(auth.Metadata["using-api"]); ok {
-			return usingAPI
-		}
-	}
-	return false
-}
-
-// noteFromAuth derives note from auth.
-func noteFromAuth(auth *coreauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Attributes != nil {
-		if note := strings.TrimSpace(auth.Attributes["note"]); note != "" {
-			return note
-		}
-	}
-	if auth.Metadata != nil {
-		return stringFromAny(auth.Metadata["note"])
 	}
 	return ""
 }

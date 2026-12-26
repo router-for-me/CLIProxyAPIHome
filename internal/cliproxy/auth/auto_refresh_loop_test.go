@@ -6,8 +6,126 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	internalconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
+	"gopkg.in/yaml.v3"
 )
+
+type refreshLeadCounter struct{ calls int }
+
+func (c *refreshLeadCounter) RefreshLead() *time.Duration {
+	c.calls++
+	return nil
+}
+
+func TestPreferredRefreshIntervalSkipsProviderLookup(t *testing.T) {
+	now := time.Now().UTC()
+	runtime := &refreshLeadCounter{}
+	a := &Auth{ID: t.Name(), Provider: "custom", LastRefreshedAt: now, Runtime: runtime,
+		Metadata: map[string]any{"email": "fixture@example.com", "refresh_interval_seconds": 900}}
+	manager := NewManager(nil, nil, nil)
+	due := now.Add(15 * time.Minute)
+	next, ok := manager.nextRefreshCheckAt(now, a, time.Minute)
+	if !ok || !next.Equal(due) || manager.ShouldRefreshCredential(a, now) || !manager.ShouldRefreshCredential(a, due) {
+		t.Fatalf("explicit interval was not applied: next=%v scheduled=%t", next, ok)
+	}
+	if runtime.calls != 0 {
+		t.Fatalf("provider lead consulted %d times", runtime.calls)
+	}
+}
+
+func TestLazyRefreshRetriesBlockedCredentialAfterBackoff(t *testing.T) {
+	now := time.Now().UTC()
+	failedAt := now.Add(-time.Hour)
+	a := newHomeTestAntigravityAuthForTOSSkip(t.Name(), failedAt)
+	var cfg internalconfig.Config
+	if errUnmarshal := yaml.Unmarshal([]byte("config-version: 8\noauth:\n  providers:\n    antigravity:\n      refresh-mode: lazy\n"), &cfg); errUnmarshal != nil {
+		t.Fatal(errUnmarshal)
+	}
+	manager := NewManager(nil, nil, nil)
+	t.Cleanup(manager.Shutdown)
+	manager.SetConfig(&cfg)
+	if _, scheduled := manager.nextRefreshCheckAt(now, a, time.Minute); scheduled {
+		t.Fatal("lazy mode scheduled routine refresh for an expired token")
+	}
+
+	ApplyRefreshFailureState(a, errors.New("temporary token endpoint outage"), failedAt)
+	due := a.NextRefreshAfter
+	if !RefreshBlocksDispatch(a) || !manager.ShouldRefreshCredential(a, now) {
+		t.Fatal("fixture must be refresh-blocked and due after backoff")
+	}
+	beforeDue := due.Add(-time.Nanosecond)
+	if next, scheduled := manager.nextRefreshCheckAt(beforeDue, a, time.Minute); !scheduled || !next.Equal(due) {
+		t.Fatalf("failed lazy refresh schedule = (%v, %t), want backoff deadline %v", next, scheduled, due)
+	}
+	if manager.ShouldRefreshCredential(a, beforeDue) {
+		t.Fatal("lazy recovery bypassed refresh backoff")
+	}
+	if next, scheduled := manager.nextRefreshCheckAt(due, a, time.Minute); !scheduled || !next.Equal(due) {
+		t.Fatalf("failed lazy refresh has no recovery at backoff expiry: (%v, %t)", next, scheduled)
+	}
+	if _, errRegister := manager.Register(WithSkipPersist(t.Context()), a); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	calls := 0
+	manager.SetAutoRefreshHandler(func(ctx context.Context, selected *Auth) error {
+		calls++
+		selected.Metadata["access_token"] = "refreshed-access-token"
+		selected.Metadata["expired"] = now.Add(time.Hour).Format(time.RFC3339Nano)
+		ApplyRefreshSuccessState(selected, now)
+		_, errUpdate := manager.Update(ctx, selected)
+		return errUpdate
+	})
+	loop := newAuthAutoRefreshLoop(manager, time.Minute, 1)
+	loop.rebuild(failedAt)
+	loop.handleDue(t.Context(), beforeDue)
+	if len(loop.jobs) != 0 {
+		t.Fatal("refresh was enqueued before backoff expiry")
+	}
+	loop.handleDue(t.Context(), due)
+	select {
+	case authID := <-loop.jobs:
+		resolved := manager.refreshAuth(t.Context(), authID)
+		loop.rescheduleAfterRefresh(now, authID, resolved)
+	default:
+		t.Fatal("refresh was not enqueued after backoff expiry")
+	}
+	if calls != 1 {
+		t.Fatalf("recovery refresh calls = %d, want 1", calls)
+	}
+	recovered, ok := manager.GetByID(a.ID)
+	if !ok || RefreshBlocksDispatch(recovered) || recovered.LastRefreshError != nil {
+		t.Fatal("successful retry did not clear the refresh block")
+	}
+	if _, scheduled := manager.nextRefreshCheckAt(now, recovered, time.Minute); scheduled || len(loop.index) != 0 {
+		t.Fatal("successful recovery enabled routine proactive refresh in lazy mode")
+	}
+}
+
+func TestAntigravityRefreshModeAndLeadFromSDK(t *testing.T) {
+	expiry := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	now := expiry.Add(-15 * time.Minute)
+	a := newHomeTestAntigravityAuthForTOSSkip("refresh-policy", now)
+	a.Metadata["expired"] = expiry.Format(time.RFC3339)
+	manager := NewManager(nil, nil, nil)
+	for _, mode := range []string{"lazy", "proactive"} {
+		t.Run(mode, func(t *testing.T) {
+			var cfg internalconfig.Config
+			if err := yaml.Unmarshal([]byte("config-version: 8\noauth:\n  providers:\n    antigravity:\n      refresh-mode: "+mode+"\n      refresh-lead: 7m\n"), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			manager.SetConfig(&cfg)
+			due := expiry.Add(-7 * time.Minute)
+			next, scheduled := manager.nextRefreshCheckAt(now, a, time.Minute)
+			if mode == "lazy" && scheduled || mode == "proactive" && (!scheduled || !next.Equal(due)) {
+				t.Fatalf("background check for %s: %v, scheduled %t", mode, next, scheduled)
+			}
+			if manager.ShouldRefreshCredential(a, due.Add(-time.Second)) || !manager.ShouldRefreshCredential(a, due) {
+				t.Fatalf("on-demand refresh did not switch at %v", due)
+			}
+		})
+	}
+}
 
 type autoRefreshTestResolver struct {
 	auth  *Auth
@@ -82,7 +200,6 @@ func TestNextRefreshCheckAtUsesProviderExpiryLead(t *testing.T) {
 		want     time.Time
 		wantDue  bool
 	}{
-		{name: "Codex", provider: "codex", lead: 5 * 24 * time.Hour, expiry: now.Add(10 * 24 * time.Hour), want: now.Add(5 * 24 * time.Hour)},
 		{name: "Claude", provider: "claude", lead: 4 * time.Hour, expiry: now.Add(10 * 24 * time.Hour), want: now.Add(10*24*time.Hour - 4*time.Hour)},
 		{name: "Antigravity", provider: "antigravity", lead: 30 * time.Minute, expiry: now.Add(10 * 24 * time.Hour), want: now.Add(10*24*time.Hour - 30*time.Minute)},
 		{name: "Kimi", provider: "kimi", lead: 5 * time.Minute, expiry: now.Add(10 * 24 * time.Hour), want: now.Add(10*24*time.Hour - 5*time.Minute)},
@@ -109,7 +226,7 @@ func TestNextRefreshCheckAtUsesProviderExpiryLead(t *testing.T) {
 			if gotDue := manager.ShouldRefreshCredential(auth, now); gotDue != test.wantDue {
 				t.Fatalf("ShouldRefreshCredential() = %t, want %t", gotDue, test.wantDue)
 			}
-			if gotLead := ProviderRefreshLead(test.provider, nil); gotLead == nil || *gotLead != test.lead {
+			if gotLead := sdk.ProviderRefreshLead(test.provider, nil); gotLead == nil || *gotLead != test.lead {
 				t.Fatalf("ProviderRefreshLead() = %v, want %v", gotLead, test.lead)
 			}
 		})
@@ -133,7 +250,7 @@ func TestNextRefreshCheckAtUsesRelativeAntigravityExpiry(t *testing.T) {
 	}
 
 	next, ok := nextRefreshCheckAt(now, auth, 15*time.Minute)
-	want := issuedAt.Add(time.Hour - antigravityRefreshLead)
+	want := issuedAt.Add(time.Hour - *sdk.ProviderRefreshLead("antigravity", nil))
 	if !ok || !next.Equal(want) {
 		t.Fatalf("nextRefreshCheckAt() = (%v, %t), want %v, true", next, ok, want)
 	}
@@ -296,7 +413,7 @@ func TestAutoRefreshReschedulesResolvedFullAuth(t *testing.T) {
 	if providerCalls != 0 {
 		t.Fatalf("provider refresh calls = %d, want 0", providerCalls)
 	}
-	want := expiry.Add(-codexRefreshLead)
+	want := expiry.Add(-*sdk.ProviderRefreshLead("codex", nil))
 	item := loop.index[minimal.ID]
 	if item == nil || !item.next.Equal(want) {
 		t.Fatalf("scheduled refresh = %#v, want %v", item, want)
@@ -331,7 +448,7 @@ func TestAutoRefreshRefreshesTrulyDueFullAuthOnce(t *testing.T) {
 	full.Metadata = map[string]any{
 		"access_token":  "test-access",
 		"refresh_token": "test-refresh",
-		"expires_at":    start.Add(antigravityRefreshLead).Format(time.RFC3339Nano),
+		"expires_at":    start.Add(*sdk.ProviderRefreshLead("antigravity", nil)).Format(time.RFC3339Nano),
 	}
 
 	manager := NewManager(nil, nil, nil)
@@ -360,7 +477,7 @@ func TestAutoRefreshRefreshesTrulyDueFullAuthOnce(t *testing.T) {
 	if providerCalls != 1 {
 		t.Fatalf("provider refresh calls = %d, want 1", providerCalls)
 	}
-	want := refreshedExpiry.Add(-antigravityRefreshLead)
+	want := refreshedExpiry.Add(-*sdk.ProviderRefreshLead("antigravity", nil))
 	item := loop.index[minimal.ID]
 	if item == nil || !item.next.Equal(want) {
 		t.Fatalf("scheduled refresh = %#v, want %v", item, want)
@@ -553,5 +670,18 @@ func TestManagerStartAutoRefreshUsesConfiguredWorkerCount(t *testing.T) {
 	manager.mu.RUnlock()
 	if defaultLoop == nil || defaultLoop.concurrency != refreshMaxConcurrency {
 		t.Fatalf("default refreshLoop concurrency = %+v, want %d", defaultLoop, refreshMaxConcurrency)
+	}
+}
+
+func TestCodexRefreshMatchesStandaloneSDK(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	expiry := now.Add(10 * 24 * time.Hour)
+	a := &Auth{Provider: "codex", Metadata: map[string]any{"access_token": "access", "refresh_token": "refresh", "expired": expiry.Format(time.RFC3339)}}
+	m := NewManager(nil, nil, nil)
+	t.Cleanup(m.Shutdown)
+	want := (sdk.RefreshPolicy{}).CredentialCheck(a.policyCredential(), now, time.Minute, true, sdk.RefreshCapabilities{})
+	next, scheduled := m.nextRefreshCheckAt(now, a, time.Minute)
+	if !scheduled || !next.Equal(want.Next) || m.ShouldRefreshCredential(a, next.Add(-time.Nanosecond)) || !m.ShouldRefreshCredential(a, next) {
+		t.Fatalf("Home refresh boundary %v, SDK boundary %v", next, want.Next)
 	}
 }

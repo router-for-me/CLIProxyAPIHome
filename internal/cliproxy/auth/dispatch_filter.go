@@ -3,6 +3,7 @@ package auth
 import (
 	"strings"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/concurrency"
 )
 
@@ -268,14 +269,8 @@ func schedulerPredicate(tried map[string]struct{}, allowed map[string]struct{}, 
 		if entry == nil || entry.auth == nil {
 			return false
 		}
-		if retryRound > 0 {
-			limit := defaultRequestRetry
-			if entry.hasRequestRetryOverride {
-				limit = entry.requestRetryOverride
-			}
-			if limit < retryRound {
-				return false
-			}
+		if !sdk.RequestRetryRoundAllowed(entry, retryRound, defaultRequestRetry) {
+			return false
 		}
 		if len(tried) > 0 {
 			if _, ok := tried[entry.auth.ID]; ok {

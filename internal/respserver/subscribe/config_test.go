@@ -108,6 +108,8 @@ func TestConfigSubscribeMembershipProtocolArguments(t *testing.T) {
 		{name: "legacy normal", args: []string{"SUBSCRIBE", "config", "7"}, wantProtocol: 1, wantRevision: 7},
 		{name: "secure normal", args: []string{"SUBSCRIBE", "config", "7", instanceID}, wantProtocol: 1, wantRevision: 7, wantInstance: instanceID},
 		{name: "secure takeover", args: []string{"SUBSCRIBE", "config", "7", "takeover", instanceID}, wantProtocol: 1, wantRevision: 7, wantTakeover: true, wantInstance: instanceID},
+		{name: "heartbeat takeover", args: []string{"SUBSCRIBE", "config", "7", "takeover", instanceID, ClientHeartbeatV1}, wantProtocol: 1, wantRevision: 7, wantTakeover: true, wantInstance: instanceID},
+		{name: "heartbeat missing takeover instance", args: []string{"SUBSCRIBE", "config", "7", "takeover", ClientHeartbeatV1}, wantError: "ERR invalid membership instance ID"},
 		{name: "invalid revision", args: []string{"SUBSCRIBE", "config", "0"}, wantError: "ERR invalid lifecycle configuration revision"},
 		{name: "empty instance", args: []string{"SUBSCRIBE", "config", "7", ""}, wantError: "ERR invalid membership instance ID"},
 		{name: "invalid instance", args: []string{"SUBSCRIBE", "config", "7", "not-a-uuid"}, wantError: "ERR invalid membership instance ID"},
