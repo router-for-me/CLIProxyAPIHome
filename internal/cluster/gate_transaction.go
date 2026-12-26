@@ -27,6 +27,7 @@ type gateTransactionTrace struct {
 	connectionSource  string
 	lockedAt          time.Time
 	gateWait          time.Duration
+	gateWorkCancel    context.CancelFunc
 	rebalanceLockedAt time.Time
 	rebalanceWait     time.Duration
 	sqlCount          int
@@ -35,18 +36,24 @@ type gateTransactionTrace struct {
 	homeLock          transactionLockTiming
 	heartbeatSQL      time.Duration
 	heartbeatDB       time.Duration
+	batchDuration     time.Duration
 	commitDuration    time.Duration
 	rollbackDuration  time.Duration
+	rollbackRequested bool
 }
 
 type transactionLockTiming struct {
 	wait       time.Duration
+	serverHeld time.Duration
 	acquiredAt time.Time
 }
 
 func (l transactionLockTiming) held(end time.Time) time.Duration {
 	if l.wait == stageUnavailable {
 		return stageUnavailable
+	}
+	if l.serverHeld != 0 {
+		return l.serverHeld
 	}
 	return lockHeldDuration(l.acquiredAt, end)
 }
@@ -93,6 +100,8 @@ func observeClusterTransaction(ctx context.Context, db *gorm.DB, operation strin
 	return err
 }
 
+var errMasterGateWorkTimeout = fmt.Errorf("master gate work budget exhausted: %w", context.DeadlineExceeded)
+
 // Bound acquisition, execution and completion, including transactions on external
 // pools that do not install the server-side limits as part of BEGIN.
 func (t *gateTransactionTrace) transaction(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {
@@ -116,7 +125,22 @@ func (t *gateTransactionTrace) transaction(ctx context.Context, db *gorm.DB, fn 
 		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
 			return errConfigure
 		}
-		return fn(tx)
+		// Keep the original transaction context for completion. Only statements
+		// after lockMasterGate use the shorter cumulative work deadline.
+		beforeGate := tx.Statement.Context
+		defer func() {
+			if t.gateWorkCancel != nil {
+				t.gateWorkCancel()
+				t.gateWorkCancel = nil
+				tx.Statement.Context = beforeGate
+			}
+		}()
+		errBody := fn(tx)
+		// Check elapsed time too: a delayed timer must not authorize COMMIT.
+		if t.gateWorkCancel != nil && time.Since(t.lockedAt) >= masterGateWorkBudget {
+			return errors.Join(errBody, errMasterGateWorkTimeout)
+		}
+		return errBody
 	})
 	if errTransaction != nil && ctx.Err() != nil {
 		return errors.Join(errTransaction, ctx.Err())
@@ -140,10 +164,9 @@ func (t *gateTransactionTrace) observeTransaction(ctx context.Context, db *gorm.
 	if _, nested := db.Statement.ConnPool.(gorm.TxCommitter); !nested {
 		body := fn
 		var completedAt time.Time
-		var rollback bool
 		fn = func(tx *gorm.DB) error {
 			err := body(tx)
-			rollback = err != nil
+			t.rollbackRequested = err != nil
 			completedAt = t.nowFunc()
 			return err
 		}
@@ -152,7 +175,7 @@ func (t *gateTransactionTrace) observeTransaction(ctx context.Context, db *gorm.
 				return
 			}
 			elapsed := t.nowFunc().Sub(completedAt)
-			if rollback {
+			if t.rollbackRequested {
 				t.rollbackDuration = elapsed
 			} else {
 				t.commitDuration = elapsed
@@ -242,19 +265,19 @@ func (t *gateTransactionTrace) logResult(err error) {
 	stats, threshold := transactionDiagnostics(t.Interface)
 	timedOut := err != nil && IsLifecycleTimeout(err)
 	debug := stats != nil && log.IsLevelEnabled(log.DebugLevel)
-	reason := transactionWarningReason(err, timedOut, total >= threshold)
+	reason := transactionWarningReason(err, timedOut, total >= threshold, !t.lockedAt.IsZero())
 	if !debug && reason == "" {
 		return
 	}
 	sample := transactionSample{
 		elapsed: total, failed: err != nil, timedOut: timedOut,
-		sqlCount: t.sqlCount, planCount: t.planCount, source: t.connectionSource,
+		sqlCount: t.sqlCount, planCount: t.planCount, source: t.connectionSource, implicitBatch: t.batchDuration != 0,
 		stages: [len(transactionStages)]time.Duration{
 			t.connectionAcquire, t.beginDuration, t.gateWait, lockHeldDuration(t.lockedAt, finishedAt),
 			t.rebalanceWait, lockHeldDuration(t.rebalanceLockedAt, finishedAt),
 			t.membershipLock.wait, t.membershipLock.held(finishedAt),
 			t.homeLock.wait, t.homeLock.held(finishedAt),
-			t.heartbeatSQL, t.heartbeatDB, t.commitDuration, t.rollbackDuration,
+			t.heartbeatSQL, t.heartbeatDB, t.batchDuration, t.commitDuration, t.rollbackDuration,
 		},
 	}
 	if debug {
@@ -271,7 +294,12 @@ func (t *gateTransactionTrace) logResult(err error) {
 		fmt.Fprintf(&fields, " reason=%s", reason)
 	}
 	fmt.Fprintf(&fields, " total_ms=%.3f sql_count=%d plan_count=%d connection_source=%s", milliseconds(total), t.sqlCount, t.planCount, t.connectionSource)
-	if t.heartbeatSQL > 0 {
+	if sample.implicitBatch {
+		fmt.Fprintf(&fields, " transaction_mode=implicit_batch batch_sql_count=%d", t.sqlCount)
+		if t.operation == "home_heartbeat" {
+			fields.WriteString(batchHeartbeatTimingSources)
+		}
+	} else if t.heartbeatSQL > 0 {
 		fields.WriteString(heartbeatTimingSources)
 	}
 	for i, duration := range sample.stages {
@@ -279,7 +307,7 @@ func (t *gateTransactionTrace) logResult(err error) {
 			fmt.Fprintf(&fields, " %s_ms=unavailable", transactionStages[i])
 			continue
 		}
-		if t.heartbeatSQL == 0 && strings.HasPrefix(transactionStages[i], "heartbeat_") {
+		if duration == 0 && (transactionStages[i] == "batch" || strings.HasPrefix(transactionStages[i], "heartbeat_")) {
 			continue
 		}
 		fmt.Fprintf(&fields, " %s_ms=%.3f", transactionStages[i], milliseconds(duration))

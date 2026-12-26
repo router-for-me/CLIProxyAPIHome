@@ -82,7 +82,7 @@ func TestTransactionStatsOptionalDetails(t *testing.T) {
 		t.Fatalf("expected a single detail for every transaction: %s", output.String())
 	}
 	for _, stage := range transactionStages {
-		if strings.HasPrefix(stage, "heartbeat_") {
+		if stage == "batch" || strings.HasPrefix(stage, "heartbeat_") {
 			continue
 		}
 		if strings.Count(output.String(), " "+stage+"_ms=") != 3 {
@@ -118,6 +118,42 @@ func TestTransactionStatsCombinedHeartbeat(t *testing.T) {
 	trace.logResult(context.DeadlineExceeded)
 	stats.flush()
 	for _, field := range []string{"lock_wait_source=postgres", "lock_held_source=postgres_plus_completion", "membership_lock_wait_ms=2.000", "home_lock_wait_ms=3.000", "heartbeat_sql_ms=100.000 heartbeat_db_ms=6.000", "heartbeat_db_ms=unavailable", "membership_lock_wait_ms=unavailable", "membership_lock_held_ms=unavailable", "home_lock_wait_ms=unavailable", "home_lock_held_ms=unavailable", "membership_lock_wait_unavailable=1 membership_lock_wait_count=1 membership_lock_wait_avg_ms=2.000", "heartbeat_sql_avg_ms=100.000", "heartbeat_db_unavailable=1"} {
+		if !strings.Contains(output.String(), field) {
+			t.Fatalf("missing %q: %s", field, output.String())
+		}
+	}
+}
+
+func TestTransactionStatsHomeWriteBatch(t *testing.T) {
+	var output bytes.Buffer
+	logger := log.StandardLogger()
+	oldOutput, oldLevel := logger.Out, logger.GetLevel()
+	logger.SetOutput(&output)
+	logger.SetLevel(log.DebugLevel)
+	t.Cleanup(func() { logger.SetOutput(oldOutput); logger.SetLevel(oldLevel) })
+
+	trace := gateTransactionTrace{
+		Interface: databaseGORMConfig(time.Second).Logger, operation: "home_heartbeat", connectionSource: "pool",
+		startedAt: time.Now(), sqlCount: 1, batchDuration: 31567 * time.Microsecond,
+		beginDuration: stageUnavailable, commitDuration: stageUnavailable, rollbackDuration: stageUnavailable,
+	}
+	stats, _ := transactionDiagnostics(trace.Interface)
+	stats.applyDetails(&transactionDetailsState{eventID: 1, deadline: time.Now().Add(time.Minute)})
+	if err := trace.homeHeartbeatVerdict([][][]byte{{[]byte("active"), []byte("t"), []byte("131"), []byte("403")}}); err != nil {
+		t.Fatal(err)
+	}
+	trace.logResult(nil)
+	trace.homeLock.wait, trace.heartbeatDB = stageUnavailable, stageUnavailable
+	trace.logResult(context.DeadlineExceeded)
+	stats.flush()
+	for _, field := range []string{
+		"transaction_mode=implicit_batch batch_sql_count=1", batchHeartbeatTimingSources, "batch_ms=31.567",
+		"home_lock_wait_ms=0.131", "home_lock_held_ms=0.403", "heartbeat_db_ms=0.534",
+		"begin_ms=unavailable", "commit_ms=unavailable", "rollback_ms=unavailable",
+		"home_lock_held_ms=unavailable", "heartbeat_db_ms=unavailable", "implicit_batch_count=2 batch_sql_count=2",
+		"begin_unavailable=2", "commit_unavailable=2", "rollback_unavailable=2", "batch_avg_ms=31.567",
+		"home_lock_held_unavailable=1 home_lock_held_count=1 home_lock_held_avg_ms=0.403",
+	} {
 		if !strings.Contains(output.String(), field) {
 			t.Fatalf("missing %q: %s", field, output.String())
 		}

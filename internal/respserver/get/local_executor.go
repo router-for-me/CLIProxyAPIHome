@@ -3,6 +3,7 @@ package get
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 
@@ -49,8 +50,12 @@ func handleLocalExecutorDispatch(ctx context.Context, env dispatch.Env, policy *
 	if !active {
 		return dispatch.BulkString([]byte(buildErrorJSON("local_executor_unavailable: CPA identity is unavailable")))
 	}
-	allowed, errAdmit := env.Runtime.AdmitLocalExecutor(ctx, caller.Principal, model)
+	allowed, errAdmit := env.Runtime.AdmitLocalExecutor(ctx, caller.Principal, model, route)
 	if errAdmit != nil {
+		var authErr *coreauth.Error
+		if errors.As(errAdmit, &authErr) && authErr.Code == homeerrors.TypeModelNotFound {
+			return dispatch.BulkString([]byte(buildTypedErrorJSON(authErr.Code, authErr.Message, "", nil)))
+		}
 		errorType, _ := homeerrors.SplitRedisErrorMessage(errAdmit.Error())
 		if errorType == homeerrors.TypeUserCreditsInsufficient || errorType == homeerrors.TypeUserPeriodLimitExceeded {
 			return dispatch.BulkString([]byte(buildErrorJSON(errAdmit.Error())))

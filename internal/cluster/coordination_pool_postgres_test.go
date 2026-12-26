@@ -134,6 +134,31 @@ func TestCoordinationPoolKeepsHeartbeatsOffASaturatedMainPool(t *testing.T) {
 	}
 }
 
+// A failed renewal keeps leadership only if the follow-up lease check gets a connection.
+func TestCoordinationPoolConfirmsLeaseOffASaturatedMainPool(t *testing.T) {
+	mainDB, coordinator := newCoordinationPoolFixture(t, 2, 1)
+	if errHeartbeat := heartbeatOnce(t.Context(), coordinator); errHeartbeat != nil || !coordinator.IsMaster() {
+		t.Fatalf("initial election: master=%t err=%v", coordinator.IsMaster(), errHeartbeat)
+	}
+	if errRegister := coordinator.coordination.db.Callback().Update().After("gorm:update").Register("test:fail-renewal", func(tx *gorm.DB) {
+		if trace, ok := tx.Logger.(*gateTransactionTrace); ok && trace.operation == "election" {
+			tx.AddError(errMasterGateWorkTimeout)
+		}
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	release := holdMainPool(t, mainDB, 2)
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if errHeartbeat := heartbeatOnce(ctx, coordinator); errHeartbeat != nil {
+		t.Fatal(errHeartbeat)
+	}
+	if !coordinator.IsMaster() || coordinator.electionFailures != 1 {
+		t.Fatalf("lease was not confirmed through the coordination pool: master=%t failures=%d", coordinator.IsMaster(), coordinator.electionFailures)
+	}
+}
+
 func TestCoordinationPoolServesNodeLookupsOffASaturatedMainPool(t *testing.T) {
 	for _, coordinationConns := range []int{1, 0} {
 		mainDB, coordinator := newCoordinationPoolFixture(t, 2, coordinationConns)
