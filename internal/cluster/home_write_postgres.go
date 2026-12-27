@@ -103,6 +103,7 @@ func writeHomeNodePostgres(ctx context.Context, db *gorm.DB, pool *sql.DB, home 
 			return errors.New("unexpected Home write connector")
 		}
 		pg := client.Conn.Conn().PgConn()
+		trace.backendPID = pg.PID()
 		if pg.TxStatus() != 'I' {
 			return errors.New("Home write requires an idle connection")
 		}

@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	usage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
@@ -246,6 +249,8 @@ type UsageObservabilityAggregateItem struct {
 }
 
 type UsageObservabilityRecord struct {
+	usage.UpstreamTarget
+	AccountID          string
 	ID                 string
 	UsageID            uint
 	Timestamp          time.Time
@@ -3030,6 +3035,44 @@ func usageObservabilityRecordOrder(sortValue string) string {
 	}
 }
 
+// usageUpstreamTarget accepts only a canonical target that the CPA observer
+// could have emitted. Do not expose query strings, userinfo or secret paths.
+func usageUpstreamTarget(payload map[string]any) usage.UpstreamTarget {
+	origin, _ := payload["upstream_origin"].(string)
+	endpoint, _ := payload["upstream_endpoint"].(string)
+	transport, _ := payload["upstream_transport"].(string)
+	if origin == "" || endpoint == "" {
+		return usage.UpstreamTarget{}
+	}
+	method, path, _ := strings.Cut(endpoint, " ")
+	if transport == "websocket" {
+		path = endpoint
+	}
+	if !strings.HasPrefix(path, "/") {
+		return usage.UpstreamTarget{}
+	}
+	var observer usage.UpstreamObserver
+	switch transport {
+	case "http":
+		target, errParse := url.Parse(origin + path)
+		if errParse != nil {
+			return usage.UpstreamTarget{}
+		}
+		observer.ObserveHTTP(&http.Request{Method: method, URL: target})
+	case "websocket":
+		observer.ObserveWebsocket(origin + path)
+	case "websocket_relay":
+		observer.ObserveRelay(method, origin+path)
+	default:
+		return usage.UpstreamTarget{}
+	}
+	target := observer.Snapshot()
+	if target.UpstreamOrigin != origin || target.UpstreamEndpoint != endpoint {
+		return usage.UpstreamTarget{}
+	}
+	return target
+}
+
 func usageObservabilityRecordFromRow(row *usageObservabilityRecordRow) UsageObservabilityRecord {
 	if row == nil {
 		return UsageObservabilityRecord{}
@@ -3049,6 +3092,8 @@ func usageObservabilityRecordFromRow(row *usageObservabilityRecordRow) UsageObse
 		SessionID:          strings.TrimSpace(row.SessionID),
 		ParentSessionID:    strings.TrimSpace(row.ParentSessionID),
 		RootSessionID:      strings.TrimSpace(row.RootSessionID),
+		UpstreamTarget:     usageUpstreamTarget(payload),
+		AccountID:          firstStringFromPayload(payload, "account_id"),
 		UpstreamRequestID:  SafeQuotaRequestID(firstNonEmptyUsageObservabilityString(row.UpstreamRequestID, firstStringFromPayload(payload, "upstream_request_id", "upstream.request_id", "response.request_id", "response.id"))),
 		EventType:          usageObservabilityEventType(row, payload),
 		Status:             usageObservabilityRecordStatus(row.Failed),

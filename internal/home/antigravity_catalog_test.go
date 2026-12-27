@@ -6,6 +6,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 )
 
 func TestAntigravityCatalogMergeKeepsAuthorizedDescriptors(t *testing.T) {
@@ -39,7 +40,7 @@ func TestAntigravityCatalogMergeKeepsAuthorizedDescriptors(t *testing.T) {
 	if hints.AICodeExperiences["gemini-disabled"] != "" || hints.DeprecatedModelReroutes["gemini-legacy"] != "" || hints.DeprecatedModelReroutes["gemini-older"] != "" {
 		t.Error("a denied model was retained by an indirect mapping")
 	}
-	models := hints.publicCatalogModels(false)
+	models, _ := hints.buildCatalog(nil, publication.AntigravityOptions{})
 	if len(models) != 2 || models[0].ID != "gemini-3-flash" || models[1].ID != "gemini-fixture" {
 		t.Fatalf("unexpected public catalog: %+v", models)
 	}

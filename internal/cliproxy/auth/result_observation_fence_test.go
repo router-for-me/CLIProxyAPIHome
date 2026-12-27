@@ -9,6 +9,20 @@ import (
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
+func TestQuotaResetFenceSurvivesConsumedResetMarker(t *testing.T) {
+	reset := time.Unix(1000, 0).UTC()
+	manager := NewManager(nil, nil, nil)
+	auth := &Auth{ID: "reset", Provider: "gemini", ModelStates: map[string]*ModelState{"model": {QuotaResetFenceAt: reset}}}
+	result := Result{Success: true, StartedAt: reset.Add(-time.Second), ObservedAt: reset.Add(time.Second)}
+	if !manager.resultObservationStale(auth, result, "model") {
+		t.Fatal("accepted a pre-reset success after reset marker was consumed")
+	}
+	result.StartedAt = reset.Add(time.Millisecond)
+	if manager.resultObservationStale(auth, result, "model") {
+		t.Fatal("rejected a post-reset success")
+	}
+}
+
 func TestModelQuotaResetAcceptsDelayedIndependentFailure(t *testing.T) {
 	const model, sibling = "reset-model", "sibling"
 	for _, tc := range []struct {

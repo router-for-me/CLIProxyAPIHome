@@ -136,7 +136,8 @@ func TestProjectionPreservesAntigravityCapabilityHintsAndRouteMetadata(t *testin
 		ProxyURL: "http://proxy.example.test:8080",
 		Status:   coreauth.StatusActive,
 		Metadata: map[string]any{
-			"type":                         "antigravity",
+			"type":         "antigravity",
+			"oauth_client": "unified", "account_track": "business",
 			"access_token":                 "secret-access",
 			"refresh_token":                "secret-refresh",
 			"project_id":                   "proj-123",
@@ -160,7 +161,8 @@ func TestProjectionPreservesAntigravityCapabilityHintsAndRouteMetadata(t *testin
 	if minimal.ProxyURL != "http://proxy.example.test:8080" {
 		t.Fatalf("ProxyURL = %q, want http://proxy.example.test:8080", minimal.ProxyURL)
 	}
-	if minimal.Metadata["project_id"] != "proj-123" ||
+	if minimal.Metadata["oauth_client"] != "unified" || minimal.Metadata["account_track"] != "business" ||
+		minimal.Metadata["project_id"] != "proj-123" ||
 		minimal.Metadata["quota_project"] != "billing-123" ||
 		minimal.Metadata["base_url"] != "https://daily-cloudcode-pa.googleapis.com" ||
 		minimal.Metadata["user_agent"] != "antigravity/1.104.0 darwin/arm64" {

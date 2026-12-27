@@ -3294,6 +3294,12 @@ func TestRuntimeMintAntigravityAICodeToken(t *testing.T) {
 	var tokenMode atomic.Int32 // 0=ok, 1=invalid_scope, 2=transient_503
 	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tokenCalls.Add(1)
+		if r.PostFormValue("refresh_token") == "cluster-secret-ref" {
+			want := sdkgrant.AntigravityAICodeGrantFormForMetadata("cluster-secret-ref", map[string]any{"oauth_client": "unified"})
+			if r.PostFormValue("client_id") != want.Get("client_id") {
+				t.Error("wrong OAuth client on cluster AICode exchange")
+			}
+		}
 		switch tokenMode.Load() {
 		case 1:
 			w.WriteHeader(http.StatusBadRequest)
@@ -3330,6 +3336,7 @@ func TestRuntimeMintAntigravityAICodeToken(t *testing.T) {
 			Metadata: map[string]any{
 				"access_token":  "broad-tok",
 				"refresh_token": "cluster-secret-ref",
+				"oauth_client":  "unified",
 			},
 		}
 		projection, errSan := SanitizeAuthForDownstream(fullAuth, nil)
@@ -4995,17 +5002,17 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		rejectOtherCh := make(chan out, 1)
 
 		go func() {
-			tok, _, st, err := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", "", false, "")
+			tok, _, st, err := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", "", nil, false, "")
 			normalCh <- out{tok: tok, status: st, err: err}
 		}()
 		<-inFlight
 		<-joined // Leader registered on singleflight.
 		go func() {
-			tok, _, st, err := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", "", true, hashHex("tok-same"))
+			tok, _, st, err := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", "", nil, true, hashHex("tok-same"))
 			rejectSameCh <- out{tok: tok, status: st, err: err}
 		}()
 		go func() {
-			tok, _, st, err := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", "", true, hashHex("tok-different"))
+			tok, _, st, err := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", "", nil, true, hashHex("tok-different"))
 			rejectOtherCh <- out{tok: tok, status: st, err: err}
 		}()
 		// Deterministically wait for BOTH concurrent waiters to join the same singleflight
@@ -5036,7 +5043,7 @@ func TestAntigravityReviewFindingsHomeRegressions(t *testing.T) {
 		// Subsequent independent request MUST re-mint from /token rather than reusing evicted tok-same.
 		antigravityAICodeTokenWaiterJoinedHook.Store(nil)
 		nextToken.Store("tok-fresh-2")
-		tokFresh, _, stFresh, errFresh := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", "", false, "")
+		tokFresh, _, stFresh, errFresh := ensureAntigravityAICodeAccessTokenWithForceRefresh(t.Context(), credKey, "ref-waiters", "", "", nil, false, "")
 		if errFresh != nil || stFresh != antigravityAICodeHTTPStatusSuccess || tokFresh != "tok-fresh-2" {
 			t.Fatalf("subsequent independent request = (%q, %v, %v), want tok-fresh-2", tokFresh, stFresh, errFresh)
 		}

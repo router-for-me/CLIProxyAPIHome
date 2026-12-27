@@ -388,6 +388,7 @@ func TestAutoRefreshReschedulesResolvedFullAuth(t *testing.T) {
 		"refresh_token": "test-refresh",
 		"expires_at":    expiry.Format(time.RFC3339Nano),
 	}
+	minimal.Metadata = full.SchedulingMetadata()
 
 	manager := NewManager(nil, nil, nil)
 	if _, errRegister := manager.Register(context.Background(), minimal); errRegister != nil {
@@ -500,6 +501,7 @@ func TestResolvedRefreshScheduleRejectsStaleStateVersion(t *testing.T) {
 		Status:           StatusActive,
 		NextRefreshAfter: currentNext,
 		Attributes:       map[string]string{"auth_kind": "oauth"},
+		Metadata:         (&Auth{Provider: "codex", Metadata: map[string]any{"refresh_token": "current-refresh"}}).SchedulingMetadata(),
 	}
 	resolved := current.Clone()
 	resolved.StateVersion = 1
@@ -578,6 +580,7 @@ func TestDirtyRescheduleSupersedesOlderResolvedStateVersion(t *testing.T) {
 		"refresh_token": "resolved-refresh",
 		"expires_at":    now.Add(30 * 24 * time.Hour).Format(time.RFC3339Nano),
 	}
+	current.Metadata = resolved.SchedulingMetadata()
 
 	manager := NewManager(nil, nil, nil)
 	if _, errRegister := manager.Register(context.Background(), current); errRegister != nil {
@@ -613,6 +616,7 @@ func TestAutoRefreshResolverErrorKeepsPendingBackoff(t *testing.T) {
 		Provider:     "codex",
 		Status:       StatusActive,
 		Attributes:   map[string]string{"auth_kind": "oauth"},
+		Metadata:     (&Auth{Provider: "codex", Metadata: map[string]any{"refresh_token": "test-refresh"}}).SchedulingMetadata(),
 	}
 	manager := NewManager(nil, nil, nil)
 	if _, errRegister := manager.Register(context.Background(), minimal); errRegister != nil {

@@ -4,11 +4,12 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 )
 
 func TestCodexKeySynthesisPreservesPerModelConfigurationUpdateCapability(t *testing.T) {
-	cfg := &config.Config{CodexKey: []config.CodexKey{{APIKey: "test-key", Models: []config.CodexModel{
+	cfg := &config.Config{CodexKey: []config.CodexKey{{APIKey: "test-key", AccountID: "team-alpha", Models: []config.CodexModel{
 		{Name: "model-on", SupportConfigurationUpdate: true},
 		{Name: "model-off"},
 	}}}}
@@ -18,6 +19,9 @@ func TestCodexKeySynthesisPreservesPerModelConfigurationUpdateCapability(t *test
 	}
 	if len(auths) != 1 {
 		t.Fatalf("auths = %d, want one", len(auths))
+	}
+	if got := auths[0].Attributes[sdk.AttributeConfiguredAccountID]; got != "team-alpha" {
+		t.Fatalf("configured account ID = %q", got)
 	}
 	models, ok := auths[0].Metadata[homeConfigModelsMetadataKey].([]map[string]any)
 	if !ok {

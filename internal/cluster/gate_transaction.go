@@ -25,6 +25,7 @@ type gateTransactionTrace struct {
 	connectionAcquire time.Duration
 	beginDuration     time.Duration
 	connectionSource  string
+	backendPID        uint32
 	lockedAt          time.Time
 	gateWait          time.Duration
 	gateWorkCancel    context.CancelFunc
@@ -214,6 +215,7 @@ func (t *gateTransactionTrace) observeTransaction(ctx context.Context, db *gorm.
 	recordStartup := func() {
 		if startup.observed {
 			t.connectionSource = "pool"
+			t.backendPID = startup.backendPID
 			t.beginDuration = startup.beginDuration
 			t.connectionAcquire = t.nowFunc().Sub(started) - startup.beginDuration
 		}
@@ -294,6 +296,9 @@ func (t *gateTransactionTrace) logResult(err error) {
 		fmt.Fprintf(&fields, " reason=%s", reason)
 	}
 	fmt.Fprintf(&fields, " total_ms=%.3f sql_count=%d plan_count=%d connection_source=%s", milliseconds(total), t.sqlCount, t.planCount, t.connectionSource)
+	if t.backendPID != 0 {
+		fmt.Fprintf(&fields, " pg_backend_pid=%d", t.backendPID)
+	}
 	if sample.implicitBatch {
 		fmt.Fprintf(&fields, " transaction_mode=implicit_batch batch_sql_count=%d", t.sqlCount)
 		if t.operation == "home_heartbeat" {

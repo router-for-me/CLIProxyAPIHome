@@ -284,7 +284,7 @@ func NewRuntime(cfg *config.Config) (*Runtime, error) {
 	coreManager.SetRoundTripperProvider(newDefaultRoundTripperProvider())
 	coreManager.SetConfig(cfg)
 	coreManager.SetOAuthModelAlias(cfg.OAuthModelAlias)
-	pluginHost := newPluginHostForRuntime(cfg)
+	pluginHost := newPluginHostForRuntime()
 
 	accessManager := access.NewManager()
 

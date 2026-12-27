@@ -20,6 +20,61 @@ func (l *lifecycleSQLCounter) Trace(ctx context.Context, begin time.Time, query 
 	l.Interface.Trace(ctx, begin, query, err)
 }
 
+func TestPostgresTakeoverCleansOnlyOldLifetime(t *testing.T) {
+	repo, ctx, lifetime := newPostgresLifecycleFixture(t)
+	cfg, errConfig := repo.LifecycleConfig(ctx)
+	if errConfig != nil {
+		t.Fatal(errConfig)
+	}
+	if errRecord := repo.RecordParticipation(ctx, lifetime); errRecord != nil {
+		t.Fatal(errRecord)
+	}
+	identity := InFlightIngestIdentity{
+		CertificateFingerprint: lifetime.Fingerprint, NodeID: "node-a", MembershipConnectedAt: lifetime.ConnectedAt,
+	}
+	for i, frame := range []InFlightSnapshotFrame{inFlightPart(1, 0, 1, nil, nil), inFlightPart(2, 0, 2, nil, nil)} {
+		if _, errIngest := repo.IngestInFlightFrame(ctx, identity, mustInFlightJSON(t, frame), DefaultInFlightLimits()); errIngest != nil {
+			t.Fatalf("frame %d: %v", i, errIngest)
+		}
+	}
+	if _, errCancel := repo.BeginFingerprintCancellationForLifetime(ctx, lifetime); errCancel != nil {
+		t.Fatal(errCancel)
+	}
+	other := CPANodeParticipationRecord{
+		CertificateFingerprint: lifetime.Fingerprint, MembershipConnectedAt: lifetime.ConnectedAt.Add(-time.Second),
+		HomeIP: lifetime.Home.IP, HomePort: lifetime.Home.Port, HomeStartedAt: lifetime.Home.StartedAt,
+	}
+	if errCreate := repo.db.Create(&other).Error; errCreate != nil {
+		t.Fatal(errCreate)
+	}
+	rows := []any{&CPANodeParticipationRecord{}, &CPANodeQuiescenceRecord{}, &CPAInFlightSnapshotPartRecord{}, &CPAInFlightSnapshotAttemptRecord{}, &CPAInFlightSnapshotRecord{}}
+	check := func(want int64) {
+		t.Helper()
+		for _, row := range rows {
+			var count int64
+			if errCount := repo.db.Model(row).Where("certificate_fingerprint = ? AND membership_connected_at = ?", lifetime.Fingerprint, lifetime.ConnectedAt).Count(&count).Error; errCount != nil || count != want {
+				t.Fatalf("%T: rows=%d, want %d: %v", row, count, want, errCount)
+			}
+		}
+	}
+	check(1)
+	counter := &lifecycleSQLCounter{Interface: repo.db.Logger}
+	repo.db = repo.db.Session(&gorm.Session{Logger: counter})
+	if _, errTakeover := repo.SubscribeMembership(ctx, SubscribeMembershipRequest{
+		Fingerprint: lifetime.Fingerprint, NodeID: "node-a", Home: lifetime.Home,
+		ProtocolVersion: 1, LifecycleConfigRevision: cfg.LifecycleConfigRevision, Takeover: true,
+	}); errTakeover != nil {
+		t.Fatal(errTakeover)
+	}
+	if count := counter.statements.Load(); count > 8 {
+		t.Fatalf("takeover SQL statements = %d, want at most 8", count)
+	}
+	check(0)
+	if errFirst := repo.db.First(&other).Error; errFirst != nil {
+		t.Fatalf("unrelated lifetime removed: %v", errFirst)
+	}
+}
+
 func TestLifecycleHotPathSQLBudgets(t *testing.T) {
 	repo, ctx, lifetime := newPostgresLifecycleFixture(t)
 	counter := &lifecycleSQLCounter{Interface: repo.db.Logger}

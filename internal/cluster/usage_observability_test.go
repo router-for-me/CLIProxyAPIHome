@@ -12,6 +12,22 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestUsageObservabilityUpstreamTarget(t *testing.T) {
+	for _, tc := range []struct{ name, payload, endpoint string }{
+		{"legacy", "{}", ""},
+		{"http", `{"upstream_transport":"http","upstream_endpoint":"POST /v1/responses","upstream_origin":"https://example.test"}`, "POST /v1/responses"},
+		{"socket", `{"upstream_transport":"websocket","upstream_endpoint":"/ws","upstream_origin":"wss://example.test"}`, "/ws"},
+		{"relay", `{"upstream_transport":"websocket_relay","upstream_endpoint":"POST /api","upstream_origin":"https://example.test"}`, "POST /api"},
+		{"query", `{"upstream_transport":"http","upstream_endpoint":"GET /api?token=private","upstream_origin":"https://example.test"}`, ""},
+		{"userinfo", `{"upstream_transport":"http","upstream_endpoint":"GET /","upstream_origin":"https://user@example.test"}`, ""},
+	} {
+		got := usageObservabilityRecordFromRow(&usageObservabilityRecordRow{PayloadJSON: JSONB(tc.payload)})
+		if got.UpstreamEndpoint != tc.endpoint || (got.UpstreamOrigin == "") != (tc.endpoint == "") {
+			t.Errorf("%s: unexpected upstream target", tc.name)
+		}
+	}
+}
+
 func TestUsageObservabilityAutoMigrateCreatesDashboardIndexes(t *testing.T) {
 	t.Parallel()
 

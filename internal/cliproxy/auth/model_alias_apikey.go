@@ -75,8 +75,16 @@ func migratePublishedModelState(auth *Auth, model string) bool {
 	if auth == nil {
 		return false
 	}
+	keys := credentialModelKeys(auth, model, "")
+	if legacy, current := auth.ModelStates[keys.Legacy], auth.ModelStates[keys.Canonical]; keys.Legacy != "" && legacy != nil && current != nil {
+		fence := legacy.QuotaResetFenceAt
+		if current.QuotaResetFenceAt.After(fence) {
+			fence = current.QuotaResetFenceAt
+		}
+		auth.ModelStates[keys.Current].QuotaResetFenceAt = fence
+	}
 	var changed bool
-	auth.CredentialCooldowns, changed = sdk.ConsolidateCredentialModelState(credentialModelKeys(auth, model, ""), auth.ModelStates, auth.CredentialCooldowns, modelQuotaResetAt)
+	auth.CredentialCooldowns, changed = sdk.ConsolidateCredentialModelState(keys, auth.ModelStates, auth.CredentialCooldowns, modelQuotaResetAt)
 	return changed
 }
 

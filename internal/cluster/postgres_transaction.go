@@ -14,6 +14,7 @@ type postgresTransactionBeginKey struct{}
 type postgresTransactionStartup struct {
 	nowFunc       func() time.Time
 	beginDuration time.Duration
+	backendPID    uint32
 	observed      bool
 }
 
@@ -30,10 +31,13 @@ func (postgresTransactionTracer) TraceConnectStart(ctx context.Context, _ pgx.Tr
 
 func (postgresTransactionTracer) TraceConnectEnd(context.Context, pgx.TraceConnectEndData) {}
 
-func (postgresTransactionTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+func (postgresTransactionTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	startup, ok := ctx.Value(postgresTransactionStartupKey{}).(*postgresTransactionStartup)
 	if !ok || (data.SQL != "begin" && !strings.HasPrefix(data.SQL, "begin ") && !strings.HasPrefix(data.SQL, "begin;")) {
 		return ctx
+	}
+	if conn != nil {
+		startup.backendPID = conn.PgConn().PID()
 	}
 	return context.WithValue(ctx, postgresTransactionBeginKey{}, startup.nowFunc())
 }

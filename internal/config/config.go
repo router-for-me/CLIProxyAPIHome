@@ -318,6 +318,7 @@ func ResolveOAuthModelSetting(settings []OAuthModelSetting, modelID string, mode
 // including the API key itself and an optional base URL for the API endpoint.
 type ClaudeKey struct {
 	CredentialConfig `yaml:",inline" json:"-"`
+	AccountID        string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 	// ID is the immutable credential identity.
 	ID string `yaml:"id,omitempty" json:"id,omitempty"`
 	// UUID is accepted for backward-compatible input and normalized to ID.
@@ -414,6 +415,7 @@ func (m ClaudeModel) GetMaxContextLength() int { return m.MaxContextLength }
 // including the API key itself and an optional base URL for the API endpoint.
 type CodexKey struct {
 	CredentialConfig `yaml:",inline" json:"-"`
+	AccountID        string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 	// ID is the immutable credential identity.
 	ID string `yaml:"id,omitempty" json:"id,omitempty"`
 	// UUID is accepted for backward-compatible input and normalized to ID.
@@ -532,6 +534,7 @@ type MetaModel = CodexModel
 // including optional overrides for upstream base URL, proxy routing, and headers.
 type GeminiKey struct {
 	CredentialConfig `yaml:",inline" json:"-"`
+	AccountID        string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 	// ID is the immutable credential identity.
 	ID string `yaml:"id,omitempty" json:"id,omitempty"`
 	// UUID is accepted for backward-compatible input and normalized to ID.
@@ -628,6 +631,7 @@ func (m GeminiModel) GetForceMapping() bool { return m.ForceMapping }
 // with external providers, allowing model aliases to be routed through OpenAI API format.
 type OpenAICompatibility struct {
 	CredentialConfig `yaml:",inline" json:"-"`
+	AccountID        string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 	// ID is the immutable identity of the fallback credential when no API key entries exist.
 	ID string `yaml:"id,omitempty" json:"id,omitempty"`
 	// UUID is accepted for backward-compatible input and normalized to ID.
@@ -677,6 +681,7 @@ func (c OpenAICompatibility) CompatibilityIdentity() (string, string, bool) {
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.
 type OpenAICompatibilityAPIKey struct {
 	CredentialConfig `yaml:",inline" json:"-"`
+	AccountID        string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 	// ID is the immutable credential identity.
 	ID string `yaml:"id,omitempty" json:"id,omitempty"`
 	// UUID is accepted for backward-compatible input and normalized to ID.
