@@ -158,23 +158,9 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 		if errHome := verifyActiveHomeIncarnation(tx, request.Home); errHome != nil {
 			return errHome
 		}
-		if errPrevious == nil && previous.State != MembershipStateClosed {
-			oldLifetime := "certificate_fingerprint = ? AND membership_connected_at = ?"
-			oldArgs := []any{previous.CertificateFingerprint, previous.ConnectedAt}
-			if errDelete := tx.Where(oldLifetime, oldArgs...).Delete(&CPANodeParticipationRecord{}).Error; errDelete != nil {
-				return errDelete
-			}
-			if errDelete := tx.Where(oldLifetime, oldArgs...).Delete(&CPANodeQuiescenceRecord{}).Error; errDelete != nil {
-				return errDelete
-			}
-			if errDelete := tx.Where(oldLifetime, oldArgs...).Delete(&CPAInFlightSnapshotPartRecord{}).Error; errDelete != nil {
-				return errDelete
-			}
-			if errDelete := tx.Where(oldLifetime, oldArgs...).Delete(&CPAInFlightSnapshotAttemptRecord{}).Error; errDelete != nil {
-				return errDelete
-			}
-			if errDelete := tx.Where(oldLifetime, oldArgs...).Delete(&CPAInFlightSnapshotRecord{}).Error; errDelete != nil {
-				return errDelete
+		if request.Takeover {
+			if errCleanup := clearTakeoverLifetime(tx, previous); errCleanup != nil {
+				return errCleanup
 			}
 		}
 
@@ -205,6 +191,37 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 		return tx.Save(&accepted).Error
 	})
 	return accepted, errTransaction
+}
+
+// The membership FOR UPDATE lock excludes writers for the old lifetime.
+// PostgreSQL can delete the independent sets in one round trip. Counters
+// belong to the fingerprint, not the lifetime, and survive the takeover.
+func clearTakeoverLifetime(tx *gorm.DB, previous CPANodeMembershipRecord) error {
+	if tx.Dialector.Name() == "postgres" {
+		return tx.Exec(`WITH old_lifetime AS (
+		SELECT ?::text AS certificate_fingerprint, ?::timestamptz AS membership_connected_at
+	), participants AS (
+		DELETE FROM cpa_node_participation WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)
+	), acknowledgements AS (
+		DELETE FROM cpa_node_quiescence WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)
+	), parts AS (
+		DELETE FROM cpa_in_flight_snapshot_parts WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)
+	), attempts AS (
+		DELETE FROM cpa_in_flight_snapshot_attempts WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)
+	)
+	DELETE FROM cpa_in_flight_snapshots WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)`,
+			previous.CertificateFingerprint, previous.ConnectedAt).Error
+	}
+	for _, model := range []any{
+		&CPANodeParticipationRecord{}, &CPANodeQuiescenceRecord{},
+		&CPAInFlightSnapshotPartRecord{}, &CPAInFlightSnapshotAttemptRecord{}, &CPAInFlightSnapshotRecord{},
+	} {
+		if errDelete := tx.Where("certificate_fingerprint = ? AND membership_connected_at = ?",
+			previous.CertificateFingerprint, previous.ConnectedAt).Delete(model).Error; errDelete != nil {
+			return errDelete
+		}
+	}
+	return nil
 }
 
 // RecordParticipation records a Home's connection to an active membership lifetime.

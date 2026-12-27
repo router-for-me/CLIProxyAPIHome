@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -55,7 +56,12 @@ func (w *EventWatcher) Start(ctx context.Context) error {
 	}
 
 	if !w.hasLastSeen {
-		maxID, errMaxID := w.maxEventID(ctx)
+		var maxID int64
+		errMaxID := retryClusterOperation(ctx, "event watermark", func() error {
+			var errRead error
+			maxID, errRead = w.repo.MaxEventID(ctx)
+			return errRead
+		})
 		if errMaxID != nil {
 			return errMaxID
 		}
@@ -75,6 +81,9 @@ func (w *EventWatcher) Start(ctx context.Context) error {
 			return nil
 		case <-ticker.C:
 			if errPoll := w.poll(ctx); errPoll != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
 				return errPoll
 			}
 		}
@@ -83,13 +92,27 @@ func (w *EventWatcher) Start(ctx context.Context) error {
 
 // poll handles a poll.
 func (w *EventWatcher) poll(ctx context.Context) error {
-	events, errEvents := w.eventsAfter(ctx, w.lastSeenID)
+	var events []ClusterEventRecord
+	errEvents := retryClusterOperation(ctx, "event poll", func() error {
+		var errRead error
+		events, errRead = w.eventsAfter(ctx, w.lastSeenID)
+		return errRead
+	})
 	if errEvents != nil {
 		return errEvents
 	}
 	for _, event := range events {
 		if event.Scope == TransactionDetailsEventScope {
 			w.detailsPending = true
+		} else if strings.EqualFold(strings.TrimSpace(event.Scope), "cpa-fence") {
+			// The local fence stays closed and both database writes check
+			// the exact lifetime and revision. Other callbacks may have
+			// non-repeatable side effects, so never replay the whole poll.
+			if errFence := retryClusterOperation(ctx, "CPA fence", func() error {
+				return w.onEvent(ctx, event)
+			}); errFence != nil {
+				return errFence
+			}
 		} else if errEvent := w.onEvent(ctx, event); errEvent != nil {
 			return errEvent
 		}
@@ -111,11 +134,6 @@ func (w *EventWatcher) refreshTransactionDetails(ctx context.Context) {
 		return
 	}
 	w.detailsPending = false
-}
-
-// maxEventID handles a max event id.
-func (w *EventWatcher) maxEventID(ctx context.Context) (int64, error) {
-	return w.repo.MaxEventID(ctx)
 }
 
 // eventsAfter handles an events after.
