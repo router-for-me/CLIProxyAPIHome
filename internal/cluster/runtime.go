@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	appconfig "github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -881,7 +882,17 @@ func modelMetadataFromAuth(auth *coreauth.Auth) map[string]any {
 	if raw, ok := auth.Metadata[antigravityCapabilityHintsMetadataKey]; ok && raw != nil {
 		metadata[antigravityCapabilityHintsMetadataKey] = cloneMetadataValue(raw)
 	}
-	if strings.EqualFold(strings.TrimSpace(auth.Provider), "copilot") {
+	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
+	case "antigravity":
+		if track := sdkauth.AntigravityAccountTrack(auth.Metadata); track != "" {
+			metadata["oauth_client"] = "unified"
+			metadata["account_track"] = track
+		}
+	case "vertex":
+		if names := sdkauth.VertexOpenAPIModelNames(auth.Metadata); len(names) > 0 {
+			metadata["openapi_models"] = names
+		}
+	case "copilot":
 		for _, key := range []string{"base_url", "account_id"} {
 			if value, ok := auth.Metadata[key].(string); ok {
 				metadata[key] = value

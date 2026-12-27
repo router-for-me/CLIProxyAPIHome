@@ -57,6 +57,8 @@ Home 源码仓库不包含生成后的前端产物，`go build` 和 `docker buil
 
 正式发布会自动完成上述过程：推送版本标签后，发布流程先构建前端，再打包 Home，生成并发布包含 Web 界面的二进制或 Docker 镜像。具体见[二进制发布工作流](.github/workflows/release.yaml)和 [Docker 工作流](.github/workflows/docker-image.yml)。
 
+发布工作流默认检出 HMC 的 `main`。需要固定版本时，将 Home 仓库的 Actions 变量 `HOME_MANAGEMENT_CENTER_COMMIT` 设为完整的 HMC 提交 SHA。工作流验证 `panel-manifest.json` 中的版本和文件摘要，同一版本标签触发的二进制与 Docker 构建共用该产物。可在发布说明、镜像标签 `io.router-for-me.home-management-center.revision` 和面板「系统信息」中核对版本。
+
 ## 核心特性
 
 - **可扩展的节点管理**：支持连接无限数量的 CLIProxyAPI 节点进行凭证分发，非常适合大规模部署。

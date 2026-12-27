@@ -240,7 +240,12 @@ func classifyAntigravityAICodeHTTPStatus(httpStatus, rpcCode int, rpcStatus stri
 }
 
 func (r *Runtime) probeAntigravityModelCapabilityHints(ctx context.Context, auth *coreauth.Auth, baseURLs []string, proxyURL, accessToken, userAgent string) (antigravityModelCapabilityHints, antigravityProbeStatus) {
+	credential := auth.AntigravityCredential()
+	if credential == nil {
+		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError
+	}
 	req, errReq := (sdkgrant.AntigravityModelProbeRequest{
+		AccountTrack: sdkgrant.AntigravityAccountTrack(credential.Metadata), AdminBaseURL: sdk.AntigravityAdminModelBaseURL(credential),
 		BaseURLs: baseURLs, AccessToken: accessToken, ProjectID: antigravityProjectID(auth), UserAgent: userAgent,
 	}).NewRequest(ctx)
 	if errReq != nil {

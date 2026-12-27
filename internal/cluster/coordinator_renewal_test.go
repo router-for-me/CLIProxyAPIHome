@@ -99,13 +99,18 @@ func TestElectionRenewalProofFailsClosed(t *testing.T) {
 			f := newRebalanceFixture(t, 0)
 			owner, home := f.coordinators[0], f.homes[0]
 			db := f.repo.db
+			var wantErr error
+			if scenario == "mixed timeout" {
+				// A concurrent deadline must not mask a permanent election failure.
+				wantErr = errors.New("non-timeout error")
+			}
 			if errRegister := db.Callback().Update().After("gorm:update").Register("test:fail-renewal", func(tx *gorm.DB) {
 				if trace, ok := tx.Logger.(*gateTransactionTrace); ok && trace.operation == "election" && tx.Statement.Table == "cluster" {
 					switch scenario {
 					case "not timeout":
 						tx.AddError(&pgconn.PgError{Code: "40001"})
 					case "mixed timeout":
-						tx.AddError(errors.Join(errors.New("non-timeout error"), errMasterGateWorkTimeout))
+						tx.AddError(errors.Join(wantErr, errMasterGateWorkTimeout))
 					default:
 						tx.AddError(context.DeadlineExceeded)
 					}
@@ -148,7 +153,7 @@ func TestElectionRenewalProofFailsClosed(t *testing.T) {
 			}); errRegister != nil {
 				t.Fatal(errRegister)
 			}
-			if errBeat := owner.heartbeatAndElect(t.Context(), home); errBeat != nil || owner.IsMaster() || checked != (scenario != "not timeout" && scenario != "mixed timeout") {
+			if errBeat := owner.heartbeatAndElect(t.Context(), home); !errors.Is(errBeat, wantErr) || owner.IsMaster() || checked != (scenario != "not timeout" && scenario != "mixed timeout") {
 				t.Fatalf("unsafe renewal: checked=%t master=%t err=%v", checked, owner.IsMaster(), errBeat)
 			}
 		})

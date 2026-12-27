@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -146,10 +147,12 @@ func TestDispatchPluginDelegateBuiltinUsesConcurrencyFilteredCandidates(t *testi
 }
 
 type schedulerPickResponseStub struct {
+	request  pluginapi.SchedulerPickRequest
 	response pluginapi.SchedulerPickResponse
 }
 
-func (s *schedulerPickResponseStub) PickAuth(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+func (s *schedulerPickResponseStub) PickAuth(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+	s.request = req
 	return s.response, s.response.Handled, nil
 }
 
@@ -461,8 +464,13 @@ func TestDispatchPluginRejectsWithoutFallback(t *testing.T) {
 	registerDispatchTestAuth(t, manager, geminiAPIKeyAuth(id, "key", "1"), model)
 	manager.SetPluginScheduler(&schedulerPickResponseStub{response: pluginapi.SchedulerPickResponse{
 		Handled: true, Reject: true, AuthID: id, DelegateBuiltin: pluginapi.SchedulerBuiltinFillFirst,
+		RejectHTTPStatus: 503, RejectRetryAfterSeconds: 12,
 	}})
 	decision, errDispatch := manager.Dispatch(t.Context(), []string{"gemini"}, model, Options{})
+	details, ok := sdk.SchedulerRejectionDetails(errDispatch)
+	if !ok || details.RejectHTTPStatus != 503 || details.RejectRetryAfterSeconds != 12 {
+		t.Fatal("lost SDK scheduler rejection details")
+	}
 	var rejection *SchedulerRejectError
 	var cause *Error
 	if decision != nil || !errors.As(errDispatch, &rejection) || !errors.As(errDispatch, &cause) ||
@@ -490,7 +498,12 @@ func TestSchedulerAuthCandidatesAreSanitized(t *testing.T) {
 		},
 	}
 
-	candidates := schedulerAuthCandidates([]*Auth{auth})
+	scheduler := &schedulerPickResponseStub{}
+	manager := NewManager(nil, nil, nil)
+	if _, _, _, err := manager.pickViaPluginScheduler(t.Context(), scheduler, "gemini", nil, "model", Options{}, nil, []*Auth{auth}, nil); err != nil {
+		t.Fatal(err)
+	}
+	candidates := scheduler.request.Candidates
 	if len(candidates) != 1 {
 		t.Fatalf("len(candidates) = %d, want 1", len(candidates))
 	}

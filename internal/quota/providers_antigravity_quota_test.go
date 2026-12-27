@@ -564,10 +564,12 @@ func TestCollectorAntigravityV1AlphaDownscopedTokenAndEndpoints(t *testing.T) {
 		"type":          "antigravity",
 		"access_token":  "legacy-access-token",
 		"refresh_token": "ag-refresh-grant",
+		"oauth_client":  "unified",
 		"quota_project": "projects/default-cli-project",
 		"project_id":    "proj-aicode-1",
 	})
 
+	wantForm := sdkgrant.AntigravityAICodeGrantFormForMetadata("ag-refresh-grant", map[string]any{"oauth_client": "unified"})
 	var tokenCalls, quotaStatusCalls, licensesCalls, legacyCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -582,9 +584,9 @@ func TestCollectorAntigravityV1AlphaDownscopedTokenAndEndpoints(t *testing.T) {
 			if r.Form.Get("grant_type") != "refresh_token" ||
 				r.Form.Get("refresh_token") != "ag-refresh-grant" ||
 				r.Form.Get("scope") != antigravityAICodeScope ||
-				r.Form.Get("client_id") == "" ||
-				r.Form.Get("client_secret") == "" {
-				t.Errorf("unexpected token form: %v", r.Form)
+				r.Form.Get("client_id") != wantForm.Get("client_id") ||
+				r.Form.Get("client_secret") != wantForm.Get("client_secret") {
+				t.Error("unexpected Unified AICode token form")
 			}
 			_, _ = w.Write([]byte(`{"access_token":"aicode-downscoped-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`))
 		case "/v1alpha:fetchQuotaStatus":

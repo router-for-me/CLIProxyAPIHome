@@ -18,44 +18,69 @@ permissions:
 env:
   GH_REPO: ${{ github.repository }}
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-  PANEL_REPOSITORY: router-for-me/Home-Management-Center
 
 jobs:
   build-management-panel:
     name: build embedded management panel
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
     steps:
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@v6
         with:
-          bun-version: '1.3.0'
-      - name: Check panel repository token
+          repository: router-for-me/Home-Management-Center
+          token: ${{ secrets.HOME_MANAGEMENT_CENTER_TOKEN }}
+          ref: ${{ vars.HOME_MANAGEMENT_CENTER_COMMIT || 'main' }}
+          persist-credentials: false
+      - name: Record the panel revision
+        id: resolve
         env:
-          PANEL_REPOSITORY_TOKEN: ${{ secrets.HOME_MANAGEMENT_CENTER_TOKEN }}
+          PIN: ${{ vars.HOME_MANAGEMENT_CENTER_COMMIT }}
         run: |
           set -euo pipefail
-          if [[ -z "${PANEL_REPOSITORY_TOKEN}" ]]; then
-            echo "HOME_MANAGEMENT_CENTER_TOKEN secret is required to read ${PANEL_REPOSITORY}" >&2
+          commit=$(git rev-parse HEAD)
+          if [[ -n "$PIN" && "$PIN" != "$commit" ]]; then
+            echo "HOME_MANAGEMENT_CENTER_COMMIT must be a full commit SHA" >&2
             exit 1
           fi
-      - name: Build embedded management panel
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.10'
+      - name: Test and verify embedded assets
         env:
-          GH_TOKEN: ${{ secrets.HOME_MANAGEMENT_CENTER_TOKEN }}
+          PANEL_COMMIT: ${{ steps.resolve.outputs.commit }}
         run: |
           set -euo pipefail
-          gh repo clone "${PANEL_REPOSITORY}" /tmp/home-management-center -- --depth 1
-          cd /tmp/home-management-center
           bun install --frozen-lockfile
+          bun test tests/billing tests/management-extra-capabilities.test.ts tests/management-operation-races.test.tsx
           bun run build:embedded
-          rm -rf "${GITHUB_WORKSPACE}/internal/managementasset/static"
-          mkdir -p "${GITHUB_WORKSPACE}/internal/managementasset/static"
-          touch "${GITHUB_WORKSPACE}/internal/managementasset/static/.gitkeep"
-          cp -R dist/. "${GITHUB_WORKSPACE}/internal/managementasset/static/"
-          test -s "${GITHUB_WORKSPACE}/internal/managementasset/static/management.html"
+          cd dist
+          jq -e --arg commit "$PANEL_COMMIT" '
+            .git.commit == $commit and .git.dirty == false and .buildTarget == "embedded"
+            and (.files | length > 0)' panel-manifest.json
+          for entry in index.html management.html user.html; do test -s "$entry"; done
+          jq -r '.files[] | "\(.sha256)  \(.path)"' panel-manifest.json | sha256sum --quiet -c -
+          echo "Embedded Home Management Center $PANEL_COMMIT" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: management-panel-static
-          path: internal/managementasset/static/**
+          path: dist/
           if-no-files-found: error
+
+  docker-image:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build-management-panel
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      panel_commit: ${{ needs.build-management-panel.outputs.commit }}
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   prepare-release:
     needs: build-management-panel
@@ -69,6 +94,7 @@ jobs:
       - name: Prepare release notes and draft
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PANEL_COMMIT: ${{ needs.build-management-panel.outputs.commit }}
         run: |
           set -euo pipefail
           release_notes_file="$(mktemp)"
@@ -126,6 +152,10 @@ jobs:
           } > "$changelog_notes_file"
 
           {
+            printf 'Embedded Home Management Center revision `%s`.\n\n' "$PANEL_COMMIT"
+            if git grep -q '"billing_unpriced_dispatch"' HEAD -- internal/cluster/management/usage_observability.go; then
+              printf '%s\n\n' 'Upgrade all Home scheduling nodes to this release before restricting unpriced models. Check billing_unpriced_dispatch on every node. The transaction_details switch also requires Debug on each logging node.'
+            fi
             cat "$release_notes_file"
             printf '\n'
             cat "$changelog_notes_file"
@@ -239,7 +269,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: release-archive-${{ matrix.target }}
           path: dist/CLIProxyAPIHome_*
           if-no-files-found: error
       - name: Upload release assets
@@ -352,7 +382,7 @@ jobs:
           tar -C "$archive_dir" -czf "dist/$archive_name" cli-proxy-api LICENSE README.md README_CN.md config.example.yaml
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: release-archive-${{ matrix.target }}
           path: dist/CLIProxyAPIHome_*
           if-no-files-found: error
       - name: Upload release assets
@@ -450,7 +480,7 @@ jobs:
           tar -C "$archive_dir" -czf "dist/$archive_name" cli-proxy-api LICENSE README.md README_CN.md config.example.yaml
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: release-archive-${{ matrix.target }}
           path: dist/CLIProxyAPIHome_*
           if-no-files-found: error
       - name: Upload release assets
@@ -586,7 +616,7 @@ jobs:
           tar -C "$archive_dir" -czf "dist/$archive_name" cli-proxy-api LICENSE README.md README_CN.md config.example.yaml
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: release-archive-${{ matrix.target }}
           path: dist/CLIProxyAPIHome_*
           if-no-files-found: error
       - name: Upload release assets
@@ -614,6 +644,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-archive-*
           path: dist
           merge-multiple: true
       - name: Verify archives and publish release

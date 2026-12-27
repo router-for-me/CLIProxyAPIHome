@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -128,6 +130,10 @@ func (h *Handler) APICall(c *gin.Context) {
 	}
 	if requiresToken {
 		httpClient.CheckRedirect = proxyutil.SameOriginRedirectPolicy(nil)
+	}
+	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") &&
+		antigravityhttp.ApplyAccountTrack(req, sdkauth.AntigravityAccountTrack(auth.Metadata)) {
+		httpClient.CheckRedirect = antigravityhttp.AccountTrackRedirectPolicy(httpClient.CheckRedirect)
 	}
 	resp, errDo := httpClient.Do(req)
 	if errDo != nil {

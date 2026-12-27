@@ -460,29 +460,32 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 
 // nextRefreshCheckAt applies manager-level refresh policy before generic expiry scheduling.
 func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	if m.shouldSkipAntigravityTOSRefresh(auth) {
-		return time.Time{}, false
-	}
-	check := credentialRefreshCheck(auth, now, interval, m.RefreshPolicy(), true)
+	check := m.credentialRefreshCheck(auth, now, interval, true)
 	return check.Next, !check.Next.IsZero()
 }
 
 func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	check := credentialRefreshCheck(auth, now, interval, sdk.RefreshPolicy{}, true)
+	check := (*Manager)(nil).credentialRefreshCheck(auth, now, interval, true)
 	return check.Next, !check.Next.IsZero()
 }
 
-func credentialRefreshCheck(a *Auth, now time.Time, interval time.Duration, policy sdk.RefreshPolicy, background bool) sdk.CredentialRefreshCheck {
+func (m *Manager) credentialRefreshCheck(a *Auth, now time.Time, interval time.Duration, background bool) sdk.CredentialRefreshCheck {
 	if authRefreshDisabled(a) {
 		return sdk.CredentialRefreshCheck{}
 	}
 	_, custom := a.Runtime.(RefreshEvaluator)
 	view := a.policyCredential()
 	managed := grants.BuiltInRefreshReason(view) == ""
-	return policy.CredentialCheck(view, now, interval, background, sdk.RefreshCapabilities{
+	caps := sdk.RefreshCapabilities{
 		RuntimeEvaluator: custom, AcquireMissingToken: managed && !view.HasAccessToken(), CheckUnknownExpiry: managed,
 		RetryBlocked: RefreshBlocksDispatch(a) && isRefreshAcquisitionState(a),
-	})
+	}
+	if m != nil && hasPluginAuthProvenance(a) {
+		m.pluginRefresherMu.RLock()
+		caps.PluginRenewal, _ = m.pluginRefresher.(sdk.PluginRenewalMatcher)
+		m.pluginRefresherMu.RUnlock()
+	}
+	return m.RefreshPolicy().CredentialCheck(view, now, interval, background, caps)
 }
 
 type refreshHeapItem struct {

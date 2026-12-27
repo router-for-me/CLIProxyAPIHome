@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	cpaauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdkpluginhost "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginhost"
 	homeauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
@@ -18,9 +19,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func newPluginHostForRuntime(cfg *config.Config) *sdkpluginhost.Host {
-	_ = cfg
-	return sdkpluginhost.New()
+func newPluginHostForRuntime() *sdkpluginhost.Host {
+	host := sdkpluginhost.New()
+	host.SetModelCatalogSource(registry.GetGlobalRegistry().PluginModelCatalog)
+	return host
 }
 
 func (r *Runtime) applyPluginConfig(ctx context.Context, cfg *config.Config) {
@@ -36,6 +38,11 @@ func (r *Runtime) applyPluginConfig(ctx context.Context, cfg *config.Config) {
 // HasScheduler reports whether a Home-loaded plugin supplies auth scheduling.
 func (r *Runtime) HasScheduler() bool {
 	return r != nil && r.pluginHost != nil && r.pluginHost.HasScheduler()
+}
+
+// SchedulerWantsAllPriorityCandidates lets the host narrow tiers per plugin.
+func (r *Runtime) SchedulerWantsAllPriorityCandidates() bool {
+	return r != nil && r.pluginHost != nil && r.pluginHost.SchedulerWantsAllPriorityCandidates()
 }
 
 // SchedulerWantsAcrossPriorities reports the active scheduler's candidate scope.
@@ -65,6 +72,11 @@ func (r *Runtime) ParseAuths(ctx context.Context, req pluginapi.AuthParseRequest
 		return nil, handled, errParse
 	}
 	return pluginAuthsToHomeAuths(auths), handled, nil
+}
+
+// CanRefreshAuth checks the same plugin route used by RefreshAuth.
+func (r *Runtime) CanRefreshAuth(auth *cpaauth.Auth) bool {
+	return r != nil && r.pluginHost.CanRefreshAuth(auth)
 }
 
 // RefreshAuth lets Home refresh provider plugin credentials.
@@ -599,46 +611,7 @@ func pluginModelsToHomeModels(models []sdkpluginhost.ModelInfo) []*ModelInfo {
 }
 
 func pluginModelToHomeModel(model sdkpluginhost.ModelInfo) *ModelInfo {
-	info := &ModelInfo{
-		ID:                         model.ID,
-		Object:                     model.Object,
-		Created:                    model.Created,
-		OwnedBy:                    model.OwnedBy,
-		Type:                       model.Type,
-		DisplayName:                model.DisplayName,
-		Name:                       model.Name,
-		Version:                    model.Version,
-		Description:                model.Description,
-		InputTokenLimit:            int(model.InputTokenLimit),
-		OutputTokenLimit:           int(model.OutputTokenLimit),
-		SupportedGenerationMethods: cloneStringSlice(model.SupportedGenerationMethods),
-		ContextLength:              int(model.ContextLength),
-		MaxCompletionTokens:        int(model.MaxCompletionTokens),
-		SupportedParameters:        cloneStringSlice(model.SupportedParameters),
-		SupportedInputModalities:   cloneStringSlice(model.SupportedInputModalities),
-		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
-		Thinking:                   pluginThinkingToHomeThinking(model.Thinking),
-		UserDefined:                model.UserDefined,
-	}
-	// The released SDK can predate plugin Decisions declarations.
-	if declared, ok := any(model).(interface{ GetSupportsDecisions() bool }); ok {
-		info.SupportsDecisions = declared.GetSupportsDecisions()
-	}
-	return info
-}
-
-func pluginThinkingToHomeThinking(thinking *sdkpluginhost.ThinkingSupport) *registry.ThinkingSupport {
-	if thinking == nil {
-		return nil
-	}
-	return &registry.ThinkingSupport{
-		Min:            thinking.Min,
-		Max:            thinking.Max,
-		ZeroAllowed:    thinking.ZeroAllowed,
-		DynamicAllowed: thinking.DynamicAllowed,
-		DisableType:    thinking.DisableType,
-		Levels:         cloneStringSlice(thinking.Levels),
-	}
+	return registry.ModelFromSDK(metadata.FromPluginModel(model))
 }
 
 func cloneStringSlice(in []string) []string {

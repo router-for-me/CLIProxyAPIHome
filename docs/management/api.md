@@ -421,11 +421,11 @@ The config endpoints also accept the fields below. All values are database-backe
 | Home scheduling | `routing.session-affinity-rebind-on`; `oauth.providers.antigravity.tos-pause-window`; `oauth.providers.antigravity.aicode-endpoint-mode`; `oauth.providers.antigravity.skip-refresh-on-tos-violation` |
 | Home model catalog | `oauth.settings.<provider>[]` (`name`, optional `alias`, `max-context-length`) |
 | CPA server | `server.max-request-body-bytes`, `server.response-compression.enabled/min-bytes`, `server.shutdown-timeout`, `server.github-token` |
-| CPA client compatibility | `client.codex.enable-apply-patch`, `client.codex.web-search-result-cache.enabled/ttl/limit`, `client.claude.show-codex-commentary` |
+| CPA client compatibility | `client.codex.enable-apply-patch`, `client.codex.extra-user-agents`, `client.codex.web-search-result-cache.enabled/ttl/limit`, `client.claude.show-codex-commentary` |
 | CPA Codex execution | `upstream.codex.upstream-request-compression`, `upstream.codex.upstream-request-compression-min-bytes`, `upstream.codex.websocket-compression`; `oauth.providers.codex.signin-with-chatgpt-identifier` |
 | CPA Claude execution | `upstream.claude.server-side-fallback`, `upstream.claude.session-date-pin-days` (in-memory mode only; ignored with Home KV); `upstream.claude.header-defaults.native-entrypoints/anthropic-beta-strip/anthropic-beta-append/inject-diagnostics/client-request-id` |
 | CPA prompt policies | `oauth.providers.antigravity.sensitive-patterns-replace`, `oauth.providers.devin.sensitive-patterns-replace`, `api-keys.claude[].keys[].cloak.sensitive-patterns-replace`; ordered `{pattern, replacement}` Go RE2 rules |
-| Credential execution options | `api-keys.<provider>[].connection-pool` and `api-keys.vertex[].stream-function-call-arguments` (group and per-key), `api-keys.vertex[].keys[].interactions` (per-key only), `api-keys.vertex[].models[].openapi`, `oauth.model-alias.vertex[].openapi` |
+| Credential execution options | `account-id` on upstream API keys, `api-keys.vertex[].openapi`, `api-keys.vertex[].openapi-location`, `api-keys.<provider>[].connection-pool` and `api-keys.vertex[].stream-function-call-arguments` (group and per-key), `api-keys.vertex[].keys[].interactions` (per-key only), `api-keys.vertex[].models[].openapi`, `oauth.model-alias.vertex[].openapi` |
 
 `routing.session-affinity-rebind-on` controls failover when a bound credential is unavailable: `any` (default) rebinds on any failover; `quota` keeps the binding through transient failures and rebinds only for quota, authentication, or model-support failures; `never` refuses to fail over from a live binding. Changes to available providers do not change the session binding scope: disabling the bound provider's last credential rejects dispatch under `never`, while enabling another provider does not replace a healthy binding. `routing.session-affinity-rebind-on-models` accepts exact normalized model names, not patterns or wildcards, and overrides this setting with `never` for those models even when the global mode is `any` or `quota`. For example, `gpt-*` does not match `gpt-5`. A matching model with a live binding rejects dispatch if its bound credential is unavailable, even if another credential is ready. Expired bindings are always eligible for reselection. Only current failures for the requested model, or a credential-wide fence, count; temporary concurrency or retry exclusions do not trigger a rebind under `quota`.
 
@@ -1625,6 +1625,8 @@ Query parameters:
 | `limit` | integer | Optional page size. Default `50`, max `200`. |
 | `offset` | integer | Optional page offset. Negative values normalize to `0`. |
 
+For legacy charges with an empty diagnostic, `matched_price_rule = default:zero` and a zero amount, the admin list returns `cost_diagnostic: unpriced_model` and `cost_diagnostic_inferred: true`. Filters and counts include these rows. This does not change stored snapshots or charges.
+
 Admin charge responses also include immutable charge-time fields: `billed_cache_read_tokens`, `billed_cache_write_tokens`, and `billed_reasoning_tokens` (the canonical buckets priced for complete v2 accounting, `null` for legacy accounting), and `cost_breakdown` (`{ "request": number, "items": { "<bucket>": { "tokens", "price_per_million", "cost" } }, "total": number }`). Charge amounts, balance deltas, and balances are quantized to 8 decimal places before they are stored, so `cost_breakdown.total` equals `amount`.
 
 Admin charge responses also include `base_amount` (the list value after rule multipliers and before the user `billing_multiplier`), `billing_multiplier`, and `auth_index` (the serving credential). `amount = round(base_amount * billing_multiplier, 8)`. Summing `base_amount` by `auth_index` values each credential's output independently of customer discounts, while `amount` is the revenue actually charged. `cost_breakdown` carries the same `base_total`, `billing_multiplier`, and the applied `reasoning_effort_multiplier`.
@@ -1912,6 +1914,8 @@ Charge `price_snapshot` audit data includes `requested_service_tier`, optional `
 OpenRouter time-based pricing expressions retain image/audio, reasoning, and cache-write TTL token prices in every branch. Optional token prices use their parent rate when unset and remain free when explicitly zero, including when another branch configures the same dimension.
 
 Creates a server-side, immutable model-price import preview from `source` (`"models.dev"`, `"openrouter"`, `"litellm"`, or `"auto"`). The server fetches and pins the source snapshot or parses an inline `catalog_json`. Clients provide `targets` or set `auto_discover: true`. Discovery combines stored usage and price rules, Copilot and Devin static catalogs, per-credential billing identities (including Devin plugin and legacy routes), and published ACP routes. Each ACP target uses the plugin ID as its provider and the full registered model ID, even before the first request. Clients can also specify matching policy, aliases, row multipliers, and source-match overrides. Invalid request-controlled input returns `422 invalid_import_preview`, a catalog fetch failure returns `502 models_dev_fetch_failed`, and an internal preview persistence failure returns `500 billing_import_preview_failed`. A successful response contains `preview_id`, `preview_revision`, source provenance, `generated_at`, `expires_at`, explicit `atomic: true`, rows, and an exact summary.
+
+Optional `policy.include_cache_prices` defaults to `true`. With `false` the preview keeps the original rates in `official`, sets both final cache rates to zero, and clears the 30m, 1h and 12h overrides on apply. As for manual rules, zero cache-write prices use the ordinary input rate. All-zero rows still follow `include_zero_cost`. Expression rows require review (`cache_exclusion_with_expression`) and cannot be applied with cache exclusion. Invalid inline catalog formats return `422 invalid_import_catalog`.
 
 Auto-discovery accepts up to 10,000 distinct targets across all sources. If the combined set exceeds this limit, Home returns `422 import_target_limit_exceeded` before fetching the pricing catalog and creates no preview. Submit explicit `targets` in smaller batches instead.
 
@@ -2812,6 +2816,8 @@ Alias of `POST /plugins/store/:id/uninstall`, using Home's DB-backed uninstall h
 
 ### POST `/requests/api-call`
 
+For Antigravity Unified OAuth credentials, Home automatically sets `X-Aicode-Account-Track` only for trusted Cloud Code `v1internal` targets. Explicit values take precedence. Redirects to other targets strip the automatic header.
+
 Sends an arbitrary HTTP request from the Home server. The route itself is protected by Management API authentication.
 
 Example request:
@@ -3002,6 +3008,12 @@ Response fields:
 | `capabilities.usage_credential_health` | boolean | Whether `GET /usage/health/credentials` is available. |
 | `capabilities.usage_realtime` | boolean | Whether `GET /usage/realtime` is available. |
 | `capabilities.usage_token_breakdown_v2` | boolean | Whether every persisted usage row has the canonical token-accounting v2 breakdown. It remains `false` while the resumable historical backfill is pending. |
+| `capabilities.billing_unpriced_dispatch` | boolean | This node enforces the unpriced-model policy during dispatch, including ACP. Check all scheduling nodes before relying on the policy. |
+| `capabilities.billing_cost_diagnostics` | boolean | Charge diagnostics and server-side filtering are available. |
+| `capabilities.billing_advanced_prices` | boolean | Model price rules support advanced rates, effort multipliers and pricing expressions. |
+| `capabilities.billing_catalog_json` | boolean | Import previews accept inline catalogs. |
+| `capabilities.billing_import_cache_prices` | boolean | Import previews honor `policy.include_cache_prices`. |
+| `capabilities.transaction_details` | boolean | The temporary transaction detail log switch is available. |
 | `capabilities.usage_session_tree` | boolean | Whether `GET /usage/session-tree` on-demand session hierarchy and timeline retrieval is available. |
 | `capabilities.request_log_index` | boolean | Whether `GET /request-logs` is available. |
 | `capabilities.request_events` / `capabilities.requestEvents` | boolean | Whether `GET /request-events` is available. |
@@ -3302,6 +3314,10 @@ Key `UsageRecordSummary` fields:
 
 | Field | Type | Description |
 | --- | --- | --- |
+| `account_id` | string/null | Logical account ID configured for the upstream API key. |
+| `upstream_origin` | string/null | Observed upstream origin without userinfo. |
+| `upstream_endpoint` | string/null | Upstream method and path (path only for WebSocket), without query parameters. |
+| `upstream_transport` | string/null | `http`, `websocket`, `websocket_relay`. |
 | `upstream_request_id` | string/null | Upstream request ID parsed from the payload. |
 | `session_id` | string/null | Session identifier associated with this turn. |
 | `parent_session_id` | string/null | Parent session identifier for subagent/fork delegations. |
@@ -4405,6 +4421,7 @@ These fields supplement the reference above. Settings under `oauth.providers` ap
 | `credentials.concurrency` | object | Home-owned limiter lifecycle and release tuning. Revision fields are read-only; see the configuration section. |
 | `credentials.in-flight` | object | Observation snapshot, staleness, size, and staging limits. |
 | `routing.cooldown.save-cooldown-status` | boolean | CPA compatibility setting; Home runtime cooldown state is DB-backed. |
+| `routing.cooldown.status-code` | integer | HTTP status used by CPA for cooldown responses (400–599, default 429). |
 | `routing.cooldown.transient-error-cooldown-seconds` | integer | CPA transient-error cooldown setting carried with configuration. |
 | `oauth.providers.aistudio.ws-auth` | boolean | Compatibility only; normalized to `false`, never distributed to CPA. `/v1/ws` is unavailable in Home mode. |
 | `oauth.request-scoped-errors` | provider-to-rule-array object | OAuth request-scoped error overrides. |

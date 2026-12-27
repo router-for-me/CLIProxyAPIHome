@@ -118,7 +118,7 @@ func TestGetCapabilitiesReturnsUsageObservabilityFlags(t *testing.T) {
 	if !ok {
 		t.Fatalf("capabilities = %T, want object", payload["capabilities"])
 	}
-	for _, key := range []string{"quota_snapshots", "quota_snapshot_details", "usage", "usage_overview", "usage_records", "usage_record_details", "usage_aggregates", "usage_export", "usage_provider_health", "usage_credential_health", "usage_realtime", "usage_token_breakdown_v2", "usage_session_tree", "request_log_index", "request_events", "request_event_details", "request_event_export", "request_event_filters", "request_events_details", "request_events_export", "request_events_filters", "requestEvents", "requestEventDetails", "requestEventExport", "requestEventFilters", "requestEventsDetails", "requestEventsExport", "requestEventsFilters", "oauth_usage", "logs", "request_error_logs", "model_channel_bindings", "topology", "credential_cooldown_reset", "antigravity_tos_pause_status"} {
+	for _, key := range []string{"quota_snapshots", "quota_snapshot_details", "usage", "usage_overview", "usage_records", "usage_record_details", "usage_aggregates", "usage_export", "usage_provider_health", "usage_credential_health", "usage_realtime", "usage_token_breakdown_v2", "usage_session_tree", "billing_unpriced_dispatch", "billing_cost_diagnostics", "billing_advanced_prices", "billing_catalog_json", "billing_import_cache_prices", "transaction_details", "request_log_index", "request_events", "request_event_details", "request_event_export", "request_event_filters", "request_events_details", "request_events_export", "request_events_filters", "requestEvents", "requestEventDetails", "requestEventExport", "requestEventFilters", "requestEventsDetails", "requestEventsExport", "requestEventsFilters", "oauth_usage", "logs", "request_error_logs", "model_channel_bindings", "topology", "credential_cooldown_reset", "antigravity_tos_pause_status"} {
 		if capabilities[key] != true {
 			t.Fatalf("capabilities[%s] = %v, want true", key, capabilities[key])
 		}
@@ -727,6 +727,9 @@ func TestListUsageRecordsFiltersStatusCodeAndReturnsDocumentFields(t *testing.T)
 	if item["status_code"] != float64(429) {
 		t.Fatalf("status_code = %v, want 429", item["status_code"])
 	}
+	if item["account_id"] != "team-a" || item["upstream_origin"] != "https://example.test" || item["upstream_endpoint"] != "POST /v1/responses" || item["upstream_transport"] != "http" {
+		t.Fatal("usage response lost account or upstream details")
+	}
 	if item["upstream_request_id"] != "upstream-429" {
 		t.Fatalf("upstream_request_id = %v, want upstream-429", item["upstream_request_id"])
 	}
@@ -1203,6 +1206,9 @@ func TestExportUsageRecordsIncludesFlattenedSummaryFields(t *testing.T) {
 		if _, ok := row[key]; !ok {
 			t.Fatalf("export row missing %s: %#v", key, row)
 		}
+	}
+	if row["account_id"] != "team-a" || row["upstream_endpoint"] != "POST /v1/responses" {
+		t.Fatal("usage export lost account or upstream details")
 	}
 	if row["error_status_code"] != float64(429) {
 		t.Fatalf("error_status_code = %v, want 429", row["error_status_code"])
@@ -1784,7 +1790,7 @@ func seedUsageObservabilityAdditionalRecords(t *testing.T, handler *Handler, cou
 func seedUsageObservabilityFailedManagementRecord(t *testing.T, handler *Handler) {
 	t.Helper()
 
-	payload := `{"timestamp":"2026-06-10T01:03:03Z","source":"responses","provider":"openai","model":"gpt-4.1-mini","api_key":"client-key-secret-1234","request_id":"req-obs-429","upstream_request_id":"upstream-429","client_ip":"203.0.113.9","endpoint":"/v1/responses","executor_type":"CodexWebsocketsExecutor","auth_index":"auth-observability","auth_type":"oauth","failed":true,"fail":{"status_code":429,"body":"rate limit exceeded: access_token secret"},"latency_ms":2460,"ttft_ms":444,"reasoning_effort":"high","service_tier":"priority","tokens":{"input_tokens":120,"output_tokens":0,"total_tokens":120}}`
+	payload := `{"timestamp":"2026-06-10T01:03:03Z","source":"responses","provider":"openai","model":"gpt-4.1-mini","api_key":"client-key-secret-1234","request_id":"req-obs-429","upstream_request_id":"upstream-429","account_id":"team-a","upstream_origin":"https://example.test","upstream_endpoint":"POST /v1/responses","upstream_transport":"http","client_ip":"203.0.113.9","endpoint":"/v1/responses","executor_type":"CodexWebsocketsExecutor","auth_index":"auth-observability","auth_type":"oauth","failed":true,"fail":{"status_code":429,"body":"rate limit exceeded: access_token secret"},"latency_ms":2460,"ttft_ms":444,"reasoning_effort":"high","service_tier":"priority","tokens":{"input_tokens":120,"output_tokens":0,"total_tokens":120}}`
 	if _, errUsage := handler.repo.AppendUsage(context.Background(), payload, "192.0.2.10"); errUsage != nil {
 		t.Fatalf("AppendUsage(failed) error = %v", errUsage)
 	}

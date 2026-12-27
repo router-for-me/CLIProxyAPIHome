@@ -420,11 +420,11 @@ Home 在数据库和下发配置中保留兼容的
 | Home 调度 | `routing.session-affinity-rebind-on`；`oauth.providers.antigravity.tos-pause-window`；`oauth.providers.antigravity.aicode-endpoint-mode`；`oauth.providers.antigravity.skip-refresh-on-tos-violation` |
 | Home 模型目录 | `oauth.settings.<provider>[]`（`name`、可选 `alias`、`max-context-length`） |
 | CPA 服务 | `server.max-request-body-bytes`、`server.response-compression.enabled/min-bytes`、`server.shutdown-timeout`、`server.github-token` |
-| CPA 客户端兼容 | `client.codex.enable-apply-patch`、`client.codex.web-search-result-cache.enabled/ttl/limit`、`client.claude.show-codex-commentary` |
+| CPA 客户端兼容 | `client.codex.enable-apply-patch`、`client.codex.extra-user-agents`、`client.codex.web-search-result-cache.enabled/ttl/limit`、`client.claude.show-codex-commentary` |
 | CPA Codex 执行 | `upstream.codex.upstream-request-compression`、`upstream.codex.upstream-request-compression-min-bytes`、`upstream.codex.websocket-compression`；`oauth.providers.codex.signin-with-chatgpt-identifier` |
 | CPA Claude 执行 | `upstream.claude.server-side-fallback`、`upstream.claude.session-date-pin-days`（仅内存模式；使用 Home KV 时忽略）；`upstream.claude.header-defaults.native-entrypoints/anthropic-beta-strip/anthropic-beta-append/inject-diagnostics/client-request-id` |
 | CPA 提示词策略 | `oauth.providers.antigravity.sensitive-patterns-replace`、`oauth.providers.devin.sensitive-patterns-replace`、`api-keys.claude[].keys[].cloak.sensitive-patterns-replace`；按顺序执行的 `{pattern, replacement}` Go RE2 规则 |
-| 凭证执行选项 | `api-keys.<provider>[].connection-pool` 和 `api-keys.vertex[].stream-function-call-arguments`（组级和单 Key）、`api-keys.vertex[].keys[].interactions`（仅单 Key）、`api-keys.vertex[].models[].openapi`、`oauth.model-alias.vertex[].openapi` |
+| 凭证执行选项 | 上游 API Key 的 `account-id`、`api-keys.vertex[].openapi`、`api-keys.vertex[].openapi-location`、`api-keys.<provider>[].connection-pool` 和 `api-keys.vertex[].stream-function-call-arguments`（组级和单 Key）、`api-keys.vertex[].keys[].interactions`（仅单 Key）、`api-keys.vertex[].models[].openapi`、`oauth.model-alias.vertex[].openapi` |
 
 `routing.session-affinity-rebind-on` 控制已绑定凭证不可用时的切换行为：`any`（默认）在任何切换时重新绑定；`quota` 在临时故障时保留原绑定，仅在配额、认证或模型支持错误时重绑；`never` 拒绝从仍有效的绑定切换。可用提供商变化不会改变会话绑定作用域：禁用已绑定提供商的最后一个凭证时，`never` 会拒绝调度；启用其他提供商也不会替换健康绑定。`routing.session-affinity-rebind-on-models` 接受规范化后的模型名称精确匹配，不支持模式或通配符；例如 `gpt-*` 不会匹配 `gpt-5`。命中时强制采用 `never`，优先于全局的 `any` 或 `quota`。命中模型仍有有效绑定但所绑定的凭证不可用时，即使存在其他可用凭证，也会拒绝调度。过期绑定始终可以重新选择。重绑定只依据请求模型的当前故障或凭证级阻断；`quota` 下临时的并发避让或重试排除不会触发重绑。
 
@@ -1624,6 +1624,8 @@ Query 参数：
 | `limit` | integer | 可选分页大小；默认 `50`，最大 `200`。 |
 | `offset` | integer | 可选分页偏移；负数会规范化为 `0`。 |
 
+旧扣款的诊断为空、`matched_price_rule` 为 `default:zero` 且金额为零时，管理列表返回 `cost_diagnostic: unpriced_model` 和 `cost_diagnostic_inferred: true`。筛选和总数包含这些记录，原始快照与账本保持不变。
+
 响应结构：
 
 ```json
@@ -1903,6 +1905,8 @@ OpenAI 规定未传 `service_tier` 时为 `auto`；`auto` 是 Home 的内部表�
 OpenRouter 时段定价表达式的每个分支均保留图片/音频、思考及缓存写入 TTL token 单价。可选 token 单价未设置时使用父桶单价，显式为零时保持免费；即使其他分支配置了同一细分维度，也不会漏计。
 
 创建服务端的不可变模型价格导入预览，支持 `source` 为 `"models.dev"`、`"openrouter"`、`"litellm"` 或 `"auto"`。服务端拉取并固定来源快照，也可以直接解析请求中的 `catalog_json`。客户端可提供 `targets` 或设置 `auto_discover: true`。自动发现会合并已有用量与价格规则、Copilot 和 Devin 静态目录、按凭证解析出的计价 ID（含 Devin 插件路由和旧版注册路由），以及已发布的 ACP 路由。ACP 计价目标使用插件 ID 作为 provider，模型名使用完整注册 ID，首次调用前即可导入。客户端还可指定匹配策略、别名、行倍率及来源匹配覆盖。客户端可控的输入无效时返回 `422 invalid_import_preview`，目录拉取失败时返回 `502 models_dev_fetch_failed`，内部 preview 持久化失败时返回 `500 billing_import_preview_failed`。成功响应包含 `preview_id`、`preview_revision`、来源信息、`generated_at`、`expires_at`、明确的 `atomic: true`、行和精确汇总。
+
+可选的 `policy.include_cache_prices` 默认为 `true`。设为 `false` 时，预览保留 `official` 原价，最终缓存读写单价为零，应用时清除 30m、1h、12h 分时覆盖。与手动规则相同，缓存写入单价为零时按普通输入计费。全零规则仍遵循 `include_zero_cost`。含计价表达式的行需复核（`cache_exclusion_with_expression`），排除缓存价格时不可导入。内联目录格式不匹配返回 `422 invalid_import_catalog`。
 
 自动发现合并各来源后最多接受 10,000 个不同的目标。超出上限时，Home 会在拉取定价目录前返回 `422 import_target_limit_exceeded`，不创建预览。此时可显式提供 `targets` 分批导入。
 
@@ -2802,6 +2806,8 @@ Home 先调用匹配插件。插件接管请求时，成功以 `200` 直接返�
 
 ### POST `/requests/api-call`
 
+选用 Antigravity Unified OAuth 凭证时，Home 仅为可信 Cloud Code `v1internal` 目标自动添加 `X-Aicode-Account-Track`。显式设置的值优先；重定向至非可信目标时移除自动添加的请求头。
+
 从 Home server 发起任意 HTTP 请求。该 route 本身受 Management API 认证保护。
 
 输入示例：
@@ -2992,6 +2998,12 @@ Home 管理的 CPA 使用数据库支持的 observation 配置。`credentials.in
 | `capabilities.usage_credential_health` | boolean | 是否支持 `GET /usage/health/credentials`。 |
 | `capabilities.usage_realtime` | boolean | 是否支持 `GET /usage/realtime`。 |
 | `capabilities.usage_token_breakdown_v2` | boolean | 是否所有已持久化 usage 行都具备规范化 Token Accounting v2 明细。可恢复的历史回填未完成时保持 `false`。 |
+| `capabilities.billing_unpriced_dispatch` | boolean | 当前节点在调度时执行未定价模型策略，含 ACP。启用限制前应确认全部调度节点均支持。 |
+| `capabilities.billing_cost_diagnostics` | boolean | 支持扣款费用诊断和服务端筛选。 |
+| `capabilities.billing_advanced_prices` | boolean | 模型价格支持高级单价、推理倍率和计价表达式。 |
+| `capabilities.billing_catalog_json` | boolean | 价格导入预览支持内联目录。 |
+| `capabilities.billing_import_cache_prices` | boolean | 价格导入预览支持 `policy.include_cache_prices`。 |
+| `capabilities.transaction_details` | boolean | 支持临时开启逐笔事务日志。 |
 | `capabilities.usage_session_tree` | boolean | 是否支持 `GET /usage/session-tree` 按需获取多层级会话树与时序时间线。 |
 | `capabilities.request_log_index` | boolean | 是否支持 `GET /request-logs`。 |
 | `capabilities.request_events` / `capabilities.requestEvents` | boolean | 是否支持 `GET /request-events`。 |
@@ -3291,6 +3303,10 @@ usage 活动归属于通过 `auth_index` 解析出的当前 DB 凭证，因此�
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
+| `account_id` | string/null | 上游 API Key 配置的逻辑账号标识。 |
+| `upstream_origin` | string/null | CPA 观测到的上游源地址，不含用户信息。 |
+| `upstream_endpoint` | string/null | 上游请求方法和路径（WebSocket 仅路径），不含查询字符串。 |
+| `upstream_transport` | string/null | `http`, `websocket`, `websocket_relay`. |
 | `upstream_request_id` | string/null | payload 中可解析到的上游 request ID。 |
 | `session_id` | string/null | 该轮对话关联的会话标识。 |
 | `parent_session_id` | string/null | 派生自父级 Agent/任务时的父会话标识。 |
@@ -4383,6 +4399,7 @@ Guardian 选择历史存入数据库，跨 Home 节点、配置重载和重启�
 | `credentials.concurrency` | object | Home 并发限制生命周期和释放调优；revision 只读，见配置章节。 |
 | `credentials.in-flight` | object | 观测快照、过期、大小及暂存限制。 |
 | `routing.cooldown.save-cooldown-status` | boolean | CPA 兼容设置；Home 运行时冷却状态由数据库持久化。 |
+| `routing.cooldown.status-code` | integer | CPA 返回冷却错误时使用的 HTTP 状态码（400–599，默认 429）。 |
 | `routing.cooldown.transient-error-cooldown-seconds` | integer | 随配置携带的 CPA 临时错误冷却设置。 |
 | `oauth.providers.aistudio.ws-auth` | boolean | 仅兼容保留并规范化为 `false`，不下发给 CPA；Home 模式不提供 `/v1/ws`。 |
 | `oauth.request-scoped-errors` | provider 到 rule array 的对象 | OAuth 请求级错误覆盖规则。 |

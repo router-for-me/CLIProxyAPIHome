@@ -261,11 +261,7 @@ func (r *Repository) AcknowledgeQuiescence(ctx context.Context, fingerprint stri
 		if errHome := verifyActiveHomeIncarnation(tx, home); errHome != nil {
 			return errHome
 		}
-		now, errNow := DatabaseNow(ctx, tx)
-		if errNow != nil {
-			return errNow
-		}
-		return tx.Model(&row).Updates(map[string]any{"status": QuiescenceStatusAcknowledged, "updated_at": now}).Error
+		return updateQuiescenceState(ctx, tx.Model(&row), "status", QuiescenceStatusAcknowledged)
 	})
 }
 
@@ -343,6 +339,9 @@ func (r *Repository) recoverStaleMembershipQuiescence(ctx context.Context, finge
 		if errLock != nil {
 			return errLock
 		}
+		if connectedAt.IsZero() || !membership.ConnectedAt.Equal(connectedAt) {
+			return ErrQuiescenceRevisionMismatch
+		}
 		recordQuiescenceLock(ctx, "membership")
 		var rows []CPANodeQuiescenceRecord
 		if errRows := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("certificate_fingerprint = ? AND membership_connected_at = ? AND cancel_revision = ? AND status = ?", membership.CertificateFingerprint, membership.ConnectedAt, membership.CancelRevision, QuiescenceStatusPending).Order("home_ip, home_port, home_started_at").Find(&rows).Error; errRows != nil {
@@ -352,7 +351,8 @@ func (r *Repository) recoverStaleMembershipQuiescence(ctx context.Context, finge
 		if errRecover := resolveQuiescenceHomeEligibilityTx(ctx, tx, rows, lifecycle, now, "CPA fingerprint cancellation recovery"); errRecover != nil {
 			return errRecover
 		}
-		if errComplete := completeFingerprintCancellationTx(ctx, tx, membership.CertificateFingerprint, membership.CancelRevision, membership.ConnectedAt); errComplete != nil {
+		// The exact canceling lifetime is already locked and validated above.
+		if errComplete := closeLockedMembership(ctx, tx, membership); errComplete != nil {
 			if !errors.Is(errComplete, ErrFingerprintNotQuiescent) && !errors.Is(errComplete, ErrFingerprintQuiescenceSetIncomplete) {
 				return errComplete
 			}
@@ -373,7 +373,7 @@ func (r *Repository) cleanupClosedInFlightLifetime(ctx context.Context, fingerpr
 	cleanupCtx, cancel := context.WithTimeout(contextOrBackground(ctx), lifecycleTransactionBudget)
 	defer cancel()
 	if errCleanup := r.CleanupInFlightLifetime(cleanupCtx, fingerprint, connectedAt); errCleanup != nil {
-		log.WithError(errCleanup).Warn("failed to clean in-flight observation lifetime")
+		log.Warn("failed to clean in-flight observation lifetime")
 	}
 }
 
@@ -403,6 +403,11 @@ func completeFingerprintCancellationTx(ctx context.Context, tx *gorm.DB, fingerp
 	if connectedAt.IsZero() || membership.State != MembershipStateCanceling || membership.CancelRevision != revision || !membership.ConnectedAt.Equal(connectedAt) {
 		return ErrQuiescenceRevisionMismatch
 	}
+	return closeLockedMembership(ctx, tx, membership)
+}
+
+func closeLockedMembership(ctx context.Context, tx *gorm.DB, membership CPANodeMembershipRecord) error {
+	fingerprint, revision := membership.CertificateFingerprint, membership.CancelRevision
 	var rows []CPANodeQuiescenceRecord
 	if errRows := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("certificate_fingerprint = ? AND membership_connected_at = ? AND cancel_revision = ?", fingerprint, membership.ConnectedAt, revision).Order("home_ip, home_port, home_started_at").Find(&rows).Error; errRows != nil {
 		return errRows
@@ -421,11 +426,21 @@ func completeFingerprintCancellationTx(ctx context.Context, tx *gorm.DB, fingerp
 	if errDeleteCounters := DeleteFingerprintConcurrencyCountersTx(ctx, tx, fingerprint); errDeleteCounters != nil {
 		return errDeleteCounters
 	}
-	now, errNow := DatabaseNow(ctx, tx)
-	if errNow != nil {
-		return errNow
+	return updateQuiescenceState(ctx, tx.Model(&membership), "state", MembershipStateClosed)
+}
+
+// Sample the database clock after the locking reads without another PostgreSQL
+// round trip. SQLite needs a bound UTC time for its timestamp representation.
+func updateQuiescenceState(ctx context.Context, query *gorm.DB, column, value string) error {
+	var now any = gorm.Expr("clock_timestamp()")
+	if query.Dialector.Name() != "postgres" {
+		timestamp, errNow := DatabaseNow(ctx, query)
+		if errNow != nil {
+			return errNow
+		}
+		now = timestamp
 	}
-	return tx.Model(&membership).Updates(map[string]any{"state": MembershipStateClosed, "updated_at": now}).Error
+	return query.Updates(map[string]any{column: value, "updated_at": now}).Error
 }
 
 // RefreshCPALiveness records a subscription pong only while its Home and membership lifetime remain active.

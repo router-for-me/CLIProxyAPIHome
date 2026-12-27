@@ -4,6 +4,7 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"database/sql/driver"
 	"encoding/hex"
 	"errors"
@@ -32,7 +33,8 @@ func DefaultHeartbeatTimeout() time.Duration {
 	return defaultHeartbeatTimeout
 }
 
-// StartupRecovery completes pending startup work before listeners accept traffic.
+// StartupRecovery completes pending work before listeners accept traffic.
+// It must tolerate replay for the same incarnation after a transient failure.
 type StartupRecovery func(context.Context, HomeIncarnationID) error
 
 type CoordinatorOptions struct {
@@ -137,32 +139,38 @@ func (c *Coordinator) Initialize(ctx context.Context) error {
 	if errDB != nil {
 		return errDB
 	}
-	if _, errEnsure := c.repo.EnsureLifecycleConfig(ctx, c.heartbeatTimeout); errEnsure != nil {
-		return errEnsure
-	}
-	if errSeed := runLifecycleTransaction(ctx, db, "coordinator_seed", func(tx *gorm.DB) error {
-		if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ClusterMasterGateRecord{ID: 1}).Error; errCreate != nil {
-			return errCreate
+	var incarnation HomeIncarnationID
+	errPrepare := retryClusterOperation(ctx, "coordinator preparation", func() error {
+		var errRegister error
+		incarnation, errRegister = c.prepareIncarnation(ctx, db)
+		// A populated identity with a failed COMMIT has an unknown outcome.
+		// Never register a second identity or publish the uncertain one.
+		if errRegister != nil && !incarnation.StartedAt.IsZero() {
+			return errors.Join(errRegister, errors.New("Home registration outcome unknown"))
 		}
-		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ClusterRebalanceGateRecord{ID: 1}).Error
-	}); errSeed != nil {
-		return errSeed
-	}
-	incarnation, errRegister := c.repo.RegisterHomeIncarnation(ctx, c.node.IP, c.node.Port, []string{"credential_concurrency_foundation_v1", "credential_concurrency_limits_v2", rebalanceCapability, rebalanceLatencyCapability})
-	if errRegister != nil {
 		return errRegister
+	})
+	if errPrepare != nil {
+		return errPrepare
 	}
-	if errHeartbeat := c.coordination.HeartbeatHomeIncarnation(ctx, incarnation); errHeartbeat != nil {
-		return c.retireFailedInitialization(ctx, incarnation, errHeartbeat)
-	}
-	if errRecovery := c.runStartupRecovery(ctx, incarnation); errRecovery != nil {
+	// Revalidate the same incarnation on every attempt. Never run recovery
+	// under a replacement identity after an expiry or a fence.
+	errRecovery := retryClusterOperation(ctx, "coordinator recovery", func() error {
+		if errHeartbeat := c.coordination.HeartbeatHomeIncarnation(ctx, incarnation); errHeartbeat != nil {
+			return errHeartbeat
+		}
+		return c.runStartupRecovery(ctx, incarnation)
+	})
+	if errRecovery != nil {
 		return c.retireFailedInitialization(ctx, incarnation, errRecovery)
 	}
 
 	c.mu.Lock()
 	c.node.StartedAt = incarnation.StartedAt
 	c.mu.Unlock()
-	if errBeat := c.heartbeatAndElect(ctx, incarnation); errBeat != nil {
+	if errBeat := retryClusterOperation(ctx, "initial heartbeat", func() error {
+		return c.heartbeatAndElect(ctx, incarnation)
+	}); errBeat != nil {
 		return c.retireFailedInitialization(ctx, incarnation, errBeat)
 	}
 	if errSnapshot := c.syncCPANodeSnapshot(ctx, incarnation); errSnapshot != nil {
@@ -173,6 +181,21 @@ func (c *Coordinator) Initialize(ctx context.Context) error {
 	c.initialized = true
 	c.mu.Unlock()
 	return nil
+}
+
+func (c *Coordinator) prepareIncarnation(ctx context.Context, db *gorm.DB) (HomeIncarnationID, error) {
+	if _, errEnsure := c.repo.EnsureLifecycleConfig(ctx, c.heartbeatTimeout); errEnsure != nil {
+		return HomeIncarnationID{}, errEnsure
+	}
+	if errSeed := runLifecycleTransaction(ctx, db, "coordinator_seed", func(tx *gorm.DB) error {
+		if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ClusterMasterGateRecord{ID: 1}).Error; errCreate != nil {
+			return errCreate
+		}
+		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ClusterRebalanceGateRecord{ID: 1}).Error
+	}); errSeed != nil {
+		return HomeIncarnationID{}, errSeed
+	}
+	return c.repo.RegisterHomeIncarnation(ctx, c.node.IP, c.node.Port, []string{"credential_concurrency_foundation_v1", "credential_concurrency_limits_v2", rebalanceCapability, rebalanceLatencyCapability})
 }
 
 func (c *Coordinator) runStartupRecovery(ctx context.Context, incarnation HomeIncarnationID) error {
@@ -358,10 +381,50 @@ func (c *Coordinator) runHeartbeatLoop(ctx context.Context, elections chan<- ele
 	}
 }
 
-// Only retry known transient failures. Invalid identities and fencing are final.
+// Call only for reads or operations that can safely replay after an ambiguous
+// response. A persistent outage must still stop startup or event processing.
+func retryClusterOperation(ctx context.Context, operation string, run func() error) error {
+	for attempt := 1; ; attempt++ {
+		if errContext := ctx.Err(); errContext != nil {
+			return errContext
+		}
+		err := run()
+		if err == nil || attempt >= 3 || ctx.Err() != nil || !retryableCoordinatorError(err) {
+			return err
+		}
+		log.Warnf("transient cluster database failure | operation=%s retry=%d", operation, attempt)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
+		}
+	}
+}
+
+// A timeout in one branch must not hide a permanent failure in another.
 func retryableCoordinatorError(err error) bool {
-	if errors.Is(err, ErrHomeIncarnationFenced) || errors.Is(err, ErrHomeIncarnationInactive) || errors.Is(err, ErrHomeIncarnationNotFound) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrHomeIncarnationFenced) || errors.Is(err, ErrHomeIncarnationInactive) || errors.Is(err, ErrHomeIncarnationNotFound) {
 		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		causes := joined.Unwrap()
+		deadline := errors.Is(err, context.DeadlineExceeded)
+		for _, cause := range causes {
+			// database/sql may finish automatic rollback before GORM calls
+			// Commit. Only the accompanying deadline makes ErrTxDone transient.
+			if deadline && onlyTxDone(cause) {
+				continue
+			}
+			if !retryableCoordinatorError(cause) {
+				return false
+			}
+		}
+		return len(causes) > 0
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		if _, network := err.(net.Error); !network {
+			return retryableCoordinatorError(cause)
+		}
 	}
 	if IsLifecycleTimeout(err) {
 		return true
@@ -375,8 +438,21 @@ func retryableCoordinatorError(err error) bool {
 		return strings.HasPrefix(pgErr.Code, "08")
 	}
 	var netErr net.Error
-	return errors.As(err, &netErr) || errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) ||
+	// pgx reports a closed connection before send via an unexported
+	// connLockError. Use its retry contract rather than matching log text.
+	return pgconn.SafeToRetry(err) || errors.As(err, &netErr) || errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// Follow single-error wrappers only. errors.Is would also match a nested
+// join containing ErrTxDone alongside an unrelated permanent failure.
+func onlyTxDone(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err == sql.ErrTxDone {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Coordinator) runLifecycleCleanupLoop(ctx context.Context) {

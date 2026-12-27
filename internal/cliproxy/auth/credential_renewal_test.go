@@ -10,6 +10,75 @@ import (
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
+type matchedPluginRefresher struct {
+	refreshTestPluginRefresher
+	provider string
+}
+
+func (p matchedPluginRefresher) CanRefreshAuth(a *sdk.Auth) bool {
+	return a.Provider == p.provider
+}
+
+func TestPluginRenewalWithoutNativeGrant(t *testing.T) {
+	for _, provider := range []string{"claude", "codex"} {
+		t.Run(provider, func(t *testing.T) {
+			now := time.Now().UTC()
+			m := NewManager(nil, nil, nil)
+			t.Cleanup(m.Shutdown)
+			full := &Auth{
+				ID: "plugin", Provider: provider, Status: StatusActive,
+				Attributes: map[string]string{sdk.AttributePluginOwned: "true", sdk.AttributeAuthKind: AuthKindOAuth},
+				Metadata: map[string]any{
+					"access_token": "old", "expired": now.Add(-time.Hour).Format(time.RFC3339),
+					"session_cookie": "grant", "refresh_interval_seconds": 60,
+				},
+			}
+			calls := 0
+			refresh := refreshTestPluginRefresher(func(_ context.Context, target *Auth) (*Auth, bool, error) {
+				calls++
+				if target.Metadata["session_cookie"] != "grant" {
+					t.Fatal("plugin did not receive the full credential")
+				}
+				target.Metadata["access_token"] = "new"
+				target.Metadata["expired"] = now.Add(time.Hour).Format(time.RFC3339)
+				return target, true, nil
+			})
+			m.SetPluginAuthRefresher(matchedPluginRefresher{refresh, "other"})
+			if _, ok := m.nextRefreshCheckAt(now, full, time.Minute); ok || m.ShouldRefreshCredential(full, now) {
+				t.Fatal("unmatched plugin enabled automatic renewal")
+			}
+			m.SetPluginAuthRefresher(matchedPluginRefresher{refresh, provider})
+			native := full.Clone()
+			delete(native.Attributes, sdk.AttributePluginOwned)
+			if _, ok := m.nextRefreshCheckAt(now, native, time.Minute); ok || m.ShouldRefreshCredential(native, now) {
+				t.Fatal("plugin enabled automatic renewal for a native credential")
+			}
+			index := full.Clone()
+			index.Metadata = full.SchedulingMetadata()
+			index.RuntimeProjection = true
+			if _, err := m.Register(t.Context(), index); err != nil {
+				t.Fatal(err)
+			}
+			m.SetFullAuthResolver(&autoRefreshTestResolver{auth: full})
+			loop := newAuthAutoRefreshLoop(m, time.Minute, 1)
+			loop.rebuild(now)
+			if due, ok := loop.peek(); !ok || due.After(now) || !m.ShouldRefreshCredential(full, now) || calls != 0 {
+				t.Fatalf("expected due plugin renewal without execution: scheduled=%t due=%v calls=%d", ok, due, calls)
+			}
+			loop.handleDueAuth(t.Context(), now, index.ID)
+			select {
+			case id := <-loop.jobs:
+				m.refreshAuth(t.Context(), id)
+			default:
+				t.Fatal("plugin renewal was not queued")
+			}
+			if calls != 1 {
+				t.Fatalf("plugin renewals = %d, want 1", calls)
+			}
+		})
+	}
+}
+
 func TestCredentialRefreshFollowsSDKAccessDecision(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	for _, tt := range []struct {
@@ -70,8 +139,7 @@ func TestRejectedGrantRecheckedAtExpiryWithoutAcquisition(t *testing.T) {
 			}
 			a := &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive, Metadata: metadata}
 			ApplyRefreshFailureState(a, errors.New("invalid_grant"), now)
-			policy := sdk.RefreshPolicy{}
-			if next := credentialRefreshCheck(a, now, time.Minute, policy, true).Next; !next.Equal(expires) {
+			if next, _ := nextRefreshCheckAt(now, a, time.Minute); !next.Equal(expires) {
 				t.Fatalf("check = %v, want expiry %v", next, expires)
 			}
 			if !a.policyCredential().AllRefreshGrantsRejected() || a.Unavailable {
@@ -87,7 +155,7 @@ func TestRejectedGrantRecheckedAtExpiryWithoutAcquisition(t *testing.T) {
 				t.Fatal("expected terminal grant result")
 			}
 			ApplyRefreshFailureState(a, err, now)
-			if !a.Unavailable || !RefreshBlocksDispatch(a) || !credentialRefreshCheck(a, now, time.Minute, policy, true).Next.IsZero() {
+			if _, scheduled := nextRefreshCheckAt(now, a, time.Minute); !a.Unavailable || !RefreshBlocksDispatch(a) || scheduled {
 				t.Fatal("expired credential did not stop dispatch and scheduled refresh")
 			}
 		})

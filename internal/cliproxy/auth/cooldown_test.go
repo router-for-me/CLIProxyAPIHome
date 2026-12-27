@@ -1254,7 +1254,10 @@ func TestClearQuotaCooldownClearsOnlyRequestedModel(t *testing.T) {
 
 	persisted := store.persistedSnapshot()
 	stateA := persisted.ModelStates["gpt-a"]
-	if stateA == nil || stateA.Status != StatusActive || stateA.Unavailable || stateA.Quota.Exceeded || !stateA.NextRetryAfter.IsZero() || stateA.LastError != nil {
+	if stateA == nil || stateA.QuotaResetFenceAt.IsZero() || !stateA.QuotaResetFenceAt.Equal(stateA.QuotaResetAt) {
+		t.Fatalf("operator reset did not retain its feedback fence: %+v", stateA)
+	}
+	if stateA.Status != StatusActive || stateA.Unavailable || stateA.Quota.Exceeded || !stateA.NextRetryAfter.IsZero() || stateA.LastError != nil {
 		t.Fatalf("gpt-a state = %#v, want cleared quota cooldown", stateA)
 	}
 	stateB := persisted.ModelStates["gpt-b"]
