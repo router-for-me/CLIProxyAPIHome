@@ -12,18 +12,13 @@ import (
 	"time"
 
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 	misc "github.com/router-for-me/CLIProxyAPIHome/internal/misc"
 	log "github.com/sirupsen/logrus"
 )
 
 // NativeCapabilities preserves tri-state capabilities from the model catalog.
-type NativeCapabilities struct {
-	WebSearch *bool `json:"web_search,omitempty"`
-	// ToolSearch is computed per Claude route for the CPA models payload: true
-	// only when every credential behind the route supports Anthropic native
-	// tool search for the model. It is not part of the static catalog.
-	ToolSearch *bool `json:"tool_search,omitempty"`
-}
+type NativeCapabilities = metadata.NativeCapabilities
 
 // ModelInfo represents information about an available model
 type ModelInfo struct {
@@ -97,23 +92,7 @@ type ModelInfo struct {
 
 // ThinkingSupport describes a model family's supported internal reasoning budget range.
 // Values are interpreted in provider-native token units.
-type ThinkingSupport struct {
-	// Min is the minimum allowed thinking budget (inclusive).
-	Min int `json:"min,omitempty" yaml:"min,omitempty"`
-	// Max is the maximum allowed thinking budget (inclusive).
-	Max int `json:"max,omitempty" yaml:"max,omitempty"`
-	// ZeroAllowed indicates whether 0 is a valid value (to disable thinking).
-	ZeroAllowed bool `json:"zero_allowed,omitempty" yaml:"zero-allowed,omitempty"`
-	// DynamicAllowed indicates whether -1 is a valid value (dynamic thinking budget).
-	DynamicAllowed bool `json:"dynamic_allowed,omitempty" yaml:"dynamic-allowed,omitempty"`
-	// DisableType is the provider-specific setting for explicitly disabling thinking.
-	DisableType string `json:"disable_type,omitempty" yaml:"disable-type,omitempty"`
-	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
-	// When set, the model uses level-based reasoning instead of token budgets.
-	Levels []string `json:"levels,omitempty" yaml:"levels,omitempty"`
-	// Modes declares client work modes, not ordered reasoning effort levels.
-	Modes []string `json:"modes,omitempty" yaml:"modes,omitempty"`
-}
+type ThinkingSupport = metadata.ThinkingSupport
 
 // ModelRegistration tracks a model's availability
 type ModelRegistration struct {
@@ -596,6 +575,9 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 		if capabilities.WebSearch != nil {
 			webSearch := *capabilities.WebSearch
 			capabilities.WebSearch = &webSearch
+		}
+		if capabilities.ToolSearch != nil {
+			capabilities.ToolSearch = new(*capabilities.ToolSearch)
 		}
 		copyModel.NativeCapabilities = &capabilities
 	}

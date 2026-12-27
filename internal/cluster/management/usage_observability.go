@@ -1597,6 +1597,10 @@ func usageRecordSummaryResponse(record *cluster.UsageObservabilityRecord) gin.H 
 		"parent_session_id":    emptyStringAsNil(record.ParentSessionID),
 		"root_session_id":      emptyStringAsNil(record.RootSessionID),
 		"upstream_request_id":  emptyStringAsNil(record.UpstreamRequestID),
+		"account_id":           emptyStringAsNil(record.AccountID),
+		"upstream_endpoint":    emptyStringAsNil(record.UpstreamEndpoint),
+		"upstream_origin":      emptyStringAsNil(record.UpstreamOrigin),
+		"upstream_transport":   emptyStringAsNil(record.UpstreamTransport),
 		"event_type":           emptyStringAsNil(record.EventType),
 		"status":               record.Status,
 		"failed":               record.Failed,
@@ -1765,6 +1769,10 @@ func usageExportRecordMap(record *cluster.UsageObservabilityRecord) map[string]a
 		"parent_session_id":                     emptyStringAsNil(record.ParentSessionID),
 		"root_session_id":                       emptyStringAsNil(record.RootSessionID),
 		"upstream_request_id":                   emptyStringAsNil(record.UpstreamRequestID),
+		"account_id":                            emptyStringAsNil(record.AccountID),
+		"upstream_endpoint":                     emptyStringAsNil(record.UpstreamEndpoint),
+		"upstream_origin":                       emptyStringAsNil(record.UpstreamOrigin),
+		"upstream_transport":                    emptyStringAsNil(record.UpstreamTransport),
 		"event_type":                            emptyStringAsNil(record.EventType),
 		"status":                                record.Status,
 		"failed":                                record.Failed,
@@ -1847,6 +1855,7 @@ func usageExportCSVHeader() []string {
 		"credential_id", "credential_type", "auth_index", "credential_provider", "credential_label", "credential_source", "credential_status", "credential_api_key_preview",
 		"charge_id", "amount", "currency", "billing_basis", "matched_price_rule", "balance_before", "balance_after",
 		"home_ip", "home_port", "cpa_node_id", "cpa_ip", "cpa_port", "cpa_label", "request_log_available", "log_home_ip_required", "error_status_code", "error_message", "error_body_preview",
+		"account_id", "upstream_endpoint", "upstream_origin", "upstream_transport",
 	}
 }
 

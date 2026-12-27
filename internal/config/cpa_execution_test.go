@@ -17,10 +17,11 @@ server:
   response-compression: {enabled: false, min-bytes: 2048}
   shutdown-timeout: 30
   github-token: test-token
-routing: {session-affinity-rebind-on: quota}
+routing: {session-affinity-rebind-on: quota, cooldown: {status-code: 503}}
 client:
   codex:
     optimize-multi-agent-v2: true
+    extra-user-agents: [home-client]
     enable-apply-patch: true
     web-search-result-cache: {enabled: true, ttl: 12h, limit: 42}
   claude: {show-codex-commentary: true}
@@ -66,6 +67,9 @@ oauth:
 	cpa, errParse := cpaconfig.ParseConfigBytes(wire)
 	if errParse != nil {
 		t.Fatal(errParse)
+	}
+	if cpa.CooldownStatusCode != 503 || len(cpa.Client.Codex.ExtraUserAgents) != 1 || cpa.Client.Codex.ExtraUserAgents[0] != "home-client" {
+		t.Fatal("cooldown status or extra Codex client detection was lost")
 	}
 	if !cpa.Client.Codex.OptimizeMultiAgentV2 || !cpa.Client.Codex.EnableApplyPatch || !cpa.Client.Claude.ShowCodexCommentary || cpa.Client.Codex.WebSearchResultCache.Limit != 42 {
 		t.Fatalf("client projection = %+v", cpa.Client)

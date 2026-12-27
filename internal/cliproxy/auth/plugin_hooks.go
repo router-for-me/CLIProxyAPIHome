@@ -2,11 +2,10 @@ package auth
 
 import (
 	"context"
-	"net/http"
 	"strings"
 
-	"github.com/google/uuid"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	executor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -29,9 +28,9 @@ func (m *Manager) SetPluginAuthRefresher(refresher PluginAuthRefresher) {
 	if m == nil {
 		return
 	}
-	m.mu.Lock()
+	m.pluginRefresherMu.Lock()
 	m.pluginRefresher = refresher
-	m.mu.Unlock()
+	m.pluginRefresherMu.Unlock()
 }
 
 // SetPluginScheduler sets the optional plugin scheduler.
@@ -48,9 +47,9 @@ func (m *Manager) refreshViaPlugin(ctx context.Context, target *Auth) (*Auth, bo
 	if m == nil || target == nil {
 		return nil, false, nil
 	}
-	m.mu.RLock()
+	m.pluginRefresherMu.RLock()
 	refresher := m.pluginRefresher
-	m.mu.RUnlock()
+	m.pluginRefresherMu.RUnlock()
 	if refresher == nil {
 		return nil, false, nil
 	}
@@ -71,65 +70,6 @@ func (m *Manager) hasPluginScheduler() bool {
 		return state.HasScheduler()
 	}
 	return true
-}
-
-func schedulerAuthCandidates(auths []*Auth) []pluginapi.SchedulerAuthCandidate {
-	if len(auths) == 0 {
-		return nil
-	}
-	out := make([]pluginapi.SchedulerAuthCandidate, 0, len(auths))
-	for _, auth := range auths {
-		if auth == nil {
-			continue
-		}
-		out = append(out, pluginapi.SchedulerAuthCandidate{
-			ID:         auth.ID,
-			Provider:   strings.ToLower(strings.TrimSpace(auth.Provider)),
-			Priority:   authPriority(auth),
-			Status:     string(auth.Status),
-			Attributes: sdk.SchedulerSafeAttributes(auth.Attributes),
-		})
-	}
-	return out
-}
-
-func schedulerProviders(provider string, providers []string) []string {
-	out := make([]string, 0, len(providers)+1)
-	seen := make(map[string]struct{}, len(providers)+1)
-	addProvider := func(value string) {
-		value = strings.ToLower(strings.TrimSpace(value))
-		if value == "" || value == "mixed" {
-			return
-		}
-		if _, ok := seen[value]; ok {
-			return
-		}
-		seen[value] = struct{}{}
-		out = append(out, value)
-	}
-	addProvider(provider)
-	for _, value := range providers {
-		addProvider(value)
-	}
-	return out
-}
-
-func schedulerOptions(opts Options) pluginapi.SchedulerOptions {
-	return pluginapi.SchedulerOptions{
-		Headers:  cloneHTTPHeader(opts.Headers),
-		Metadata: cloneAnyMap(opts.Metadata),
-	}
-}
-
-func cloneHTTPHeader(in http.Header) map[string][]string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string][]string, len(in))
-	for key, values := range in {
-		out[key] = append([]string(nil), values...)
-	}
-	return out
 }
 
 func cloneAnyMap(in map[string]any) map[string]any {
@@ -212,95 +152,45 @@ func (m *Manager) pickViaBuiltinScheduler(ctx context.Context, strategy schedule
 }
 
 func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts Options, tried map[string]struct{}, candidates []*Auth, affinity *SessionAffinitySelector) (selectedAuth *Auth, excludedAuthIDs map[string]struct{}, delegated bool, err error) {
+	delete(opts.Metadata, pluginapi.SelectionIDMetadataKey)
 	if scheduler == nil || len(candidates) == 0 {
-		delete(opts.Metadata, pluginapi.SelectionIDMetadataKey)
 		return nil, nil, false, nil
 	}
-	if state, ok := scheduler.(pluginSchedulerState); ok && !state.HasScheduler() {
-		delete(opts.Metadata, pluginapi.SelectionIDMetadataKey)
-		return nil, nil, false, nil
-	}
-	builtinCandidates := candidates
-	// Scope the plugin's view independently from the session selector's pool.
-	across, wantsAcross := scheduler.(interface{ SchedulerWantsAcrossPriorities() bool })
-	if !wantsAcross || !across.SchedulerWantsAcrossPriorities() {
-		highest := authPriority(candidates[0])
-		for _, candidate := range candidates[1:] {
-			if priority := authPriority(candidate); priority > highest {
-				highest = priority
-			}
+	plan := sdk.NewPluginSchedulerPlan(scheduler)
+	views := make([]*sdk.Auth, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate != nil {
+			views = append(views, &sdk.Auth{ID: candidate.ID, Provider: candidate.Provider, Status: sdk.Status(candidate.Status), Attributes: candidate.Attributes})
 		}
-		priorityCandidates := make([]*Auth, 0, len(candidates))
-		for _, candidate := range candidates {
-			if authPriority(candidate) == highest {
-				priorityCandidates = append(priorityCandidates, candidate)
-			}
-		}
-		candidates = priorityCandidates
 	}
-	if opts.Metadata == nil {
-		opts.Metadata = make(map[string]any)
-	}
-	opts.Metadata[pluginapi.SelectionIDMetadataKey] = uuid.NewString()
-	defer func() {
-		if err != nil || selectedAuth == nil {
-			delete(opts.Metadata, pluginapi.SelectionIDMetadataKey)
-		}
-	}()
-	providerKey := strings.ToLower(strings.TrimSpace(provider))
-	requestProvider := providerKey
-	if providerKey == "mixed" {
-		requestProvider = ""
-	}
-	req := pluginapi.SchedulerPickRequest{
-		Provider:   requestProvider,
-		Providers:  schedulerProviders(providerKey, providers),
-		Model:      model,
-		Stream:     opts.Stream,
-		Options:    schedulerOptions(opts),
-		Candidates: schedulerAuthCandidates(candidates),
-	}
-	resp, handled, errPick := scheduler.PickAuth(ctx, req)
+	decision, errPick := plan.Pick(ctx, sdk.PluginSchedulerRequest{
+		Provider: provider, Providers: providers, Model: model, Candidates: views,
+		Options: executor.Options{Stream: opts.Stream, Headers: opts.Headers, Metadata: opts.Metadata},
+	})
 	if errPick != nil {
+		if rejection, ok := sdk.SchedulerRejectionDetails(errPick); ok {
+			return nil, nil, false, &SchedulerRejectError{cause: Error{Code: rejection.RejectCode, Message: rejection.RejectReason}, sdkError: errPick}
+		}
 		return nil, nil, false, errPick
 	}
-	if handled && resp.Handled {
-		if resp.Reject {
-			code := strings.TrimSpace(resp.RejectCode)
-			if code == "" {
-				code = "auth_unavailable"
-			}
-			message := strings.TrimSpace(resp.RejectReason)
-			if message == "" {
-				message = "scheduler rejected candidate selection"
-			}
-			return nil, nil, false, &SchedulerRejectError{cause: Error{Code: code, Message: message}}
+	defer func() {
+		if selectedAuth != nil && err == nil && decision.SelectionID != "" && opts.Metadata != nil {
+			opts.Metadata[pluginapi.SelectionIDMetadataKey] = decision.SelectionID
 		}
-		if selected := pickSchedulerAuthByID(candidates, resp.AuthID); selected != nil {
-			return selected, nil, false, nil
-		}
+	}()
+	if decision.Auth != nil {
+		return pickSchedulerAuthByID(candidates, decision.Auth.ID), nil, false, nil
 	}
-
-	var excluded map[string]struct{}
-	for _, id := range resp.ExcludeCandidates {
-		if id = strings.TrimSpace(id); id != "" {
-			if excluded == nil {
-				excluded = make(map[string]struct{}, len(resp.ExcludeCandidates))
-			}
-			excluded[id] = struct{}{}
-		}
-	}
-	if !handled || !resp.Handled {
+	excluded := decision.Excluded
+	strategy, okStrategy := builtinSchedulerStrategy(decision.DelegateBuiltin)
+	if !okStrategy {
 		return nil, excluded, false, nil
 	}
-	strategy, okStrategy := builtinSchedulerStrategy(resp.DelegateBuiltin)
-	if !okStrategy {
-		return nil, nil, false, nil
-	}
+	providerKey := strings.ToLower(strings.TrimSpace(provider))
 	if affinity != nil && affinity.rebindMode(model) != "never" && len(excludedConcurrencyCandidatesFromOptions(opts)) > 0 {
 		return nil, excluded, false, nil
 	}
-	eligible := filterPluginExcludedAuths(builtinCandidates, excluded)
+	eligible := filterPluginExcludedAuths(candidates, excluded)
 	if len(eligible) == 0 {
 		// Preserve the selected strategy when Dispatch checks for cooling candidates.
 		return nil, excluded, true, nil

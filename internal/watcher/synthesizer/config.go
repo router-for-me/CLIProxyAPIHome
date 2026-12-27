@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/synthesis"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
@@ -90,6 +91,7 @@ func (s *ConfigSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth,
 			entry := &cfg.VertexCompatAPIKey[i]
 			id, source = entry.ID, entry
 			models = buildConfigModels(entry.Models, "google", "vertex", ctx.Now)
+			modelconfig.ApplyVertexCapabilities(models, entry)
 		case "openai-compatibility":
 			group := &cfg.OpenAICompatibility[i]
 			id, source = group.ID, group
@@ -285,7 +287,7 @@ func buildOpenAICompatibilityModels(models []appconfig.OpenAICompatibilityModel,
 			continue
 		}
 		seen[key] = struct{}{}
-		thinking := modelconfig.NormalizeThinkingSupport(model.Thinking)
+		thinking := metadata.NormalizeThinkingSupport(model.Thinking)
 		if thinking == nil && !model.Image {
 			thinking = &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}}
 		}

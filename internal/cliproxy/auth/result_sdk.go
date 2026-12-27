@@ -88,15 +88,16 @@ func sdkModelState(state *ModelState) *sdk.ModelState {
 		}
 	}
 	return &sdk.ModelState{
-		Status:         sdk.Status(state.Status),
-		StatusMessage:  state.StatusMessage,
-		Unavailable:    unavailable,
-		NextRetryAfter: state.NextRetryAfter,
-		LastError:      diagnostic,
-		Quota:          sdkQuota(state.Quota),
-		UpdatedAt:      state.UpdatedAt,
-		LastObservedAt: state.LastObservedAt,
-		QuotaResetAt:   state.QuotaResetAt,
+		Status:            sdk.Status(state.Status),
+		StatusMessage:     state.StatusMessage,
+		Unavailable:       unavailable,
+		NextRetryAfter:    state.NextRetryAfter,
+		LastError:         diagnostic,
+		Quota:             sdkQuota(state.Quota),
+		UpdatedAt:         state.UpdatedAt,
+		LastObservedAt:    state.LastObservedAt,
+		QuotaResetAt:      state.QuotaResetAt,
+		QuotaResetFenceAt: state.QuotaResetFenceAt,
 	}
 }
 
@@ -179,6 +180,7 @@ func copySDKModelAvailability(a *Auth, s *sdk.Auth) {
 		}
 		y := ensureModelState(a, id)
 		y.UpdatedAt, y.LastObservedAt, y.QuotaResetAt = x.UpdatedAt, x.LastObservedAt, x.QuotaResetAt
+		y.QuotaResetFenceAt = x.QuotaResetFenceAt
 		y.Status = Status(x.Status)
 		y.StatusMessage = x.StatusMessage
 		y.Unavailable = x.Unavailable

@@ -124,6 +124,7 @@ type Manager struct {
 
 	rtProvider         RoundTripperProvider
 	fullResolver       FullAuthResolver
+	pluginRefresherMu  sync.RWMutex // Refresh checks may already hold mu for reading or writing.
 	pluginRefresher    PluginAuthRefresher
 	pluginScheduler    PluginScheduler
 	autoRefreshHandler func(context.Context, *Auth) error
@@ -2360,10 +2361,7 @@ func (m *Manager) executionModelCandidates(auth *Auth, routeModel string) []stri
 
 // shouldRefresh reports whether should refresh.
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
-	if m.shouldSkipAntigravityTOSRefresh(a) {
-		return false
-	}
-	check := credentialRefreshCheck(a, now, refreshCheckInterval, m.RefreshPolicy(), false)
+	check := m.credentialRefreshCheck(a, now, refreshCheckInterval, false)
 	if check.EvaluateRuntime {
 		return a.Runtime.(RefreshEvaluator).ShouldRefresh(now, a)
 	}
@@ -2416,7 +2414,10 @@ func metaBoolValue(meta map[string]any, key string) bool {
 func (m *Manager) RefreshPolicy() sdk.RefreshPolicy {
 	if m != nil {
 		if cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config); cfg != nil {
-			return cfg.CredentialRefresh
+			policy := cfg.CredentialRefresh
+			// Programmatic configurations may not have passed through YAML projection.
+			policy.SkipAntigravityTOS = policy.SkipAntigravityTOS || cfg.Antigravity.SkipRefreshOnTOSViolation
+			return policy
 		}
 	}
 	return sdk.RefreshPolicy{}

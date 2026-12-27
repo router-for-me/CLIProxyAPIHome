@@ -10,6 +10,7 @@ import "github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 // Example services: zenmux.ai and similar Vertex-compatible providers.
 type VertexCompatKey struct {
 	CredentialConfig `yaml:",inline" json:"-"`
+	AccountID        string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 	// ID is the immutable credential identity.
 	ID string `yaml:"id,omitempty" json:"id,omitempty"`
 	// UUID is accepted for backward-compatible input and normalized to ID.
@@ -36,6 +37,10 @@ type VertexCompatKey struct {
 	// Headers optionally adds extra HTTP headers for requests sent with this key.
 	// Commonly used for cookies, user-agent, and other authentication headers.
 	Headers map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+
+	// OpenAPI selects the default endpoint when a model has no explicit override.
+	OpenAPI         *bool  `yaml:"openapi,omitempty" json:"openapi,omitempty"`
+	OpenAPILocation string `yaml:"openapi-location,omitempty" json:"openapi-location,omitempty"`
 
 	// Models defines the model configurations including aliases for routing.
 	Models []VertexCompatModel `yaml:"models,omitempty" json:"models,omitempty"`
