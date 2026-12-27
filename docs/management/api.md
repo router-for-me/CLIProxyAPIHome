@@ -1625,6 +1625,8 @@ Query parameters:
 | `limit` | integer | Optional page size. Default `50`, max `200`. |
 | `offset` | integer | Optional page offset. Negative values normalize to `0`. |
 
+For legacy charges with an empty diagnostic, `matched_price_rule = default:zero` and a zero amount, the admin list returns `cost_diagnostic: unpriced_model` and `cost_diagnostic_inferred: true`. Filters and counts include these rows. This does not change stored snapshots or charges.
+
 Admin charge responses also include immutable charge-time fields: `billed_cache_read_tokens`, `billed_cache_write_tokens`, and `billed_reasoning_tokens` (the canonical buckets priced for complete v2 accounting, `null` for legacy accounting), and `cost_breakdown` (`{ "request": number, "items": { "<bucket>": { "tokens", "price_per_million", "cost" } }, "total": number }`). Charge amounts, balance deltas, and balances are quantized to 8 decimal places before they are stored, so `cost_breakdown.total` equals `amount`.
 
 Admin charge responses also include `base_amount` (the list value after rule multipliers and before the user `billing_multiplier`), `billing_multiplier`, and `auth_index` (the serving credential). `amount = round(base_amount * billing_multiplier, 8)`. Summing `base_amount` by `auth_index` values each credential's output independently of customer discounts, while `amount` is the revenue actually charged. `cost_breakdown` carries the same `base_total`, `billing_multiplier`, and the applied `reasoning_effort_multiplier`.
@@ -1912,6 +1914,8 @@ Charge `price_snapshot` audit data includes `requested_service_tier`, optional `
 OpenRouter time-based pricing expressions retain image/audio, reasoning, and cache-write TTL token prices in every branch. Optional token prices use their parent rate when unset and remain free when explicitly zero, including when another branch configures the same dimension.
 
 Creates a server-side, immutable model-price import preview from `source` (`"models.dev"`, `"openrouter"`, `"litellm"`, or `"auto"`). The server fetches and pins the source snapshot or parses an inline `catalog_json`. Clients provide `targets` or set `auto_discover: true`. Discovery combines stored usage and price rules, Copilot and Devin static catalogs, per-credential billing identities (including Devin plugin and legacy routes), and published ACP routes. Each ACP target uses the plugin ID as its provider and the full registered model ID, even before the first request. Clients can also specify matching policy, aliases, row multipliers, and source-match overrides. Invalid request-controlled input returns `422 invalid_import_preview`, a catalog fetch failure returns `502 models_dev_fetch_failed`, and an internal preview persistence failure returns `500 billing_import_preview_failed`. A successful response contains `preview_id`, `preview_revision`, source provenance, `generated_at`, `expires_at`, explicit `atomic: true`, rows, and an exact summary.
+
+Optional `policy.include_cache_prices` defaults to `true`. With `false` the preview keeps the original rates in `official`, sets both final cache rates to zero, and clears the 30m, 1h and 12h overrides on apply. As for manual rules, zero cache-write prices use the ordinary input rate. All-zero rows still follow `include_zero_cost`. Expression rows require review (`cache_exclusion_with_expression`) and cannot be applied with cache exclusion. Invalid inline catalog formats return `422 invalid_import_catalog`.
 
 Auto-discovery accepts up to 10,000 distinct targets across all sources. If the combined set exceeds this limit, Home returns `422 import_target_limit_exceeded` before fetching the pricing catalog and creates no preview. Submit explicit `targets` in smaller batches instead.
 
@@ -3002,6 +3006,12 @@ Response fields:
 | `capabilities.usage_credential_health` | boolean | Whether `GET /usage/health/credentials` is available. |
 | `capabilities.usage_realtime` | boolean | Whether `GET /usage/realtime` is available. |
 | `capabilities.usage_token_breakdown_v2` | boolean | Whether every persisted usage row has the canonical token-accounting v2 breakdown. It remains `false` while the resumable historical backfill is pending. |
+| `capabilities.billing_unpriced_dispatch` | boolean | This node enforces the unpriced-model policy during dispatch, including ACP. Check all scheduling nodes before relying on the policy. |
+| `capabilities.billing_cost_diagnostics` | boolean | Charge diagnostics and server-side filtering are available. |
+| `capabilities.billing_advanced_prices` | boolean | Model price rules support advanced rates, effort multipliers and pricing expressions. |
+| `capabilities.billing_catalog_json` | boolean | Import previews accept inline catalogs. |
+| `capabilities.billing_import_cache_prices` | boolean | Import previews honor `policy.include_cache_prices`. |
+| `capabilities.transaction_details` | boolean | The temporary transaction detail log switch is available. |
 | `capabilities.usage_session_tree` | boolean | Whether `GET /usage/session-tree` on-demand session hierarchy and timeline retrieval is available. |
 | `capabilities.request_log_index` | boolean | Whether `GET /request-logs` is available. |
 | `capabilities.request_events` / `capabilities.requestEvents` | boolean | Whether `GET /request-events` is available. |

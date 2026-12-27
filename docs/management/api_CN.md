@@ -1624,6 +1624,8 @@ Query 参数：
 | `limit` | integer | 可选分页大小；默认 `50`，最大 `200`。 |
 | `offset` | integer | 可选分页偏移；负数会规范化为 `0`。 |
 
+旧扣款的诊断为空、`matched_price_rule` 为 `default:zero` 且金额为零时，管理列表返回 `cost_diagnostic: unpriced_model` 和 `cost_diagnostic_inferred: true`。筛选和总数包含这些记录，原始快照与账本保持不变。
+
 响应结构：
 
 ```json
@@ -1903,6 +1905,8 @@ OpenAI 规定未传 `service_tier` 时为 `auto`；`auto` 是 Home 的内部表�
 OpenRouter 时段定价表达式的每个分支均保留图片/音频、思考及缓存写入 TTL token 单价。可选 token 单价未设置时使用父桶单价，显式为零时保持免费；即使其他分支配置了同一细分维度，也不会漏计。
 
 创建服务端的不可变模型价格导入预览，支持 `source` 为 `"models.dev"`、`"openrouter"`、`"litellm"` 或 `"auto"`。服务端拉取并固定来源快照，也可以直接解析请求中的 `catalog_json`。客户端可提供 `targets` 或设置 `auto_discover: true`。自动发现会合并已有用量与价格规则、Copilot 和 Devin 静态目录、按凭证解析出的计价 ID（含 Devin 插件路由和旧版注册路由），以及已发布的 ACP 路由。ACP 计价目标使用插件 ID 作为 provider，模型名使用完整注册 ID，首次调用前即可导入。客户端还可指定匹配策略、别名、行倍率及来源匹配覆盖。客户端可控的输入无效时返回 `422 invalid_import_preview`，目录拉取失败时返回 `502 models_dev_fetch_failed`，内部 preview 持久化失败时返回 `500 billing_import_preview_failed`。成功响应包含 `preview_id`、`preview_revision`、来源信息、`generated_at`、`expires_at`、明确的 `atomic: true`、行和精确汇总。
+
+可选的 `policy.include_cache_prices` 默认为 `true`。设为 `false` 时，预览保留 `official` 原价，最终缓存读写单价为零，应用时清除 30m、1h、12h 分时覆盖。与手动规则相同，缓存写入单价为零时按普通输入计费。全零规则仍遵循 `include_zero_cost`。含计价表达式的行需复核（`cache_exclusion_with_expression`），排除缓存价格时不可导入。内联目录格式不匹配返回 `422 invalid_import_catalog`。
 
 自动发现合并各来源后最多接受 10,000 个不同的目标。超出上限时，Home 会在拉取定价目录前返回 `422 import_target_limit_exceeded`，不创建预览。此时可显式提供 `targets` 分批导入。
 
@@ -2992,6 +2996,12 @@ Home 管理的 CPA 使用数据库支持的 observation 配置。`credentials.in
 | `capabilities.usage_credential_health` | boolean | 是否支持 `GET /usage/health/credentials`。 |
 | `capabilities.usage_realtime` | boolean | 是否支持 `GET /usage/realtime`。 |
 | `capabilities.usage_token_breakdown_v2` | boolean | 是否所有已持久化 usage 行都具备规范化 Token Accounting v2 明细。可恢复的历史回填未完成时保持 `false`。 |
+| `capabilities.billing_unpriced_dispatch` | boolean | 当前节点在调度时执行未定价模型策略，含 ACP。启用限制前应确认全部调度节点均支持。 |
+| `capabilities.billing_cost_diagnostics` | boolean | 支持扣款费用诊断和服务端筛选。 |
+| `capabilities.billing_advanced_prices` | boolean | 模型价格支持高级单价、推理倍率和计价表达式。 |
+| `capabilities.billing_catalog_json` | boolean | 价格导入预览支持内联目录。 |
+| `capabilities.billing_import_cache_prices` | boolean | 价格导入预览支持 `policy.include_cache_prices`。 |
+| `capabilities.transaction_details` | boolean | 支持临时开启逐笔事务日志。 |
 | `capabilities.usage_session_tree` | boolean | 是否支持 `GET /usage/session-tree` 按需获取多层级会话树与时序时间线。 |
 | `capabilities.request_log_index` | boolean | 是否支持 `GET /request-logs`。 |
 | `capabilities.request_events` / `capabilities.requestEvents` | boolean | 是否支持 `GET /request-events`。 |

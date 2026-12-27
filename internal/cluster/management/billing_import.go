@@ -68,6 +68,10 @@ func (h *Handler) PreviewBillingModelPriceImport(c *gin.Context) {
 	}
 	catalog, errCatalog := h.resolveBillingModelPriceImportCatalog(ctx, body)
 	if errCatalog != nil {
+		if len(bytesTrimSpace(body.CatalogJSON)) > 0 {
+			respondError(c, http.StatusUnprocessableEntity, "invalid_import_catalog", errors.New("catalog does not match the selected source"))
+			return
+		}
 		respondError(c, http.StatusBadGateway, "models_dev_fetch_failed", errCatalog)
 		return
 	}

@@ -1,54 +1,23 @@
 name: docker-image
 
 on:
-  push:
-    tags:
-      - v*
+  workflow_call:
+    inputs:
+      panel_commit:
+        required: true
+        type: string
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: true
+      DOCKERHUB_TOKEN:
+        required: true
 
 env:
   APP_NAME: CLIProxyAPIHome
   DOCKERHUB_REPO: eceasy/cli-proxy-api-home
-  PANEL_REPOSITORY: router-for-me/Home-Management-Center
 
 jobs:
-  build-management-panel:
-    name: build embedded management panel
-    runs-on: ubuntu-latest
-    steps:
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.3.0'
-      - name: Check panel repository token
-        env:
-          PANEL_REPOSITORY_TOKEN: ${{ secrets.HOME_MANAGEMENT_CENTER_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${PANEL_REPOSITORY_TOKEN}" ]]; then
-            echo "HOME_MANAGEMENT_CENTER_TOKEN secret is required to read ${PANEL_REPOSITORY}" >&2
-            exit 1
-          fi
-      - name: Build embedded management panel
-        env:
-          GH_TOKEN: ${{ secrets.HOME_MANAGEMENT_CENTER_TOKEN }}
-        run: |
-          set -euo pipefail
-          gh repo clone "${PANEL_REPOSITORY}" /tmp/home-management-center -- --depth 1
-          cd /tmp/home-management-center
-          bun install --frozen-lockfile
-          bun run build:embedded
-          rm -rf "${GITHUB_WORKSPACE}/internal/managementasset/static"
-          mkdir -p "${GITHUB_WORKSPACE}/internal/managementasset/static"
-          touch "${GITHUB_WORKSPACE}/internal/managementasset/static/.gitkeep"
-          cp -R dist/. "${GITHUB_WORKSPACE}/internal/managementasset/static/"
-          test -s "${GITHUB_WORKSPACE}/internal/managementasset/static/management.html"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: management-panel-static
-          path: internal/managementasset/static/**
-          if-no-files-found: error
-
   docker_amd64:
-    needs: build-management-panel
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -62,7 +31,12 @@ jobs:
           name: management-panel-static
           path: internal/managementasset/static
       - name: Verify embedded management panel
-        run: test -s internal/managementasset/static/management.html
+        working-directory: internal/managementasset/static
+        env:
+          PANEL_COMMIT: ${{ inputs.panel_commit }}
+        run: |
+          test -s management.html
+          jq -e --arg commit "$PANEL_COMMIT" '.git.commit == $commit' panel-manifest.json
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Login to DockerHub
@@ -81,6 +55,8 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
+          labels: |
+            io.router-for-me.home-management-center.revision=${{ inputs.panel_commit }}
           build-args: |
             VERSION=${{ env.VERSION }}
             COMMIT=${{ env.COMMIT }}
@@ -90,7 +66,6 @@ jobs:
             ${{ env.DOCKERHUB_REPO }}:${{ env.VERSION }}-amd64
 
   docker_arm64:
-    needs: build-management-panel
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout
@@ -104,7 +79,12 @@ jobs:
           name: management-panel-static
           path: internal/managementasset/static
       - name: Verify embedded management panel
-        run: test -s internal/managementasset/static/management.html
+        working-directory: internal/managementasset/static
+        env:
+          PANEL_COMMIT: ${{ inputs.panel_commit }}
+        run: |
+          test -s management.html
+          jq -e --arg commit "$PANEL_COMMIT" '.git.commit == $commit' panel-manifest.json
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Login to DockerHub
@@ -123,6 +103,8 @@ jobs:
           context: .
           platforms: linux/arm64
           push: true
+          labels: |
+            io.router-for-me.home-management-center.revision=${{ inputs.panel_commit }}
           build-args: |
             VERSION=${{ env.VERSION }}
             COMMIT=${{ env.COMMIT }}

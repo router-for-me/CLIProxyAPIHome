@@ -127,6 +127,8 @@ type BillingChargeRecord struct {
 	CostDiagnostic    string  `gorm:"column:cost_diagnostic;not null;default:'';index"`
 	PriceSnapshot     JSONB   `gorm:"column:price_snapshot;not null"`
 	RequestSummary    string  `gorm:"column:request_summary;type:text"`
+	// Set only when projecting a legacy charge for display.
+	CostDiagnosticInferred bool `gorm:"-" json:"-"`
 	// Display-only cache split filled by ListBillingCharges from the linked usage
 	// row's v2 token accounting; nil when the split is unknown.
 	CacheReadTokens  *int64 `gorm:"-"`
@@ -585,6 +587,10 @@ func (r *Repository) ListBillingCharges(ctx context.Context, query BillingCharge
 	records := make([]BillingChargeRecord, len(rows))
 	for index, row := range rows {
 		records[index] = row.BillingChargeRecord
+		if row.CostDiagnostic == "" && row.MatchedPriceRule == "default:zero" && row.Amount == 0 {
+			records[index].CostDiagnostic = BillingCostDiagnosticUnpricedModel
+			records[index].CostDiagnosticInferred = true
+		}
 		records[index].InputTokens = row.DisplayInputTokens
 		records[index].OutputTokens = row.DisplayOutputTokens
 		records[index].CacheReadTokens = row.DisplayCacheReadTokens
@@ -1126,10 +1132,15 @@ func billingChargeQueryScope(scope *gorm.DB, query BillingChargeQuery) *gorm.DB 
 	if authIndex := strings.TrimSpace(query.AuthIndex); authIndex != "" {
 		scope = scope.Where(`"billing_charge"."auth_index" = ?`, authIndex)
 	}
+	// Older snapshots have an empty diagnostic. Apply the same inference as
+	// ListBillingCharges before counting and paging, without rewriting the ledger.
+	const legacyUnpriced = `("billing_charge"."cost_diagnostic" = '' AND "billing_charge"."matched_price_rule" = 'default:zero' AND "billing_charge"."amount" = 0)`
 	switch diagnostic := strings.ToLower(strings.TrimSpace(query.CostDiagnostic)); diagnostic {
 	case "":
 	case "any":
-		scope = scope.Where(`"billing_charge"."cost_diagnostic" <> ''`)
+		scope = scope.Where(`("billing_charge"."cost_diagnostic" <> '' OR ` + legacyUnpriced + `)`)
+	case BillingCostDiagnosticUnpricedModel:
+		scope = scope.Where(`("billing_charge"."cost_diagnostic" = ? OR `+legacyUnpriced+`)`, diagnostic)
 	default:
 		scope = scope.Where(`"billing_charge"."cost_diagnostic" = ?`, diagnostic)
 	}

@@ -1197,3 +1197,52 @@ func TestPreviewAndApplyBillingModelPriceImportOpenRouterAndLiteLLM(t *testing.T
 		t.Fatalf("LiteLLM preview rows = %#v", llPreview.Rows)
 	}
 }
+
+func TestBillingChargeInferredDiagnosticIsAdminOnly(t *testing.T) {
+	record := &cluster.BillingChargeRecord{CostDiagnostic: cluster.BillingCostDiagnosticUnpricedModel}
+	if _, ok := billingChargeResponse(record, true)["cost_diagnostic_inferred"]; ok {
+		t.Fatal("a recorded diagnostic was marked as inferred")
+	}
+	record.CostDiagnosticInferred = true
+	if admin := billingChargeResponse(record, true); admin["cost_diagnostic_inferred"] != true || admin["cost_diagnostic"] != record.CostDiagnostic {
+		t.Fatal("missing admin diagnostic or provenance")
+	}
+	user := billingChargeResponse(record, false)
+	for _, key := range []string{"cost_diagnostic", "cost_diagnostic_inferred"} {
+		if _, ok := user[key]; ok {
+			t.Fatalf("unexpected %s in user response", key)
+		}
+	}
+}
+
+func TestBillingInlineCachePreview(t *testing.T) {
+	handler, closeRepo := newBillingManagementTestHandler(t)
+	defer closeRepo()
+	modelsDev := `{"openai":{"models":{"gpt-import":{"cost":{"input":2,"output":8,"cache_read":0.2,"cache_write":2.5}}}}}`
+	for source, catalog := range map[string]string{
+		"models.dev": modelsDev, "auto": modelsDev,
+		"openrouter": `{"data":[{"id":"openai/gpt-import","pricing":{"prompt":"0.000002","completion":"0.000008","input_cache_read":"0.0000002"}}]}`,
+		"litellm":    `{"gpt-import":{"litellm_provider":"openai","input_cost_per_token":0.000002,"output_cost_per_token":0.000008,"cache_read_input_token_cost":0.0000002}}`,
+	} {
+		for _, include := range []bool{true, false} {
+			body := fmt.Sprintf(`{"source":%q,"catalog_json":%s,"targets":[{"provider":"openai","model":"gpt-import"}],"policy":{"overwrite_mode":"missing","default_multiplier":1,"include_cache_prices":%t}}`, source, catalog, include)
+			res := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(res)
+			c.Request = httptest.NewRequest(http.MethodPost, "/billing/model-prices/import/preview", strings.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			handler.PreviewBillingModelPriceImport(c)
+			var preview cluster.BillingModelPriceImportPreview
+			if err := json.Unmarshal(res.Body.Bytes(), &preview); err != nil || len(preview.Rows) != 1 || preview.Rows[0].Final == nil || preview.Rows[0].Official.CacheRead <= 0 || (preview.Rows[0].Final.CacheRead > 0) != include {
+				t.Fatalf("%s/%t: %s", source, include, res.Body.String())
+			}
+		}
+	}
+	res := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(res)
+	c.Request = httptest.NewRequest(http.MethodPost, "/billing/model-prices/import/preview", strings.NewReader(`{"source":"openrouter","catalog_json":{"data":[]},"targets":[{"provider":"openai","model":"gpt-import"}],"policy":{"overwrite_mode":"missing","default_multiplier":1}}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	handler.PreviewBillingModelPriceImport(c)
+	if res.Code != 422 || !strings.Contains(res.Body.String(), "invalid_import_catalog") {
+		t.Fatal(res.Body.String())
+	}
+}

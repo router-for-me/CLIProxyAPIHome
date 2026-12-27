@@ -108,12 +108,13 @@ type BillingModelPriceImportAlias struct {
 }
 
 type BillingModelPriceImportPolicy struct {
-	OverwriteMode     string                                  `json:"overwrite_mode"`
-	DefaultMultiplier float64                                 `json:"default_multiplier"`
-	MultiplierRules   []BillingModelPriceImportMultiplierRule `json:"multiplier_rules"`
-	Aliases           []BillingModelPriceImportAlias          `json:"aliases"`
-	RowMultipliers    map[string]float64                      `json:"row_multipliers"`
-	IncludeZeroCost   bool                                    `json:"include_zero_cost"`
+	OverwriteMode      string                                  `json:"overwrite_mode"`
+	DefaultMultiplier  float64                                 `json:"default_multiplier"`
+	MultiplierRules    []BillingModelPriceImportMultiplierRule `json:"multiplier_rules"`
+	Aliases            []BillingModelPriceImportAlias          `json:"aliases"`
+	RowMultipliers     map[string]float64                      `json:"row_multipliers"`
+	IncludeCachePrices *bool                                   `json:"include_cache_prices,omitempty"`
+	IncludeZeroCost    bool                                    `json:"include_zero_cost"`
 }
 
 type BillingModelPriceImportMatchOverride struct {
@@ -687,6 +688,16 @@ func billingImportContextBandValidation(bands []BillingModelPriceImportContextBa
 
 func billingImportMatchedRow(rowKey string, target BillingModelPriceImportTarget, match BillingModelPriceImportCatalogModel, band BillingModelPriceImportContextBand, multiplier float64, policy BillingModelPriceImportPolicy, existing *BillingModelPriceRecord, fetchedAt time.Time) BillingModelPriceImportPreviewRow {
 	final := billingImportMultiplyCost(band.Cost, multiplier)
+	if policy.IncludeCachePrices != nil && !*policy.IncludeCachePrices {
+		// Expressions can price cache buckets independently of the columns.
+		if final.PricingExpr != "" {
+			review := billingImportScopedReviewRow(rowKey, target, multiplier, "unsupported", "cache_exclusion_with_expression", nil, band.MinInputTokens)
+			review.MatchedProvider, review.MatchedModel = match.Provider, match.Model
+			return review
+		}
+		final.CacheRead, final.CacheWrite = 0, 0
+		final.CacheWrite30m, final.CacheWrite1h, final.CacheWrite12h = nil, nil, nil
+	}
 	status := "matched"
 	if billingImportZeroCost(final) {
 		status = "zero_cost"
