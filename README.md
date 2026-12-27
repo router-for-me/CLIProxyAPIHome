@@ -57,6 +57,8 @@ Home's source checkout does not include the generated frontend. Neither `go buil
 
 Official releases automate this process: a version tag triggers the frontend build, followed by Home packaging and publication of binaries or Docker images. See the [binary release workflow](.github/workflows/release.yaml) and [Docker workflow](.github/workflows/docker-image.yml) for details.
 
+The release workflow checks out HMC `main` by default. To pin a revision, set the Home repository Actions variable `HOME_MANAGEMENT_CENTER_COMMIT` to a full HMC commit SHA. The workflow checks the revision and file hashes in `panel-manifest.json`. Binaries and Docker images for the same tag share that artifact. Check the revision in the release notes, the `io.router-for-me.home-management-center.revision` image label, or the System Information page.
+
 ## Key Features
 
 - **Scalable Node Management**: Supports connecting an unlimited number of CLIProxyAPI nodes for credential distribution, ideal for large-scale deployments.

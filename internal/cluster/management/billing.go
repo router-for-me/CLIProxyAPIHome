@@ -577,6 +577,9 @@ func billingChargeResponse(record *cluster.BillingChargeRecord, admin bool) gin.
 		response["balance_before"] = record.BalanceBefore
 		response["matched_price_rule"] = record.MatchedPriceRule
 		response["cost_diagnostic"] = record.CostDiagnostic
+		if record.CostDiagnosticInferred {
+			response["cost_diagnostic_inferred"] = true
+		}
 		response["base_amount"] = record.BaseAmount
 		response["billing_multiplier"] = record.BillingMultiplier
 		response["auth_index"] = record.AuthIndex
