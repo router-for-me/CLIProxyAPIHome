@@ -59,13 +59,9 @@ FROM checked c LEFT JOIN refreshed r ON true`
 // A nil secretHash updates only the count. One extended-protocol Sync commits
 // the settings and business statement together, without waiting for Home to
 // receive a response and send COMMIT. Never replay an ambiguous batch.
-func writeHomeNodePostgres(ctx context.Context, db *gorm.DB, pool *sql.DB, home HomeIncarnationID, clientCount int, secretHash *string) (err error) {
-	ctx, cancel := lifecycleContextWithTimeout(ctx, db.DefaultTransactionTimeout)
-	defer cancel()
-	trace := gateTransactionTrace{
-		Interface: db.Logger, operation: "home_client_count", startedAt: time.Now(), connectionSource: "pool",
-		batchDuration: stageUnavailable, beginDuration: stageUnavailable, commitDuration: stageUnavailable, rollbackDuration: stageUnavailable,
-	}
+func writeHomeNodePostgres(ctx context.Context, db *gorm.DB, pool *sql.DB, home HomeIncarnationID, clientCount int, secretHash *string) error {
+	trace := gateTransactionTrace{operation: "home_client_count"}
+	var verdict func([][][]byte) error
 	query := updateHomeClientCountSQL
 	args := [][]byte{[]byte(strings.TrimSpace(home.IP)), []byte(strconv.Itoa(home.Port)),
 		[]byte(home.StartedAt.UTC().Format(time.RFC3339Nano)), []byte(strconv.Itoa(clientCount))}
@@ -74,7 +70,20 @@ func writeHomeNodePostgres(ctx context.Context, db *gorm.DB, pool *sql.DB, home 
 		trace.homeLock.wait, trace.heartbeatDB = stageUnavailable, stageUnavailable
 		query = publishHomeHeartbeatSQL
 		args = append(args, []byte(*secretHash), []byte(HomeIncarnationActive))
+		verdict = trace.homeHeartbeatVerdict
 	}
+	return trace.runLifecycleBatch(ctx, db, pool, lifecycleTimeoutSQL, query, args, verdict)
+}
+
+// Send both statements and Sync before reading any response. The verdict
+// interprets a committed result; a lost reply must never cause a batch replay.
+func (trace *gateTransactionTrace) runLifecycleBatch(ctx context.Context, db *gorm.DB, pool *sql.DB, limits, query string, args [][]byte, verdict func([][][]byte) error) (err error) {
+	ctx, cancel := lifecycleContextWithTimeout(ctx, db.DefaultTransactionTimeout)
+	defer cancel()
+	trace.Interface, trace.startedAt, trace.connectionSource = db.Logger, time.Now(), "pool"
+	trace.batchDuration, trace.beginDuration = stageUnavailable, stageUnavailable
+	trace.commitDuration, trace.rollbackDuration = stageUnavailable, stageUnavailable
+	trace.pool = pool
 	defer func() {
 		if err != nil && ctx.Err() != nil {
 			err = errors.Join(err, ctx.Err())
@@ -82,17 +91,19 @@ func writeHomeNodePostgres(ctx context.Context, db *gorm.DB, pool *sql.DB, home 
 		trace.logResult(err)
 	}()
 	var batch pgconn.Batch
-	batch.ExecParams(lifecycleTimeoutSQL, nil, nil, nil, nil)
+	batch.ExecParams(limits, nil, nil, nil, nil)
 	batch.ExecParams(query, args, nil, nil, nil)
+	startup := postgresTransactionStartup{nowFunc: time.Now}
 	start := time.Now()
-	conn, errConn := pool.Conn(ctx)
+	conn, errConn := pool.Conn(context.WithValue(ctx, postgresTransactionStartupKey{}, &startup))
 	trace.connectionAcquire = time.Since(start)
+	trace.connectDuration = startup.connectDuration
 	if errConn != nil {
 		return errConn
 	}
 	defer func() {
 		if errClose := conn.Close(); errClose != nil {
-			log.Errorf("release Home write connection: %v", errClose)
+			log.Errorf("release lifecycle batch connection: %v", errClose)
 		}
 	}()
 	var results []*pgconn.Result
@@ -100,12 +111,12 @@ func writeHomeNodePostgres(ctx context.Context, db *gorm.DB, pool *sql.DB, home 
 	err = conn.Raw(func(raw any) error {
 		client, ok := raw.(*lifecyclePostgresConn)
 		if !ok {
-			return errors.New("unexpected Home write connector")
+			return errors.New("unexpected lifecycle batch connector")
 		}
 		pg := client.Conn.Conn().PgConn()
 		trace.backendPID = pg.PID()
 		if pg.TxStatus() != 'I' {
-			return errors.New("Home write requires an idle connection")
+			return errors.New("lifecycle batch requires an idle connection")
 		}
 		var errBatch error
 		results, errBatch = pg.ExecBatch(ctx, &batch).ReadAll()
@@ -122,12 +133,12 @@ func writeHomeNodePostgres(ctx context.Context, db *gorm.DB, pool *sql.DB, home 
 		return err
 	}
 	if len(results) != 2 {
-		return errors.New("incomplete Home write batch")
+		return errors.New("incomplete lifecycle batch")
 	}
-	if secretHash == nil {
-		return nil
+	if verdict != nil {
+		return verdict(results[1].Rows)
 	}
-	return trace.homeHeartbeatVerdict(results[1].Rows)
+	return nil
 }
 
 func (t *gateTransactionTrace) homeHeartbeatVerdict(rows [][][]byte) error {
