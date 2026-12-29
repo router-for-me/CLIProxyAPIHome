@@ -210,6 +210,9 @@ func RecordToAuth(record *AuthRecord) (*coreauth.Auth, error) {
 		auth.Attributes, auth.ProxyURL = view.Attributes, view.ProxyURL
 	}
 	auth.OwnerUserID = record.UserID
+	if record.PrivateIdentity != nil && (auth.Provider == "kimi" || auth.Provider == "kimi-ai") {
+		auth.PrivateGrantIdentity = *record.PrivateIdentity
+	}
 	auth.Index = record.Index
 	auth.StateVersion = record.Version
 	auth.CredentialIdentityVersion = quotaCredentialIdentityVersion(*record)
@@ -252,21 +255,18 @@ func (r *Repository) upsertAuthWithResult(ctx context.Context, auth *coreauth.Au
 	result := UpsertResultUnchanged
 	out := record
 	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
-			// Public imports and self-service callbacks must agree even when
-			// two nodes receive the same upstream account under different UUIDs.
-			if identity := privateIdentity(auth); record.UserID == nil && auth.StateVersion == 0 && identity != "" {
+		// Serialize public imports with self-service login on every node.
+		if record.UserID == nil && auth.StateVersion == 0 && auth.AuthKind() != coreauth.AuthKindAPIKey {
+			if identity := privateIdentity(auth); identity != "" {
 				if errLock := lockAPIKeyMutationTransaction(tx); errLock != nil {
 					return errLock
 				}
-				var count int64
-				if errFind := tx.Model(&AuthRecord{}).Where("private_identity = ? AND uuid <> ?", identity, record.UUID).Count(&count).Error; errFind != nil {
-					return errFind
-				}
-				if count != 0 {
-					return ErrAccountConflict
+				if errConflict := checkCredentialConflict(tx, auth, identity); errConflict != nil {
+					return errConflict
 				}
 			}
+		}
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 			if errSeed := seedCodexClaim(tx, auth.Metadata); errSeed != nil {
 				return errSeed
 			}

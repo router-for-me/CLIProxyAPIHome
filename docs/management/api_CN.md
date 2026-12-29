@@ -1037,7 +1037,7 @@ Home 将插件商店凭证加密保存在共享数据库中。Secret 为只写�
 
 ## 私有凭证与固定代理
 
-以下管理操作均使用 `/v8/management` 和管理密钥。用户通过[用户接口](../user/api_CN.md#我的凭证与-codex-oauth)连接 Codex。管理端代理列表沿用现有接口，含敏感代理地址，应限制管理员访问。日志不得记录请求体、授权头、回调地址或未脱敏代理列表。
+以下管理操作均使用 `/v8/management` 和管理密钥。用户通过[用户接口](../user/api_CN.md#我的凭证与-oauth)添加私有凭证，可从 `GET /user/capabilities` 获取已配置的 OAuth 供应商列表。管理端代理列表沿用现有接口，含敏感代理地址，应限制管理员访问。日志不得记录请求体、授权头、回调地址或未脱敏代理列表。
 
 ### 设置代理容量
 
@@ -1089,7 +1089,7 @@ Home 优先检查原绑定。首次分配比较 `(已绑定用户数 + 有效预
 
 普通 `-export` 排除私有凭证、专属 Key 及其并发策略。`-import` 时，省略 `credential-concurrency-policies` 保留所有原策略，提供该段则全量替换公共凭证的策略，`{}` 会清空公共限制。显式填写私有凭证 ID 会导致导入失败并回滚。私有凭证已有的总并发和模型级上限保持不变，管理员仍可通过 `PATCH /credentials/:credential_id/concurrency-policy` 修改。
 
-本地浏览器使用用户网络。Home 为 Codex 换取令牌、刷新和额度采集使用有效的 SOCKS5 传输，绑定缺失或故障时拒绝执行。现有 RESP/mTLS 响应携带凭证级 `ProxyURL`。CPA v8.1.39（`3fd0027da`）可能优先使用请求级代理，HTTP 代理构建失败时可能沿用上下文或默认传输，WebSocket 遇到非法配置时可能保留环境代理或默认连接路径。Home 无法收回已下发的结果或控制已建立的连接。建议将 Home 和 CPA 的网络出口限制到批准的代理地址和必要内部服务，限制可信调用方的代理覆盖能力，并在实际部署验证 HTTP、SSE 和 WebSocket。协议本身不能保证绝对防直连。
+本地浏览器使用用户网络。Home 使用用户绑定的 SOCKS5 代理进行私有凭证授权、令牌刷新及受支持的额度采集，绑定缺失或故障时拒绝执行。现有 RESP/mTLS 响应携带凭证级 `ProxyURL`。CPA v8.1.39（`3fd0027da`）可能优先使用请求级代理，HTTP 代理构建失败时可能沿用上下文或默认传输，WebSocket 遇到非法配置时可能保留环境代理或默认连接路径。Home 无法收回已下发的结果或控制已建立的连接。建议将 Home 和 CPA 的网络出口限制到批准的代理地址和必要内部服务，限制可信调用方的代理覆盖能力，并在实际部署验证 HTTP、SSE 和 WebSocket。协议本身不能保证绝对防直连。
 
 对未经改动的 CPA v8.1.39（`3fd0027da`）做了本地回环测试，覆盖 Codex HTTP、SSE、WebSocket 及流式 WebSocket。每条路径测试三种代理配置，每种发送两次请求，共 24 次。代理正常时两次请求均经过指定 SOCKS5。使用合法地址但端口关闭时请求失败，模拟上游未收到直连请求。直接给执行器传入不支持的代理协议时，四条路径都通过默认网络到达了模拟上游。Home 在调度前拒绝此类地址。CPA 保留的 WebSocket 会话可能复用已选凭证，要求即时撤销时应同时排空这些会话。测试只使用本地模拟服务，生产出口策略仍需单独验证。
 
@@ -2657,7 +2657,7 @@ Google AI Ultra 的客户端密钥、刷新令牌和 DPoP 私钥由 Home 保管�
 }
 ```
 
-Kimi、Kimi AI 和 Meta 返回验证 URL，由 Home 后台设备授权任务完成登录。Meta 在上游提供时额外返回 `user_code`；若没有完整验证 URL，打开 `url` 后输入该代码。GitHub Copilot 用户打开 `url` 并输入返回的 `user_code`。通过 `/oauth/status?state=...` 轮询完成状态，也可调用 `DELETE /oauth/session?state=...` 取消会话。
+Home 在后台完成设备授权。Kimi 和 Kimi AI 用户直接打开返回的 `url`。Home 优先使用 `verification_uri_complete`，缺少该字段时使用 `verification_uri`，即使上游没有单独返回 `user_code` 也可继续。Meta 用户按页面提示输入返回的 `user_code`。GitHub Copilot 用户打开 `url` 并输入返回的 `user_code`。通过 `/oauth/status?state=...` 轮询完成状态，也可调用 `DELETE /oauth/session?state=...` 取消会话。
 
 插件需在 `/plugins` 中满足 `supports_oauth: true`、`effective_enabled: true` 且 `oauth_provider` 非空。插件 provider key 由小写字母、数字、连字符组成；v8 插件收到的回调路由为 `/v8/management/oauth/callback`。缺少 provider 返回 `400 {"error":"provider is required"}`，未知或不可用 provider 返回 `404 {"error":"provider_not_found"}`。
 

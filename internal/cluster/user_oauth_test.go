@@ -233,6 +233,62 @@ func TestPrivateOAuthConcurrentReservation(t *testing.T) {
 	})
 }
 
+func TestPrivateOAuthProviderDeadlines(t *testing.T) {
+	testCredentialStores(t, func(t *testing.T, r *Repository) {
+		ctx := t.Context()
+		p := privateTestProxy(t, r, 1, 1, 0)
+		owner := privateTestUser(t, r, "owner")
+		reservedUntil := func(want time.Time) {
+			t.Helper()
+			var binding UserProxyBinding
+			if errRead := r.db.Where("user_id = ?", owner).Take(&binding).Error; errRead != nil {
+				t.Fatal(errRead)
+			}
+			if binding.ProxyID != p.ID || binding.Status != ProxyReserved || binding.ReservedUntil == nil || !binding.ReservedUntil.Equal(want) {
+				t.Fatalf("reservation deadline = %v, want %v", binding.ReservedUntil, want)
+			}
+		}
+		long, _, errBegin := r.BeginUserOAuth(ctx, owner, "google-ultra", "browser", "")
+		if errBegin != nil {
+			t.Fatal(errBegin)
+		}
+		longDeadline := long.CreatedAt.Add(10 * time.Minute)
+		if errPrepare := r.PrepareUserOAuth(ctx, owner, long.State, nil, longDeadline); errPrepare != nil {
+			t.Fatal(errPrepare)
+		}
+		reservedUntil(longDeadline)
+		short, _, errDevice := r.BeginUserOAuth(ctx, owner, "copilot", "device", "")
+		if errDevice != nil {
+			t.Fatal(errDevice)
+		}
+		for _, invalid := range []time.Time{short.CreatedAt, short.ExpiresAt.Add(time.Minute)} {
+			if errPrepare := r.PrepareUserOAuth(ctx, owner, short.State, nil, invalid); !errors.Is(errPrepare, ErrOAuthSessionNotPending) {
+				t.Fatalf("invalid deadline accepted: %v", errPrepare)
+			}
+		}
+		shortDeadline := short.CreatedAt.Add(2 * time.Minute)
+		if errPrepare := r.PrepareUserOAuth(ctx, owner, short.State, nil, shortDeadline); errPrepare != nil {
+			t.Fatal(errPrepare)
+		}
+		reservedUntil(longDeadline)
+		if errCancel := r.FinishUserOAuth(ctx, owner, long.State, true); errCancel != nil {
+			t.Fatal(errCancel)
+		}
+		reservedUntil(shortDeadline)
+		rejected := errors.New("wrong flow")
+		if _, _, errClaim := r.ClaimUserOAuth(ctx, owner, short.State, func(*OAuthSessionRecord) error { return rejected }); !errors.Is(errClaim, rejected) {
+			t.Fatalf("claim ignored validation: %v", errClaim)
+		}
+		if current, errStatus := r.UserOAuthStatus(ctx, owner, short.State); errStatus != nil || current.Status != "pending" || !current.ExpiresAt.Equal(shortDeadline) {
+			t.Fatalf("invalid callback consumed a pending device grant: %v", errStatus)
+		}
+		if errFinish := r.FinishUserOAuth(ctx, owner, short.State, false); errFinish != nil {
+			t.Fatal(errFinish)
+		}
+		checkOccupancy(t, r, p.ID, 0, 0, 0)
+	})
+}
+
 func TestPrivateOAuthExpiryAndLoad(t *testing.T) {
 	testCredentialStores(t, func(t *testing.T, r *Repository) {
 		ctx := t.Context()
@@ -430,6 +486,99 @@ func TestPrivateKeyIsolationAndReauthorization(t *testing.T) {
 	})
 }
 
+func TestPrivateProviderOwnership(t *testing.T) {
+	testCredentialStores(t, func(t *testing.T, r *Repository) {
+		ctx := t.Context()
+		p := privateTestProxy(t, r, 1, 5, 0)
+		owner, other := privateTestUser(t, r, "owner"), privateTestUser(t, r, "other")
+		for _, tc := range []struct{ provider, field string }{
+			{"codex", "account_id"}, {"claude", "account_uuid"}, {"antigravity", "antigravity_account_binding"},
+			{"google-ultra", "account_id"}, {"xai", "sub"}, {"devin", "user_id"}, {"copilot", "account_id"},
+			{"meta", "email"}, {"kimi", "refresh_token"}, {"kimi-ai", "refresh_token"},
+		} {
+			t.Run(tc.provider, func(t *testing.T) {
+				id := tc.provider + "-private"
+				credential := func(uuid, identity string) *coreauth.Auth {
+					metadata := map[string]any{"type": tc.provider, "auth_kind": "oauth", "access_token": "test-access", "refresh_token": "test-refresh"}
+					metadata[tc.field] = identity
+					return &coreauth.Auth{ID: uuid, Index: uuid, Provider: tc.provider, Status: coreauth.StatusActive, Metadata: metadata}
+				}
+				complete := func(user uint, action, target string, a *coreauth.Auth) error {
+					t.Helper()
+					state := tc.provider + "-" + action
+					provider := tc.provider
+					if target != "" {
+						provider = ""
+					}
+					session, raw, errBegin := r.BeginUserOAuth(ctx, user, provider, state, target)
+					if errBegin != nil || session.Provider != tc.provider || raw != p.ProxyURL {
+						t.Fatalf("begin %s: %v", action, errBegin)
+					}
+					if errPrepare := r.PrepareUserOAuth(ctx, user, state, nil); errPrepare != nil {
+						t.Fatal(errPrepare)
+					}
+					if _, _, errClaim := r.ClaimUserOAuth(ctx, user, state); errClaim != nil {
+						t.Fatal(errClaim)
+					}
+					errSave := r.CompleteUserOAuth(ctx, user, state, a, "key-"+state)
+					if errSave != nil {
+						if errFinish := r.FinishUserOAuth(ctx, user, state, false); errFinish != nil {
+							t.Fatal(errFinish)
+						}
+					}
+					return errSave
+				}
+				if _, errPublic := r.UpsertAuth(ctx, credential(tc.provider+"-public", "public-id"), "upsert"); errPublic != nil {
+					t.Fatal(errPublic)
+				}
+				if errPublic := complete(owner, "duplicate", "", credential(id, "public-id")); !errors.Is(errPublic, ErrAccountConflict) {
+					t.Fatalf("private login with public identity: %v", errPublic)
+				}
+				if errNew := complete(owner, "new", "", credential(id, "same-id")); errNew != nil {
+					t.Fatal(errNew)
+				}
+				if _, errCopy := r.UpsertAuth(ctx, credential(id+"-import", "same-id"), "upsert"); !errors.Is(errCopy, ErrAccountConflict) {
+					t.Fatalf("public import of private identity: %v", errCopy)
+				}
+				if errTake := complete(other, "take", "", credential(id+"-other", "same-id")); !errors.Is(errTake, ErrAccountConflict) {
+					t.Fatalf("account used by another owner: %v", errTake)
+				}
+				if _, _, errMismatch := r.BeginUserOAuth(ctx, owner, "wrong", "bad-"+id, id); !errors.Is(errMismatch, gorm.ErrRecordNotFound) {
+					t.Fatalf("provider override: %v", errMismatch)
+				}
+				if errSwap := complete(owner, "swap", id, credential(id, "different-id")); !errors.Is(errSwap, ErrAccountConflict) {
+					t.Fatalf("account swap: %v", errSwap)
+				}
+				renewed := credential(id, "same-id")
+				renewed.Metadata["access_token"] = "replacement"
+				if errRenew := complete(owner, "renew", id, renewed); errRenew != nil {
+					t.Fatal(errRenew)
+				}
+				rows, errRows := r.UserCredentials(ctx, owner, id)
+				if errRows != nil || len(rows) != 1 || rows[0].Key.APIKey != "key-"+tc.provider+"-new" ||
+					rows[0].Auth.ProxyURL != p.ProxyURL || rows[0].Auth.Metadata["access_token"] != "replacement" {
+					t.Fatalf("reauthorization did not preserve binding: %v", errRows)
+				}
+				if tc.field == "refresh_token" {
+					if rows[0].AccountID != "" {
+						t.Fatal("private grant exposed as an account ID")
+					}
+					if _, _, _, errRotate := r.MutateAuth(ctx, id, "update", func(a *coreauth.Auth) bool {
+						a.Metadata["refresh_token"] = "rotated"
+						return true
+					}); errRotate != nil {
+						t.Fatal(errRotate)
+					}
+					if _, errImport := r.UpsertAuth(ctx, credential(id+"-rotated", "rotated"), "upsert"); !errors.Is(errImport, ErrAccountConflict) {
+						t.Fatalf("public import of rotated grant: %v", errImport)
+					}
+				}
+				assertPrivateScope(t, ctx, r, rows[0].Key.APIKey, id)
+			})
+		}
+	})
+}
+
 func TestPrivateLegacyCodexAccounts(t *testing.T) {
 	testCredentialStores(t, func(t *testing.T, r *Repository) {
 		ctx := t.Context()
@@ -495,8 +644,12 @@ func TestPrivateReauthorizationKeepsCooldown(t *testing.T) {
 			t.Fatal(errLoad)
 		}
 		prior := before.ModelStates["gpt-5"]
-		after := cold.MinimalAuth("alpha")
-		if after == nil || after.ModelStates["gpt-5"] == nil || !after.ModelStates["gpt-5"].Quota.Exceeded ||
+		auths := cold.ListMinimalAuths()
+		if len(auths) != 1 || auths[0].ID != "alpha" {
+			t.Fatal("fresh runtime did not load the reauthorized credential")
+		}
+		after := auths[0]
+		if after.ModelStates["gpt-5"] == nil || !after.ModelStates["gpt-5"].Quota.Exceeded ||
 			!after.ModelStates["gpt-5"].NextRetryAfter.Equal(prior.NextRetryAfter) || len(after.CredentialCooldowns) != len(before.CredentialCooldowns) {
 			t.Fatal("fresh runtime lost the independent quota cooldown")
 		}
@@ -544,7 +697,7 @@ func TestPrivateProxyEventsAcrossRuntimes(t *testing.T) {
 				if errApply := adapter.ApplyEvent(ctx, event); errApply != nil {
 					return errApply
 				}
-				return rt.ApplyClusterAuth(ctx, event.EntityUUID)
+				return rt.ReloadAuths(ctx)
 			})
 			nodes = append(nodes, rt)
 			watchers = append(watchers, watcher)

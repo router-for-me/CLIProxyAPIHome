@@ -215,7 +215,7 @@ The table below is extracted from the User API route group registered by `intern
 
 ### GET `/capabilities`
 
-Reports whether the current Home configuration supports optional email registration, email verification, and password recovery. This route does not expose SMTP settings or user data.
+Reports available email features, model catalog support and OAuth providers for private credentials. The response omits SMTP settings, OAuth client secrets and user data.
 
 Example response:
 
@@ -227,6 +227,7 @@ Example response:
     "password_recovery": true,
     "model_catalog": true
   },
+  "oauth_providers": ["codex", "claude", "antigravity", "xai", "devin", "google-ultra", "kimi", "kimi-ai", "meta", "copilot"],
   "server_info": {
     "home_version": "v1.2.3",
     "home_commit": "abcdef0",
@@ -238,6 +239,8 @@ Example response:
 The three email flags are `false` when `user-email.enabled` is false or the mail configuration is incomplete or invalid. Older Home versions may return `404` because this route does not exist.
 
 `model_catalog` is always `true` on a Home build that serves `/user/models`; it is absent on older builds. Clients should read it instead of calling the catalog route and treating a `404` as an outage.
+
+The top-level `oauth_providers` array lists available providers for [private credentials](#my-credentials-and-oauth). `google-ultra` requires `client-id`, `client-secret` and `client-version` under `oauth.providers.google-ultra`. Older versions may omit this array.
 
 ### POST `/register`
 
@@ -667,37 +670,54 @@ Common errors:
 { "error": "invalid_token", "message": "invalid token" }
 ```
 
-## My credentials and Codex OAuth
+## My credentials and OAuth
 
 These paths use the `/user` base and a valid `Authorization: Bearer <user token>`. Use HTTPS, keep the token out of URLs and discard cached responses on logout. Home obtains the owner from the authenticated session. A missing, public or foreign credential or a foreign OAuth state returns `404`. Request fields cannot select a user, proxy, token, raw credential or key binding.
 
 ### Connect or renew an account
 
-1. Send `POST /oauth/start` with `{"provider":"codex"}`. Codex is currently the only supported provider. For renewal send `POST /credentials/:id/reauthorize` with `{}` instead. The account must match the original identity. The credential ID, owner, enabled state, key and exit remain unchanged. Renewal clears obsolete authentication errors while preserving independent quota and execution cooldowns.
-2. Open the returned `url` in the user's browser. Store `state` only for the current login. The displayed example abbreviates the provider URL and state.
+Send `POST /oauth/start` with a body such as `{"provider":"claude"}`. Omitting `provider` selects `codex`. Choose a provider from `oauth_providers` in `GET /capabilities`, then use the returned `flow` to decide what to display. Keep `state` only for the current login.
+
+| `flow` | Built-in providers | User action |
+| --- | --- | --- |
+| `browser` | `codex`, `claude`, `antigravity`, `xai`, `devin`, `google-ultra` | Open `url`, authorize and submit the redirect URL. |
+| `device` | `kimi`, `kimi-ai`, `meta`, `copilot` | Open `url`, enter `user_code` if prompted and check the session status. |
+
+**Browser login** returns an authorization URL. This Codex example abbreviates the URL and state.
 
 ```json
-{"status":"pending","provider":"codex","state":"example-state","url":"https://auth.openai.com/oauth/authorize?state=example-state&…","expires_at":"2026-12-28T10:20:00Z"}
+{"status":"pending","provider":"codex","flow":"browser","state":"example-state","url":"https://auth.openai.com/oauth/authorize?state=example-state&…","expires_at":"2026-12-28T10:20:00Z"}
 ```
 
-3. When the browser reaches the loopback redirect, copy the complete URL even if the local page cannot load. Send the URL to Home in the JSON body of `POST /oauth/callback`. The URL must use `http://localhost:1455/auth/callback` or `http://127.0.0.1:1455/auth/callback` and contain exactly the expected state. Alternatively send `state` and exactly one of `code` or `error`. Do not place an authorization code in the Home request URL, logs or persistent browser storage.
+Copy the complete redirect URL even if the local page cannot load. Send it in the JSON body of `POST /oauth/callback`. The scheme, host, port and path must match the login's `redirect_uri`. The URL must contain exactly one matching `state`. Codex accepts both `http://localhost:1455/auth/callback` and `http://127.0.0.1:1455/auth/callback`. Alternatively send `state` and exactly one of `code` or `error`. Keep authorization codes out of Home request URLs, logs and persistent browser storage.
 
 ```json
 {"state":"example-state","redirect_url":"http://localhost:1455/auth/callback?code=example-code&state=example-state"}
 ```
 
+A successful callback returns the credential ID. A repeated callback reads the current result.
+
 ```json
 {"status":"complete","provider":"codex","credential_id":"b35c8a12-8f6c-484b-90b8-4ecfa08500be"}
 ```
 
-4. `GET /oauth/status?state=example-state` returns `status`, `provider`, `credential_id` and `expires_at`. Possible states are `starting`, `pending`, `exchanging`, `complete`, `error` and `cancelled`. A repeated callback reads the current result without consuming the code twice. A pending login expires after 20 minutes. Completed results remain queryable for one minute. Recover a completed credential from the list if polling returns `404`. `DELETE /oauth/session?state=example-state` cancels an active login and returns `{"status":"ok"}`.
-5. On success, reveal the dedicated key using the credential ID. Send the key to CPA as a Bearer key. Use the User API session token only for the user workspace.
+**Device login** runs on the Home node that started the session. Home polls the provider and keeps the internal `device_code` private. Kimi and Kimi AI may include the code in `url` and omit `user_code`. Open the URL as returned, including its query parameters. Clients should poll the session status and skip `/oauth/callback`. Start a new login if that node restarts before authorization completes.
+
+```json
+{"status":"pending","provider":"copilot","flow":"device","state":"example-state","url":"https://github.com/login/device","user_code":"ABCD-EFGH","expires_at":"2026-12-28T10:15:00Z"}
+```
+
+**Status and cancellation** work for both flows. `GET /oauth/status?state=example-state` returns `status`, `provider`, `credential_id` and `expires_at`. Possible states are `starting`, `pending`, `exchanging`, `complete`, `error` and `cancelled`. A pending login lasts up to 20 minutes or the provider's shorter lifetime. Completed results remain queryable for one minute. Check the credential list if polling returns `404`. `DELETE /oauth/session?state=example-state` cancels an active login and returns `{"status":"ok"}`.
+
+On success, reveal the dedicated key using the credential ID. Send the key to CPA as a Bearer key. Use the User API session token only for the user workspace.
+
+**Renewal** uses `POST /credentials/:id/reauthorize` with `{}`. Home selects the original provider and requires a matching identity. Renewal preserves the credential ID, owner, enabled state, key and exit. It clears obsolete authentication errors while preserving independent quota and execution cooldowns. Meta identifies the account by the email returned by the provider. Neither Kimi flow supplies a stable account ID. Home can detect reuse of the same grant but cannot match independent grants to an account. Normal token refresh preserves the binding. To sign in to Kimi again, add a new credential and use its new dedicated key. A different grant cannot overwrite the original credential.
 
 The first login reserves one available SOCKS5 exit for the user. Concurrent sessions share the reservation. The first success binds it permanently and atomically creates the credential and its key. Failure, cancellation or expiry releases a reservation after the last active login ends. Deleting all accounts leaves a confirmed binding in place. Only an administrator can change or release it. The provider sign-in page uses the browser's own network.
 
 ### Manage a private credential
 
-`GET /credentials` returns `{"items":[…]}`. `GET /credentials/:id` returns a single item. This example shows a normalized quota window. Unknown times and quantities can be `null`.
+`GET /credentials` returns `{"items":[…]}`. `GET /credentials/:id` returns a single item. This example shows a normalized quota window. Unknown times and quantities can be `null`. `account_id` is an empty string when no displayable identifier is available. Quota collection depends on provider support.
 
 ```json
 {
@@ -722,7 +742,7 @@ The first login reserves one available SOCKS5 exit for the user. Concurrent sess
 
 Dedicated keys are separate from the editable `/api-keys` list. A dedicated key can dispatch only its linked credential. Channel and model groups can narrow this permission. An empty intersection denies access. Disabling the credential, a cooldown, exhausted quota or an unavailable exit does not grant access to other accounts. Existing ordinary keys retain public access only. Model listings apply the same scope. `/billing/overview` and `/billing/charges` remain scoped to the authenticated owner.
 
-`409 account_conflict` means the account is already linked or the renewal identity differs. `400 invalid_callback` means the state or redirect is invalid. A denial returns `400 oauth_denied`. An unsuccessful exchange can return `502 oauth_exchange_failed`. Start another login after a terminal error. `503 account_capacity_exhausted` requires more capacity for new users. `503 account_service_unavailable` requires restoration of the existing service. User responses contain no proxy configuration, OAuth tokens, PKCE verifier or credential file.
+`400 unsupported_provider` indicates an unknown or unconfigured provider. `502 oauth_start_failed` means Home could not start the login. `409 account_conflict` means the account is already linked or the renewal identity differs. `400 invalid_callback` means the state or redirect is invalid. A denial returns `400 oauth_denied`. An unsuccessful exchange can return `502 oauth_exchange_failed`. Start another login after a terminal error. `503 account_capacity_exhausted` requires more capacity for new users. `503 account_service_unavailable` requires restoration of the existing service. User responses contain no proxy configuration, OAuth tokens, PKCE verifier or credential file.
 
 For deployment, migration and CPA egress limitations, see the [management guide](../management/api.md#private-credentials-and-fixed-proxies).
 
@@ -733,6 +753,8 @@ Model catalog routes are under the `/user` base path, so the full paths are `/us
 The two routes answer different questions. `/user/models` answers "what can this cluster serve", which a visitor may ask before holding an account. `/user/models/accessible` answers "what can I call, at what price, and how has it been behaving", which is specific to the caller's API keys and commercial terms.
 
 Neither response includes Management API data, credential identities, node identities, routing details, price rule identifiers, price rule sources, price rule notes, or any other user's data.
+
+When several credentials publish the same model ID, the catalog uses the most recently registered definition for fields such as `display_name` and `context_length`. If credential or channel restrictions apply, Home selects that definition from the clients visible to the caller. Each request still uses the limits of its selected credential.
 
 In v8, model metadata can also come from configured upstream group/key models: `display-name`, positive `max-context-length`, and explicit `thinking` are carried into the runtime catalog. OpenAI-compatible models can additionally specify `image`, `input-modalities`, and `output-modalities`; OAuth aliases can override `display-name`. These settings affect the existing User API response fields rather than adding a new `/v8/user` route. Credential options such as `weight` and `is-compat` are not exposed as user model fields.
 

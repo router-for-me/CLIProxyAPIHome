@@ -46,6 +46,18 @@ func NewModelAccess(authIDs, modelIDs []string, modelAuthIDs map[string][]string
 	return access
 }
 
+// ModelScope reports model membership and whether its clients need filtering.
+// Local executor access never lifts a credential restriction.
+func (a *ModelAccess) ModelScope(modelID string) (allowed, filterClients bool) {
+	if a == nil {
+		return true, false
+	}
+	if !modelAllowedByID(modelID, a.modelIDs) {
+		return false, false
+	}
+	return true, a.authIDs != nil || (len(a.modelAuthIDs) > 0 && a.modelAuthIDs[normalizedAllowedModelID(modelID)] != nil)
+}
+
 // Allows reports whether a credential may expose this public model ID.
 // A nil policy preserves the unscoped catalog used outside database-backed Home.
 func (a *ModelAccess) Allows(authID, modelID string) bool {

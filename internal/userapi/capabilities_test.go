@@ -9,7 +9,8 @@ import (
 )
 
 type userCapabilitiesPayload struct {
-	Capabilities struct {
+	OAuthProviders []string `json:"oauth_providers"`
+	Capabilities   struct {
 		EmailRegistration bool `json:"email_registration"`
 		EmailVerification bool `json:"email_verification"`
 		PasswordRecovery  bool `json:"password_recovery"`
@@ -38,6 +39,11 @@ func TestUserCapabilitiesReflectUsableConfiguration(t *testing.T) {
 			body := getUserCapabilities(t, router)
 			if body.Capabilities.EmailRegistration != test.enabled || body.Capabilities.EmailVerification != test.enabled || body.Capabilities.PasswordRecovery != test.enabled {
 				t.Fatalf("capabilities = %#v, want enabled=%v", body.Capabilities, test.enabled)
+			}
+			for _, provider := range body.OAuthProviders {
+				if provider == "google-ultra" {
+					t.Fatal("unconfigured Google Ultra login was advertised")
+				}
 			}
 			// The catalog is served from the model registry, so it stays
 			// advertised on a Home that cannot send mail at all.

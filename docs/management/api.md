@@ -1038,7 +1038,7 @@ Common errors:
 
 ## Private credentials and fixed proxies
 
-These operations require a management key under `/v8/management`. Users connect Codex accounts through the [User API](../user/api.md#my-credentials-and-codex-oauth). Keep management endpoints and the proxy list behind administrator authentication. The existing list includes sensitive proxy URLs. Do not log request bodies, authorization headers, redirects or the unredacted proxy list.
+These operations require a management key under `/v8/management`. Users connect private accounts through the [User API](../user/api.md#my-credentials-and-oauth). `GET /user/capabilities` lists configured OAuth providers. Keep management endpoints and the proxy list behind administrator authentication. The existing list includes sensitive proxy URLs. Do not log request bodies, authorization headers, redirects or the unredacted proxy list.
 
 ### Provision capacity
 
@@ -1090,7 +1090,7 @@ Use `-db-export <snapshot.zip>` and `-db-import <snapshot.zip>` to preserve priv
 
 Ordinary `-export` omits private credentials, dedicated keys and their concurrency policies. On `-import`, omitting `credential-concurrency-policies` preserves all policies. Supplying it replaces the public set, so `{}` clears public limits. Home rejects an explicit private ID in this section and rolls back the import. Existing private total and per-model limits remain intact. Administrators can still change them with `PATCH /credentials/:credential_id/concurrency-policy`.
 
-The browser uses the user's network. Home selects a valid SOCKS5 transport for Codex exchange, refresh and quota, and rejects missing or unhealthy exits. The existing RESP/mTLS response carries the credential's `ProxyURL`. CPA v8.1.39 (`3fd0027da`) can prefer a request-specific proxy over the credential. Its HTTP client can fall back to the context or default transport on proxy construction errors. Its WebSocket dialer can retain the environment/default path on invalid configuration. Home cannot retract a response already issued or control a live connection. Limit Home and CPA egress to approved proxy destinations plus required internal services, restrict trusted proxy overrides, and verify HTTP, SSE and WebSocket routes in the target deployment. The protocol alone cannot guarantee that all direct egress is blocked.
+The browser uses the user's network. Home uses the assigned SOCKS5 exit for private authorization, token refresh and supported quota checks. It rejects missing or unhealthy exits. The existing RESP/mTLS response carries the credential's `ProxyURL`. CPA v8.1.39 (`3fd0027da`) can prefer a request-specific proxy over the credential. Its HTTP client can fall back to the context or default transport on proxy construction errors. Its WebSocket dialer can retain the environment/default path on invalid configuration. Home cannot retract a response already issued or control a live connection. Limit Home and CPA egress to approved proxy destinations plus required internal services, restrict trusted proxy overrides, and verify HTTP, SSE and WebSocket routes in the target deployment. The protocol alone cannot guarantee that all direct egress is blocked.
 
 A loopback test with unmodified CPA v8.1.39 (`3fd0027da`) exercised Codex HTTP, SSE, WebSocket and streaming WebSocket execution. The test covered three proxy configurations with two requests per transport and configuration, for 24 requests in total. With a working proxy, both requests used the selected SOCKS5 server. A valid URL pointing at a closed port failed without contacting the upstream. An unsupported URL scheme supplied directly to the executor reached the mock upstream through the default network path. Home rejects that URL before dispatch. A retained CPA WebSocket session may reuse a previously selected credential. Drain retained sessions when immediate revocation is required. These checks used a mock upstream and do not establish how the production network is configured.
 
@@ -2667,7 +2667,7 @@ Common response:
 }
 ```
 
-Kimi, Kimi AI, and Meta return a verification URL and complete in Home's background device-flow worker. Meta also returns `user_code` when supplied by the upstream; if there is no complete verification URL, open `url` and enter that code. For GitHub Copilot, open `url` and enter the returned `user_code`. Poll `/oauth/status?state=...` to observe completion or use `DELETE /oauth/session?state=...` to cancel the session.
+Home completes device authorization in the background. For Kimi and Kimi AI, open `url` as returned. Home prefers `verification_uri_complete` and accepts `verification_uri` even when the provider omits a separate `user_code`. For Meta, enter the returned `user_code` if prompted. For GitHub Copilot, open `url` and enter the returned `user_code`. Poll `/oauth/status?state=...` to observe completion or use `DELETE /oauth/session?state=...` to cancel the session.
 
 Plugin providers must appear in `/plugins` with `supports_oauth: true`, `effective_enabled: true`, and a non-empty `oauth_provider`. Plugin provider keys are lowercase letters, digits, or hyphens; v8 plugins receive `/v8/management/oauth/callback` as their callback route. Missing provider returns `400 {"error":"provider is required"}`; unknown/unavailable providers return `404 {"error":"provider_not_found"}`.
 

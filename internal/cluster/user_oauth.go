@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -30,9 +31,13 @@ func (r *Repository) BeginUserOAuth(ctx context.Context, userID uint, provider, 
 		}
 		if authID != "" {
 			var target AuthRecord
-			if errTarget := tx.Select("uuid").Where("uuid = ? AND user_id = ? AND provider = ?", authID, userID, provider).Take(&target).Error; errTarget != nil {
+			if errTarget := tx.Select("provider").Where("uuid = ? AND user_id = ?", authID, userID).Take(&target).Error; errTarget != nil {
 				return errTarget
 			}
+			if provider != "" && provider != target.Provider {
+				return gorm.ErrRecordNotFound
+			}
+			provider = target.Provider
 		}
 		created, errCreate := NewOAuthSessionRecord(provider, state, nil, now)
 		if errCreate != nil {
@@ -83,19 +88,31 @@ func (r *Repository) BeginUserOAuth(ctx context.Context, userID uint, provider, 
 	return session, raw, nil
 }
 
-func (r *Repository) PrepareUserOAuth(ctx context.Context, userID uint, state string, data map[string]any) error {
+// PrepareUserOAuth can shorten a session to match the upstream grant lifetime.
+func (r *Repository) PrepareUserOAuth(ctx context.Context, userID uint, state string, data map[string]any, deadline ...time.Time) error {
 	raw, errMarshal := json.Marshal(data)
 	if errMarshal != nil {
 		return errMarshal
 	}
 	return r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
-		result := tx.Model(&OAuthSessionRecord{}).Where("user_id = ? AND state = ? AND status = ? AND expires_at > ?", userID, state, "starting", now).
-			Updates(map[string]any{"status": "pending", "data": JSONB(raw)})
+		query := tx.Model(&OAuthSessionRecord{}).Where("user_id = ? AND state = ? AND status = ? AND expires_at > ?", userID, state, "starting", now)
+		fields := map[string]any{"status": "pending", "data": JSONB(raw)}
+		if len(deadline) > 0 {
+			if !deadline[0].After(now) {
+				return ErrOAuthSessionNotPending
+			}
+			query = query.Where("expires_at >= ?", deadline[0])
+			fields["expires_at"] = deadline[0]
+		}
+		result := query.Updates(fields)
 		if result.Error != nil {
 			return result.Error
 		}
 		if result.RowsAffected != 1 {
 			return ErrOAuthSessionNotPending
+		}
+		if len(deadline) > 0 {
+			return updateUserReservation(tx, userID, now)
 		}
 		return nil
 	})
@@ -140,13 +157,19 @@ func userLogin(tx *gorm.DB, userID uint, state, status string, now time.Time) (*
 }
 
 // ClaimUserOAuth admits exactly one code exchange, even across different nodes.
-func (r *Repository) ClaimUserOAuth(ctx context.Context, userID uint, state string) (*OAuthSessionRecord, string, error) {
+// Check the stored flow and callback before consuming its one-time state.
+func (r *Repository) ClaimUserOAuth(ctx context.Context, userID uint, state string, checks ...func(*OAuthSessionRecord) error) (*OAuthSessionRecord, string, error) {
 	var session *OAuthSessionRecord
 	var raw string
 	errTx := r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
 		s, p, errLogin := userLogin(tx, userID, state, "pending", now)
 		if errLogin != nil {
 			return errLogin
+		}
+		for _, check := range checks {
+			if errCheck := check(s); errCheck != nil {
+				return errCheck
+			}
 		}
 		session, raw = s, p.ProxyURL
 		result := tx.Model(&OAuthSessionRecord{}).Where("state = ? AND status = ?", state, "pending").Updates(map[string]any{"status": "exchanging", "data": nil})
@@ -178,18 +201,22 @@ func (r *Repository) FinishUserOAuth(ctx context.Context, userID uint, state str
 		if result.RowsAffected == 0 {
 			return nil
 		}
-		// The longest live session determines the reservation expiry.
-		var last OAuthSessionRecord
-		if errLast := tx.Select("expires_at").Where("user_id = ? AND status IN ? AND expires_at > ?", userID, activeUserLogins, now).
-			Order("expires_at DESC").Limit(1).Find(&last).Error; errLast != nil {
-			return errLast
-		}
-		query := tx.Where("user_id = ? AND status = ?", userID, ProxyReserved)
-		if last.ExpiresAt.IsZero() {
-			return query.Delete(&UserProxyBinding{}).Error
-		}
-		return query.Model(&UserProxyBinding{}).Update("reserved_until", last.ExpiresAt).Error
+		return updateUserReservation(tx, userID, now)
 	})
+}
+
+func updateUserReservation(tx *gorm.DB, userID uint, now time.Time) error {
+	// The longest live session determines the reservation expiry.
+	var last OAuthSessionRecord
+	if errLast := tx.Select("expires_at").Where("user_id = ? AND status IN ? AND expires_at > ?", userID, activeUserLogins, now).
+		Order("expires_at DESC").Limit(1).Find(&last).Error; errLast != nil {
+		return errLast
+	}
+	query := tx.Where("user_id = ? AND status = ?", userID, ProxyReserved)
+	if last.ExpiresAt.IsZero() {
+		return query.Delete(&UserProxyBinding{}).Error
+	}
+	return query.Model(&UserProxyBinding{}).Update("reserved_until", last.ExpiresAt).Error
 }
 
 func cancelUserLogins(tx *gorm.DB, userID uint, now time.Time) error {
@@ -224,15 +251,90 @@ func (r *Repository) PurgeUserOAuth(ctx context.Context, _ time.Time, limit int)
 	return count, errTx
 }
 
-func privateIdentity(auth *coreauth.Auth) string {
-	if id := auth.CodexAccountID(); id != "" {
-		return hashValue(strings.ToLower(strings.TrimSpace(auth.Provider) + "\x00" + id))
+// Only SDK-produced identity fields participate in Home's ownership check.
+// Kimi supplies a rotating grant but no account ID. Its device ID is local to
+// one login and cannot establish that another login belongs to the same user.
+var privateAccountFields = map[string][]string{
+	"codex":        {"account_id", "accountId", "chatgpt_account_id", "chatgptAccountId"},
+	"claude":       {"account_uuid"},
+	"antigravity":  {"antigravity_account_binding"},
+	"xai":          {"sub"},
+	"devin":        {"user_id"},
+	"google-ultra": {"account_id"},
+	"copilot":      {"account_id"},
+	"meta":         {"email"},
+}
+
+func privateAccountID(auth *coreauth.Auth) string {
+	for _, field := range privateAccountFields[auth.Provider] {
+		if id, ok := auth.Metadata[field].(string); ok && strings.TrimSpace(id) != "" {
+			return strings.TrimSpace(id)
+		}
 	}
 	return ""
 }
 
-// Legacy public rows have no private identity. Compare only the provider's
-// stable account ID and never use filenames, labels or a client-provided UUID.
+func privateIdentity(auth *coreauth.Auth) string {
+	if auth.Provider == "kimi" || auth.Provider == "kimi-ai" {
+		if auth.OwnerUserID != nil && auth.PrivateGrantIdentity != "" {
+			return auth.PrivateGrantIdentity
+		}
+		token, _ := auth.Metadata["refresh_token"].(string)
+		return sdk.OAuthGrantFingerprint("", token, "", auth.Provider)
+	}
+	id := privateAccountID(auth)
+	if id == "" {
+		return ""
+	}
+	if auth.Provider == "codex" || auth.Provider == "meta" {
+		id = strings.ToLower(id)
+	}
+	return hashValue(auth.Provider + "\x00" + id)
+}
+
+// Serialize public import and private login around the same conflict check.
+// JSON paths are fixed by the server. All values use bound parameters.
+func checkCredentialConflict(tx *gorm.DB, a *coreauth.Auth, identity string) error {
+	field := func(name string) string {
+		if tx.Dialector.Name() == "postgres" {
+			return "NULLIF(trim(auth_json -> 'metadata' ->> '" + name + "'), '')"
+		}
+		return "NULLIF(trim(json_extract(auth_json, '$.metadata." + name + "')), '')"
+	}
+	query := tx.Model(&AuthRecord{}).Where("provider = ? AND uuid <> ?", a.Provider, a.ID)
+	if a.OwnerUserID == nil {
+		query = query.Where("user_id IS NOT NULL")
+	}
+	switch {
+	case a.Provider == "kimi" || a.Provider == "kimi-ai":
+		// A rotated grant may no longer match its original fingerprint.
+		token, _ := a.Metadata["refresh_token"].(string)
+		query = query.Where("private_identity = ? OR "+field("refresh_token")+" = ?", identity, strings.TrimSpace(token))
+	case a.OwnerUserID == nil:
+		query = query.Where("private_identity = ?", identity)
+	default:
+		// Public rows carry only the SDK's original metadata.
+		var fields []string
+		for _, name := range privateAccountFields[a.Provider] {
+			fields = append(fields, field(name))
+		}
+		expr := "COALESCE(" + strings.Join(fields, ", ") + ", '')"
+		id := privateAccountID(a)
+		if a.Provider == "codex" || a.Provider == "meta" {
+			expr, id = "lower("+expr+")", strings.ToLower(id)
+		}
+		query = query.Where("private_identity = ? OR (user_id IS NULL AND "+expr+" = ?)", identity, id)
+	}
+	var found []string
+	if errFind := query.Limit(1).Pluck("uuid", &found).Error; errFind != nil {
+		return errFind
+	}
+	if len(found) != 0 {
+		return ErrAccountConflict
+	}
+	return nil
+}
+
 func checkAccountIdentity(tx *gorm.DB, auth *coreauth.Auth, reauthorizing bool, now time.Time) error {
 	identity := privateIdentity(auth)
 	if identity == "" {
@@ -267,24 +369,7 @@ func checkAccountIdentity(tx *gorm.DB, auth *coreauth.Auth, reauthorizing bool, 
 		*auth = *merged
 		return nil
 	}
-	var count int64
-	// Match CodexAccountID's precedence for pre-ownership public credentials.
-	var fields []string
-	for _, name := range []string{"account_id", "accountId", "chatgpt_account_id", "chatgptAccountId"} {
-		field := "json_extract(auth_json, '$.metadata." + name + "')"
-		if tx.Dialector.Name() == "postgres" {
-			field = "auth_json -> 'metadata' ->> '" + name + "'"
-		}
-		fields = append(fields, "NULLIF(trim("+field+"), '')")
-	}
-	accountExpr := "lower(COALESCE(" + strings.Join(fields, ", ") + "))"
-	if errFind := tx.Model(&AuthRecord{}).Where("provider = ? AND (private_identity = ? OR (user_id IS NULL AND "+accountExpr+" = ?))", auth.Provider, identity, strings.ToLower(auth.CodexAccountID())).Count(&count).Error; errFind != nil {
-		return errFind
-	}
-	if count > 0 {
-		return ErrAccountConflict
-	}
-	return nil
+	return checkCredentialConflict(tx, auth, identity)
 }
 
 func (r *Repository) CompleteUserOAuth(ctx context.Context, userID uint, state string, auth *coreauth.Auth, key string) error {

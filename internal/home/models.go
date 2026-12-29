@@ -302,7 +302,7 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 		configModels = modelInfosFromAuthMetadata(a, homeConfigModelsMetadataKey)
 	}
 	if a.OwnerUserID != nil {
-		// Private Codex accounts use the built-in catalog without plugin discovery.
+		// Private accounts use the built-in catalog without plugin discovery.
 		plugins = nil
 	}
 	if plugins != nil {

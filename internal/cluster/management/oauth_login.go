@@ -14,8 +14,8 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
-	copilotauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/copilot"
 	cpaAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/util"
@@ -67,130 +67,70 @@ func (h *Handler) requestBrowserLogin(c *gin.Context, provider string) {
 	c.JSON(http.StatusOK, response)
 }
 
-// RequestKimiToken handles request kimi token.
+// RequestKimiToken also accepts the legacy request without a provider.
 func (h *Handler) RequestKimiToken(c *gin.Context) {
-	// Resolve credential context before calling upstream OAuth services.
-
-	ctx, cancel := context.WithTimeout(requestContextOrBackground(c), 30*time.Second)
-	defer cancel()
-
-	state, errState := generateOAuthState("kmi")
-	if errState != nil {
-		log.Errorf("cluster oauth: failed to generate kimi state: %v", errState)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
-		return
-	}
-
-	provider, domain := "kimi", cpasdkauth.KimiDefaultDomain
+	provider := "kimi"
 	if strings.EqualFold(strings.TrimSpace(c.Query("provider")), "kimi-ai") {
-		provider, domain = "kimi-ai", cpasdkauth.KimiAIDomain
+		provider = "kimi-ai"
 	}
-	kimiAuth := cpasdkauth.NewKimiLogin(h.oauthConfig().ProviderGrantConfig(), domain)
-	deviceFlow, errDevice := kimiAuth.StartDeviceFlow(ctx)
-	if errDevice != nil {
-		log.Errorf("cluster oauth: failed to start kimi device flow: %v", errDevice)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
-		return
-	}
-	authURL := strings.TrimSpace(deviceFlow.VerificationURIComplete)
-	if authURL == "" {
-		authURL = strings.TrimSpace(deviceFlow.VerificationURI)
-	}
-
-	if errRegister := h.registerOAuthSession(c, provider, state, map[string]any{
-		"device_code": deviceFlow.DeviceCode,
-		"user_code":   deviceFlow.UserCode,
-	}); errRegister != nil {
-		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errRegister)
-		return
-	}
-
-	go h.waitForKimiAuthorization(state, kimiAuth, deviceFlow, provider, domain)
-
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": authURL, "state": state})
+	h.requestDeviceLogin(c, provider)
 }
 
-// RequestMetaToken handles request Meta token.
-func (h *Handler) RequestMetaToken(c *gin.Context) {
-
+func (h *Handler) requestDeviceLogin(c *gin.Context, provider string) {
 	ctx, cancel := context.WithTimeout(requestContextOrBackground(c), 30*time.Second)
 	defer cancel()
-
-	state, errState := generateOAuthState("mta")
-	if errState != nil {
-		log.Errorf("cluster oauth: failed to generate meta state: %v", errState)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
-		return
+	prefix := "kmi"
+	var client *http.Client
+	if provider == "copilot" {
+		prefix, client = "cpl", h.oauthHTTPClient()
+	} else if provider == "meta" {
+		prefix = "mta"
 	}
-
-	metaAuth := cpasdkauth.NewMetaLogin(h.oauthConfig().ProviderGrantConfig())
-	deviceFlow, errDevice := metaAuth.StartDeviceFlow(ctx)
-	if errDevice != nil {
-		log.Errorf("cluster oauth: failed to start meta device flow: %v", errDevice)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
-		return
-	}
-	authURL, userCode, errView := deviceFlowAuthView(deviceFlow.VerificationURIComplete, deviceFlow.VerificationURI, deviceFlow.UserCode)
-	if errView != nil {
-		log.Errorf("cluster oauth: meta device flow missing verification target: %v", errView)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
-		return
-	}
-
-	if errRegister := h.registerOAuthSession(c, "meta", state, map[string]any{
-		"device_code": deviceFlow.DeviceCode,
-		"user_code":   userCode,
-	}); errRegister != nil {
-		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errRegister)
-		return
-	}
-
-	go h.waitForMetaAuthorization(state, metaAuth, deviceFlow)
-
-	payload := gin.H{"status": "ok", "url": authURL, "state": state}
-	if userCode != "" {
-		payload["user_code"] = userCode
-	}
-	c.JSON(http.StatusOK, payload)
-}
-
-// RequestCopilotToken starts GitHub device authorization.
-func (h *Handler) RequestCopilotToken(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(requestContextOrBackground(c), 30*time.Second)
-	defer cancel()
-
-	state, errState := generateOAuthState("cpl")
+	state, errState := generateOAuthState(prefix)
 	if errState != nil {
 		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errState)
 		return
 	}
-	client := h.oauthHTTPClient()
-	device, errDevice := copilotauth.StartDeviceFlow(ctx, client)
-	if errDevice != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to generate authorization url"})
+	login, errStart := auth.BeginDeviceLogin(ctx, h.oauthConfig().ProviderGrantConfig(), provider, client)
+	if errStart != nil {
+		status := http.StatusInternalServerError
+		if provider == "copilot" {
+			status = http.StatusBadGateway
+		}
+		c.JSON(status, gin.H{"error": "failed to generate authorization url"})
 		return
 	}
-	if errRegister := h.registerOAuthSession(c, "copilot", state, nil); errRegister != nil {
+	var data map[string]any
+	if provider != "copilot" {
+		data = map[string]any{"device_code": login.DeviceCode, "user_code": login.UserCode}
+	}
+	if errRegister := h.registerOAuthSession(c, provider, state, data); errRegister != nil {
 		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errRegister)
 		return
 	}
 	go func() {
-		sessionCtx, cancelSession := h.oauthSessionContext(context.Background(), state, cluster.OAuthSessionTTL)
+		timeout := 16 * time.Minute
+		if provider == "copilot" {
+			timeout = cluster.OAuthSessionTTL
+		}
+		sessionCtx, cancelSession := h.oauthSessionContext(context.Background(), state, timeout)
 		defer cancelSession()
-		auth, errLogin := cpasdkauth.CompleteCopilotDeviceLogin(sessionCtx, client, device)
+		record, errLogin := login.Complete(sessionCtx)
 		if errLogin != nil {
-			h.recordOAuthSessionError("copilot", state, "Authentication failed")
-			log.Errorf("cluster oauth: copilot authorization failed: %v", errLogin)
+			h.recordOAuthSessionError(provider, state, "Authentication failed")
 			return
 		}
 		storeCtx, cancelStore := context.WithTimeout(sessionCtx, 30*time.Second)
 		defer cancelStore()
-		if errStore := h.storeOAuthMetadataWithContext(storeCtx, auth.Metadata, auth.FileName); errStore != nil {
-			h.recordOAuthSessionError("copilot", state, "Failed to save authentication tokens")
-			log.Errorf("cluster oauth: store copilot token failed: %v", errStore)
+		if errStore := h.storeGrantLogin(storeCtx, record, nil); errStore != nil {
+			h.recordOAuthSessionError(provider, state, "Failed to save authentication tokens")
 		}
 	}()
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": device.VerificationURI, "user_code": device.UserCode, "state": state})
+	payload := gin.H{"status": "ok", "url": login.URL, "state": state}
+	if login.UserCode != "" && (provider == "meta" || provider == "copilot") {
+		payload["user_code"] = login.UserCode
+	}
+	c.JSON(http.StatusOK, payload)
 }
 
 // GetAuthStatus returns an auth status.
@@ -412,45 +352,6 @@ func (h *Handler) processOAuthCallback(provider, state, code string) {
 	}
 }
 
-// waitForKimiAuthorization returns a wait for kimi authorization.
-func (h *Handler) waitForKimiAuthorization(state string, kimiAuth *cpasdkauth.KimiLogin, deviceFlow *cpasdkauth.KimiDeviceCode, provider, domain string) {
-	// Validate request inputs before mutating persisted state.
-	ctx, cancel := h.oauthSessionContext(context.Background(), state, 16*time.Minute)
-	defer cancel()
-
-	record, err := cpasdkauth.CompleteKimiDeviceLogin(ctx, kimiAuth, deviceFlow, provider, domain)
-	if err != nil {
-		_ = h.repo.SetOAuthSessionError(context.Background(), state, "Authentication failed")
-		return
-	}
-	storeCtx, cancelStore := context.WithTimeout(ctx, 30*time.Second)
-	defer cancelStore()
-	if errStore := h.storeGrantLogin(storeCtx, record, nil); errStore != nil {
-		_ = h.repo.SetOAuthSessionError(context.Background(), state, "Failed to save authentication tokens")
-		log.Errorf("cluster oauth: store kimi token failed: %v", errStore)
-		return
-	}
-}
-
-// waitForMetaAuthorization waits for Meta device-flow authorization to complete.
-func (h *Handler) waitForMetaAuthorization(state string, metaAuth *cpasdkauth.MetaLogin, deviceFlow *cpasdkauth.MetaDeviceCode) {
-	ctx, cancel := h.oauthSessionContext(context.Background(), state, 16*time.Minute)
-	defer cancel()
-
-	record, err := cpasdkauth.CompleteMetaDeviceLogin(ctx, metaAuth, deviceFlow)
-	if err != nil {
-		_ = h.repo.SetOAuthSessionError(context.Background(), state, "Authentication failed")
-		return
-	}
-	storeCtx, cancelStore := context.WithTimeout(ctx, 30*time.Second)
-	defer cancelStore()
-	if errStore := h.storeGrantLogin(storeCtx, record, nil); errStore != nil {
-		_ = h.repo.SetOAuthSessionError(context.Background(), state, "Failed to save authentication tokens")
-		log.Errorf("cluster oauth: store meta token failed: %v", errStore)
-		return
-	}
-}
-
 func (h *Handler) registerOAuthSession(c *gin.Context, provider, state string, data map[string]any) error {
 	return h.registerOAuthSessionWithLifetime(c, provider, state, data, 0)
 }
@@ -536,24 +437,6 @@ func validateOAuthState(state string) error {
 		}
 	}
 	return nil
-}
-
-// deviceFlowAuthView picks the client-facing verification URL and user code.
-// verification_uri_complete is preferred. A bare verification_uri requires user_code.
-func deviceFlowAuthView(completeURI, verificationURI, userCode string) (authURL, code string, err error) {
-	code = strings.TrimSpace(userCode)
-	completeURI = strings.TrimSpace(completeURI)
-	verificationURI = strings.TrimSpace(verificationURI)
-	if completeURI != "" {
-		return completeURI, code, nil
-	}
-	if verificationURI != "" {
-		if code == "" {
-			return "", "", fmt.Errorf("device flow missing user code")
-		}
-		return verificationURI, code, nil
-	}
-	return "", "", fmt.Errorf("device flow missing verification url")
 }
 
 // authStatusMessage handles an auth status message.

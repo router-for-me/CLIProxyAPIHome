@@ -70,28 +70,7 @@ func (r *Runtime) applyCoreAuthAddOrUpdate(ctx context.Context, auth *coreauth.A
 	r.coreManager.RefreshSchedulerEntry(auth.ID)
 }
 
-// ApplyClusterAuth reconciles one already refreshed index entry. Read the
-// projection under the same lock used by full reloads to avoid stale events.
-func (r *Runtime) ApplyClusterAuth(ctx context.Context, id string) error {
-	if r == nil || r.coreManager == nil {
-		return nil
-	}
-	store, ok := r.clusterAdapter.(interface{ MinimalAuth(string) *coreauth.Auth })
-	if !ok || id == "" {
-		return r.ReloadAuths(ctx)
-	}
-	r.stateApplyMu.Lock()
-	defer r.stateApplyMu.Unlock()
-	ctx = coreauth.WithSkipPersist(ctx)
-	if auth := store.MinimalAuth(id); auth != nil {
-		r.applyCoreAuthAddOrUpdate(ctx, auth)
-	} else {
-		r.applyCoreAuthRemove(ctx, id)
-	}
-	return r.clearDisabledCooldowns(ctx)
-}
-
-// loadClusterAuths reconciles all credentials after startup or a config reload.
+// loadClusterAuths reconciles all credentials in cluster index order.
 func (r *Runtime) loadClusterAuths(ctx context.Context, adapter ClusterAdapter) error {
 	// Normalize auth state before updating runtime indexes.
 	if r == nil || r.coreManager == nil || adapter == nil {

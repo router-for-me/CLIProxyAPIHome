@@ -158,6 +158,50 @@ func TestRegisterClientPreservesUnchangedBindingState(t *testing.T) {
 	}
 }
 
+func TestSharedModelDefinitionAfterWithdrawal(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		change     func(*ModelRegistry)
+		wantGlobal int
+	}{
+		{"unregister", func(r *ModelRegistry) { r.UnregisterClient("private") }, 12000},
+		{"empty", func(r *ModelRegistry) { r.RegisterClient("private", "claude", nil) }, 12000},
+		{"excluded", func(r *ModelRegistry) {
+			r.RegisterClient("private", "claude", []*ModelInfo{{ID: "other"}})
+		}, 12000},
+		{"provider-change", func(r *ModelRegistry) {
+			r.RegisterClient("private", "new", []*ModelInfo{{ID: "shared", ContextLength: 32000}})
+		}, 32000},
+		{"newer-global", func(r *ModelRegistry) {
+			r.RegisterClient("peer", "second", []*ModelInfo{{ID: "shared", ContextLength: 16000}})
+			r.UnregisterClient("private")
+		}, 16000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &ModelRegistry{
+				models: make(map[string]*ModelRegistration), clientModels: make(map[string][]string),
+				clientModelInfos: make(map[string]map[string]*ModelInfo), clientProviders: make(map[string]string),
+				mutex: &sync.RWMutex{},
+			}
+			r.RegisterClient("z-public", "claude", []*ModelInfo{{ID: "shared", ContextLength: 4000}})
+			// Reusing the caller's model must not overwrite an earlier publication.
+			model := &ModelInfo{ID: "shared", ContextLength: 8000}
+			r.RegisterClient("a-public", "claude", []*ModelInfo{model})
+			r.RegisterClient("peer", "second", []*ModelInfo{{ID: "shared", ContextLength: 12000}})
+			model.ContextLength = 200000
+			r.RegisterClient("private", "claude", []*ModelInfo{model, {ID: "shared"}})
+			tc.change(r)
+
+			if info := r.GetModelInfo("shared", ""); info == nil || info.ContextLength != tc.wantGlobal {
+				t.Errorf("global definition = %+v, want context length %d", info, tc.wantGlobal)
+			}
+			if info := r.GetModelInfo("shared", "claude"); info == nil || info.ContextLength != 8000 {
+				t.Errorf("claude definition = %+v, want context length 8000", info)
+			}
+		})
+	}
+}
+
 func TestRegisterClientClearsRemovedBindingState(t *testing.T) {
 	for _, operation := range []string{"provider-change", "provider-removed", "model-removed", "empty-models", "unregister"} {
 		t.Run(operation, func(t *testing.T) {

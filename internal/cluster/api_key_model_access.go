@@ -38,6 +38,22 @@ type UserModelAccess struct {
 	policies             []*coreauth.ModelAccess
 }
 
+// ModelScope uses the global definition if any one key grants this model
+// without client restrictions. Other models and keys cannot narrow that grant.
+func (a UserModelAccess) ModelScope(modelID string) (allowed, filterClients bool) {
+	for _, policy := range a.policies {
+		included, filtered := policy.ModelScope(modelID)
+		if !included {
+			continue
+		}
+		if !filtered {
+			return true, false
+		}
+		allowed, filterClients = true, true
+	}
+	return allowed, filterClients
+}
+
 func (a UserModelAccess) Allows(id, model string) bool {
 	for _, policy := range a.policies {
 		if policy.Allows(id, model) {

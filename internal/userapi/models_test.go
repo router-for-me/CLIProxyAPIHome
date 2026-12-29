@@ -15,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
+	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
@@ -156,6 +157,151 @@ func TestUserModelReasoningSeparatesWorkModes(t *testing.T) {
 	thinking.Modes = nil
 	if _, exists := userModelReasoning(model)["modes"]; exists {
 		t.Fatal("model without modes should omit the field")
+	}
+}
+
+func TestSharedModelCatalogMetadata(t *testing.T) {
+	h, closeRepo := newUserModelTestHandler(t)
+	defer closeRepo()
+	ctx := t.Context()
+	reg := registry.GetGlobalRegistry()
+	const model = "shared-catalog-model"
+	first, last, channelID := seedSharedModelCatalog(t, h, model)
+	user := createUserModelTestUser(t, h, "catalog-user")
+	createUserModelAPIKey(t, h, user.ID, "catalog-key", nil)
+	token := createUserBillingBearerToken(t, h, user.ID)
+	group := createUserModelGroup(t, h, "catalog-group", model)
+	scoped := createUserModelTestUser(t, h, "scoped-user")
+	createUserModelAPIKey(t, h, scoped.ID, "scoped-key", []uint{group.ID})
+	scopedToken := createUserBillingBearerToken(t, h, scoped.ID)
+
+	lookup := func(bearer string) (userModelPayload, bool) {
+		t.Helper()
+		handle, path := h.ListModels, "/models"
+		if bearer != "" {
+			handle, path = h.ListAccessibleModels, "/models/accessible"
+		}
+		catalog := getUserModels(t, handle, path, bearer)
+		got, ok := indexUserModelsByID(catalog.Models)[model]
+		return got, ok
+	}
+	check := func(label, bearer, name string, window int, providers ...string) {
+		t.Helper()
+		got, ok := lookup(bearer)
+		if !ok || got.DisplayName != name || got.ContextLength != window || !reflect.DeepEqual(got.Providers, providers) {
+			t.Errorf("%s: got %q window=%d providers=%v, want %q window=%d providers=%v", label, got.DisplayName, got.ContextLength, got.Providers, name, window, providers)
+		}
+	}
+	check("public", "", "Large", 128000, "alpha", "zeta")
+	check("ordinary key", token, "Large", 128000, "alpha", "zeta")
+	check("model group", scopedToken, "Large", 128000, "alpha", "zeta")
+	reg.SuspendClientModel(last, model, "temporary")
+	check("one provider suspended", "", "Large", 128000, "alpha", "zeta")
+	check("ordinary key with suspended provider", token, "Large", 128000, "alpha", "zeta")
+	reg.ResumeClientModel(last, model)
+
+	limited := createUserModelGroup(t, h, "alpha-only")
+	if _, errDetail := h.repo.CreateModelGroupDetail(ctx, limited.ID, model, []uint{channelID}); errDetail != nil {
+		t.Fatal(errDetail)
+	}
+	buyer := createUserModelTestUser(t, h, "channel-user")
+	createUserModelAPIKey(t, h, buyer.ID, "channel-key", []uint{limited.ID})
+	buyerToken := createUserBillingBearerToken(t, h, buyer.ID)
+	check("model channel", buyerToken, "Small", 8000, "alpha")
+
+	// A newer private registration must never supply metadata for public keys.
+	owner := createUserModelTestUser(t, h, "private-owner")
+	private := &coreauth.Auth{
+		ID: "private-client", Index: "private-client", OwnerUserID: &owner.ID,
+		Provider: "codex", Status: coreauth.StatusActive,
+		Metadata: map[string]any{"type": "codex", "account_id": "private-account"},
+	}
+	if _, errSave := h.repo.UpsertAuth(ctx, private, "upsert"); errSave != nil {
+		t.Fatal(errSave)
+	}
+	reg.RegisterClient(private.ID, private.Provider, []*registry.ModelInfo{{ID: model, DisplayName: "Private", ContextLength: 256000}})
+	defer reg.UnregisterClient(private.ID)
+	check("mixed public", "", "Large", 128000, "alpha", "zeta")
+	check("mixed ordinary key", token, "Large", 128000, "alpha", "zeta")
+	reg.SuspendClientModel(last, model, "temporary")
+	check("mixed suspended", token, "Large", 128000, "alpha", "zeta")
+	reg.SetModelQuotaExceeded(first, model)
+	reg.SuspendClientModel(first, model, "quota")
+	// The active private client cannot keep the public model visible. For the
+	// alpha-only key, the suspended zeta client must not hide a quota-only model.
+	if _, visible := lookup(""); visible {
+		t.Error("private client kept the model visible in the public catalog")
+	}
+	if _, visible := lookup(token); visible {
+		t.Error("private client kept the model visible for a public key")
+	}
+	check("channel quota only", buyerToken, "Small", 8000, "alpha")
+	reg.ClearModelQuotaExceeded(first, model)
+	reg.ResumeClientModel(first, model)
+	reg.ResumeClientModel(last, model)
+	reg.RegisterClient(first, "alpha", []*registry.ModelInfo{{ID: model, DisplayName: "Updated", ContextLength: 32000}})
+	check("republished", "", "Updated", 32000, "alpha", "zeta")
+}
+
+func TestAccessibleModelsScopeChannelFiltersPerModel(t *testing.T) {
+	h, closeRepo := newUserModelTestHandler(t)
+	defer closeRepo()
+	ctx := t.Context()
+	reg := registry.GetGlobalRegistry()
+	const shared, limited = "shared-model", "limited-model"
+	first, last, channelID := seedSharedModelCatalog(t, h, shared, limited)
+	if _, errPrice := h.repo.CreateBillingModelPrice(ctx, cluster.BillingModelPriceUpdate{
+		Provider: "zeta", Model: shared, ServiceTier: "*", InputPricePerMillion: 0.4, Enabled: true,
+	}); errPrice != nil {
+		t.Fatal(errPrice)
+	}
+
+	// Only the newer provider has a price. Suspending it does not change the
+	// global definition or provider list while another client is available.
+	reg.SuspendClientModel(last, shared, "temporary")
+	for _, tc := range []struct {
+		name       string
+		channelKey []string
+	}{
+		{"same-group", nil},
+		{"separate-key", []string{limited}},
+		{"overlapping-keys", []string{limited, shared}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := createUserModelTestUser(t, h, tc.name)
+			group := createUserModelGroup(t, h, tc.name, shared)
+			if tc.channelKey != nil {
+				other := createUserModelGroup(t, h, tc.name+"-restricted", tc.channelKey...)
+				key := tc.name + "-limited-key"
+				if _, errKey := h.repo.CreateAPIKeyForUser(ctx, user.ID, cluster.APIKeyUserUpdate{
+					APIKey: &key, ModelGroups: &[]uint{other.ID}, Channels: &[]uint{channelID},
+				}); errKey != nil {
+					t.Fatal(errKey)
+				}
+			} else if _, errDetail := h.repo.CreateModelGroupDetail(ctx, group.ID, limited, []uint{channelID}); errDetail != nil {
+				t.Fatal(errDetail)
+			}
+			createUserModelAPIKey(t, h, user.ID, tc.name+"-key", []uint{group.ID})
+
+			token := createUserBillingBearerToken(t, h, user.ID)
+			models := indexUserModelsByID(getUserModels(t, h.ListAccessibleModels, "/models/accessible", token).Models)
+			got := models[shared]
+			if got.ContextLength != 128000 || !reflect.DeepEqual(got.Providers, []string{"alpha", "zeta"}) || got.Pricing == nil || got.Pricing.Status != pricingStatusPublished {
+				t.Errorf("shared model: window=%d providers=%v pricing=%+v", got.ContextLength, got.Providers, got.Pricing)
+			}
+			if scoped := models[limited]; scoped.ContextLength != 8000 || !reflect.DeepEqual(scoped.Providers, []string{"alpha"}) {
+				t.Errorf("limited model: window=%d providers=%v", scoped.ContextLength, scoped.Providers)
+			}
+
+			reg.SetModelQuotaExceeded(first, shared)
+			defer reg.ClearModelQuotaExceeded(first, shared)
+			reg.SuspendClientModel(first, shared, "quota")
+			defer reg.ResumeClientModel(first, shared)
+			models = indexUserModelsByID(getUserModels(t, h.ListAccessibleModels, "/models/accessible", token).Models)
+			if _, visible := models[shared]; visible {
+				t.Error("shared model visible with one suspended client and the other over quota")
+			}
+		})
 	}
 }
 
@@ -877,6 +1023,44 @@ func newUserModelTestHandler(t *testing.T) (*Handler, func()) {
 		t.Fatalf("AutoMigrate() error = %v", errMigrate)
 	}
 	return NewHandler(cluster.NewRepository(db), nil), closeRepo
+}
+
+// seedSharedModelCatalog publishes each model twice and binds only the first
+// client to a channel, so global and scoped definitions are distinguishable.
+func seedSharedModelCatalog(t *testing.T, h *Handler, modelIDs ...string) (first, last string, channelID uint) {
+	t.Helper()
+	ctx := t.Context()
+	reg := registry.GetGlobalRegistry()
+	first, last = "aaa-public", "zzz-public"
+	for _, client := range []struct {
+		id, provider, name string
+		window             int
+	}{
+		{first, "alpha", "Small", 8000},
+		{last, "zeta", "Large", 128000},
+	} {
+		auth := &coreauth.Auth{
+			ID: client.id, Index: client.id, Provider: client.provider,
+			Status: coreauth.StatusActive, Metadata: map[string]any{"type": client.provider},
+		}
+		if _, errSave := h.repo.UpsertAuth(ctx, auth, "upsert"); errSave != nil {
+			t.Fatal(errSave)
+		}
+		models := make([]*registry.ModelInfo, 0, len(modelIDs))
+		for _, id := range modelIDs {
+			models = append(models, &registry.ModelInfo{ID: id, DisplayName: client.name, ContextLength: client.window})
+		}
+		reg.RegisterClient(client.id, client.provider, models)
+		t.Cleanup(func() { reg.UnregisterClient(client.id) })
+	}
+	channel, errChannel := h.repo.CreateChannelGroup(ctx, "alpha-channel", false)
+	if errChannel != nil {
+		t.Fatal(errChannel)
+	}
+	if _, errBind := h.repo.CreateChannelGroupDetail(ctx, channel.ID, first); errBind != nil {
+		t.Fatal(errBind)
+	}
+	return first, last, channel.ID
 }
 
 // registerUserModelCatalog installs a catalog covering the three descriptions a

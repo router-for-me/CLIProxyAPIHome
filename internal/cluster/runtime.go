@@ -731,17 +731,6 @@ func (a *RuntimeAdapter) InvalidateFullAuth(uuid string) {
 	a.mu.Unlock()
 }
 
-// MinimalAuth returns the latest observed projection, or nil for a deleted row.
-func (a *RuntimeAdapter) MinimalAuth(uuid string) *coreauth.Auth {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	item, active := a.index[uuid]
-	if !active {
-		return nil
-	}
-	return authFromIndex(item)
-}
-
 // ListMinimalAuths returns the active credential projections.
 func (a *RuntimeAdapter) ListMinimalAuths() []*coreauth.Auth {
 	if a == nil {

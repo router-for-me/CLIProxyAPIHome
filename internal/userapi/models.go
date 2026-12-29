@@ -97,8 +97,14 @@ func (h *Handler) ListModels(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "model_catalog_load_failed", errPrivate)
 		return
 	}
-	public := coreauth.NewModelAccess(publicIDs, nil, nil)
-	models := appendLocalUserModels(registry.GetGlobalRegistry().AvailableModelsFor(public.Allows), routes, nil)
+	var models []*registry.ModelInfo
+	if publicIDs == nil {
+		models = availableUserModels()
+	} else {
+		public := coreauth.NewModelAccess(publicIDs, nil, nil)
+		models = registry.GetGlobalRegistry().AvailableModelsFor(public)
+	}
+	models = appendLocalUserModels(models, routes, nil)
 	settings, errSettings := h.repo.GetBillingSettings(ctx)
 	if errSettings != nil {
 		respondError(c, http.StatusInternalServerError, "billing_settings_load_failed", errSettings)
@@ -150,7 +156,7 @@ func (h *Handler) ListAccessibleModels(c *gin.Context) {
 		return
 	}
 
-	models := registry.GetGlobalRegistry().AvailableModelsFor(access.Allows)
+	models := registry.GetGlobalRegistry().AvailableModelsFor(access)
 	if len(routes) > 0 {
 		local := make(map[string]bool, len(routes))
 		for model := range routes {

@@ -35,6 +35,7 @@ type UserCredential struct {
 	Auth             *coreauth.Auth          `json:"-"`
 	Key              APIKeyRecord            `json:"-"`
 	Quota            QuotaCredentialSnapshot `json:"-"`
+	AccountID        string                  `json:"-"`
 	ServiceAvailable bool
 }
 
@@ -90,7 +91,12 @@ func (r *Repository) UserCredentials(ctx context.Context, userID uint, id string
 		}
 		key := keyByID[a.ID]
 		quota := quotaCredentialFromAuth(records[i], a, snapshots[a.ID], windows[a.ID], now)
-		items = append(items, UserCredential{Auth: a, Key: key, Quota: quota,
+		accountID := privateAccountID(a)
+		if a.Provider == "antigravity" {
+			// The SDK's pseudonymous binding is only for server-side comparisons.
+			accountID = ""
+		}
+		items = append(items, UserCredential{Auth: a, Key: key, Quota: quota, AccountID: accountID,
 			ServiceAvailable: p != nil && p.ProxyURL == a.ProxyURL && key.ID != 0 && !a.Disabled && a.Status != coreauth.StatusDisabled &&
 				!coreauth.RefreshBlocksDispatch(a) && !a.Unavailable && !a.Quota.Exceeded})
 	}

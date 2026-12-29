@@ -3337,18 +3337,10 @@ func (m *Manager) RefreshAuthCredential(ctx context.Context, target *Auth) (*Aut
 		ctx = context.Background()
 	}
 
-	m.mu.RLock()
-	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
-	resolver := m.fullResolver
-	m.mu.RUnlock()
-	if target.OwnerUserID != nil {
-		guard, ok := resolver.(interface {
-			CheckPrivateProxy(context.Context, *Auth) error
-		})
-		if !ok || guard.CheckPrivateProxy(ctx, target) != nil {
-			return nil, errors.New("credential service temporarily unavailable")
-		}
+	if errProxy := m.CheckPrivateProxy(ctx, target); errProxy != nil {
+		return nil, errProxy
 	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
 	if cfg == nil {
 		cfg = &internalconfig.Config{}
 	}

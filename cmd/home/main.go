@@ -370,9 +370,6 @@ func run() int {
 		if errApplyEvent := adapter.ApplyEvent(eventCtx, event); errApplyEvent != nil {
 			return errApplyEvent
 		}
-		if strings.EqualFold(scope, "auth") {
-			return rt.ApplyClusterAuth(eventCtx, strings.TrimSpace(event.EntityUUID))
-		}
 		return rt.ReloadAuths(eventCtx)
 	})
 	defer rt.Stop()

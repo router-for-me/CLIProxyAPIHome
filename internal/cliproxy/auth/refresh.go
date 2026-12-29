@@ -17,6 +17,25 @@ import (
 	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
 )
 
+// CheckPrivateProxy verifies the live owner binding before a Home-initiated
+// refresh, model lookup or secondary grant can contact an upstream provider.
+func (m *Manager) CheckPrivateProxy(ctx context.Context, a *Auth) error {
+	if a == nil || a.OwnerUserID == nil {
+		return nil
+	}
+	if m != nil && proxyutil.ValidSOCKS5(a.ProxyURL) {
+		m.mu.RLock()
+		guard, ok := m.fullResolver.(interface {
+			CheckPrivateProxy(context.Context, *Auth) error
+		})
+		m.mu.RUnlock()
+		if ok && guard.CheckPrivateProxy(ctx, a) == nil {
+			return nil
+		}
+	}
+	return errors.New("credential service temporarily unavailable")
+}
+
 // refreshCredential adapts an SDK acquisition to Home transport and diagnostics.
 // A nil credential and nil error mean that no grant was consumed.
 func refreshCredential(ctx context.Context, cfg *config.Config, auth *Auth, rt http.RoundTripper) (*Auth, error) {

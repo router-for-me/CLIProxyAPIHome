@@ -215,7 +215,7 @@ User API handler 通常同时返回机器可读 `error` 和可读 `message`：
 
 ### GET `/capabilities`
 
-返回当前 Home 配置是否支持可选邮箱注册、邮箱验证与密码找回。该 route 不暴露 SMTP 配置或用户数据。
+返回当前 Home 支持的邮箱功能、模型目录和私有凭证 OAuth 供应商。响应不包含 SMTP 配置、OAuth 客户端密钥或用户数据。
 
 响应示例：
 
@@ -227,6 +227,7 @@ User API handler 通常同时返回机器可读 `error` 和可读 `message`：
     "password_recovery": true,
     "model_catalog": true
   },
+  "oauth_providers": ["codex", "claude", "antigravity", "xai", "devin", "google-ultra", "kimi", "kimi-ai", "meta", "copilot"],
   "server_info": {
     "home_version": "v1.2.3",
     "home_commit": "abcdef0",
@@ -238,6 +239,8 @@ User API handler 通常同时返回机器可读 `error` 和可读 `message`：
 当 `user-email.enabled` 为 false，或邮件配置不完整/无效时，三个邮箱相关 flag 都为 `false`。旧版 Home 可能因没有该 route 而返回 `404`。
 
 在提供 `/user/models` 的 Home 版本上，`model_catalog` 恒为 `true`；旧版本不会返回该字段。客户端应读取该 flag 来决定是否展示模型目录，而不是直接调用目录 route 并把 `404` 当作故障处理。
+
+顶层 `oauth_providers` 列出当前可用于[添加私有凭证](#我的凭证与-oauth)的供应商。`google-ultra` 需要配置 `oauth.providers.google-ultra` 下的 `client-id`、`client-secret` 和 `client-version`。旧版 Home 可能省略这个数组。
 
 ### POST `/register`
 
@@ -667,37 +670,54 @@ Authorization: Bearer user.jwt.token
 { "error": "invalid_token", "message": "invalid token" }
 ```
 
-## 我的凭证与 Codex OAuth
+## 我的凭证与 OAuth
 
 以下路径均以 `/user` 为前缀，并要求有效的 `Authorization: Bearer <用户登录令牌>`。请使用 HTTPS，退出登录时清除客户端缓存。Home 从登录上下文取得用户身份。请求参数不能指定所有者、代理、原始凭证、令牌或 Key 绑定。查询不存在的凭证、公共凭证、他人的凭证或 OAuth 会话均返回 `404`。
 
 ### 添加账号与重新授权
 
-1. 调用 `POST /oauth/start`，请求体为 `{"provider":"codex"}`。首版仅支持 Codex。重新授权时改用 `POST /credentials/:id/reauthorize` 和 `{}`，必须登录原账号。重新授权保留凭证 ID、所有者、启停状态、Key 和代理。重新授权会清理已失效的认证错误，保留仍有效的额度和执行冷却。
-2. 在用户浏览器打开响应中的 `url`。仅在本次授权中保留 `state`。示例省略了部分授权地址和随机状态值。
+调用 `POST /oauth/start`，例如提交 `{"provider":"claude"}`。省略 `provider` 时默认使用 `codex`。请从 `GET /capabilities` 的 `oauth_providers` 选择供应商，按启动响应的 `flow` 展示后续步骤。仅在本次授权中保留 `state`。
+
+| `flow` | 内置供应商 | 用户操作 |
+| --- | --- | --- |
+| `browser` | `codex`、`claude`、`antigravity`、`xai`、`devin`、`google-ultra` | 打开 `url`，授权后提交回调地址。 |
+| `device` | `kimi`、`kimi-ai`、`meta`、`copilot` | 打开 `url`，如有 `user_code` 则按提示输入，随后查询授权状态。 |
+
+**浏览器授权**以 Codex 为例，以下地址和状态值已缩写。
 
 ```json
-{"status":"pending","provider":"codex","state":"example-state","url":"https://auth.openai.com/oauth/authorize?state=example-state&…","expires_at":"2026-12-28T10:20:00Z"}
+{"status":"pending","provider":"codex","flow":"browser","state":"example-state","url":"https://auth.openai.com/oauth/authorize?state=example-state&…","expires_at":"2026-12-28T10:20:00Z"}
 ```
 
-3. 浏览器跳转至本机地址后，即使页面无法打开，也可以复制完整地址。在 `POST /oauth/callback` 的 JSON 请求体中提交该地址。支持 `http://localhost:1455/auth/callback` 和 `http://127.0.0.1:1455/auth/callback`，地址中的状态值必须和本次授权一致。也可以直接提交 `state` 加 `code` 或 `error`，后两项只能选一项。请勿把授权码放入 Home 请求 URL、日志或浏览器持久化存储。
+浏览器跳转后，即使本机页面无法打开，也可以复制完整地址。在 `POST /oauth/callback` 的 JSON 请求体中提交该地址。协议、主机、端口和路径必须匹配本次授权的 `redirect_uri`，且地址中的 `state` 必须唯一并与本次授权一致。Codex 兼容 `http://localhost:1455/auth/callback` 和 `http://127.0.0.1:1455/auth/callback`。也可以直接提交 `state` 加 `code` 或 `error`，后两项只能选一项。请勿把授权码放入 Home 请求 URL、日志或浏览器持久化存储。
 
 ```json
 {"state":"example-state","redirect_url":"http://localhost:1455/auth/callback?code=example-code&state=example-state"}
 ```
 
+成功时返回凭证 ID。重复回调只读取当前结果。
+
 ```json
 {"status":"complete","provider":"codex","credential_id":"b35c8a12-8f6c-484b-90b8-4ecfa08500be"}
 ```
 
-4. `GET /oauth/status?state=example-state` 返回 `status`、`provider`、`credential_id` 和 `expires_at`。可能的状态为 `starting`、`pending`、`exchanging`、`complete`、`error`、`cancelled`。重复回调读取当前结果，不会二次换取令牌。登录会话有效期为 20 分钟，成功结果保留 1 分钟。轮询返回 `404` 时可刷新列表确认账号是否已添加。调用 `DELETE /oauth/session?state=example-state` 可取消进行中的授权，返回 `{"status":"ok"}`。
-5. 成功后使用凭证 ID 查看并复制专属 Key。客户端调用 CPA 时将专属 Key 作为 Bearer 凭据。用户中心的登录令牌仅用于 User API。
+**设备码授权**由发起登录的 Home 节点在后台轮询供应商。Kimi 和 Kimi AI 的验证码可能已经包含在 `url` 中，此时响应可省略 `user_code`，请保留查询参数并直接打开完整链接。客户端只需查询授权状态，无需调用 `/oauth/callback`。Home 不会返回内部 `device_code`。如果该节点在授权完成前重启，请重新发起登录。
+
+```json
+{"status":"pending","provider":"copilot","flow":"device","state":"example-state","url":"https://github.com/login/device","user_code":"ABCD-EFGH","expires_at":"2026-12-28T10:15:00Z"}
+```
+
+**状态与取消**适用于两种流程。`GET /oauth/status?state=example-state` 返回 `status`、`provider`、`credential_id` 和 `expires_at`。状态包括 `starting`、`pending`、`exchanging`、`complete`、`error`、`cancelled`。授权会话最长有效 20 分钟，供应商指定更短期限时以较短者为准。成功结果保留 1 分钟。轮询返回 `404` 时可刷新凭证列表确认结果。调用 `DELETE /oauth/session?state=example-state` 可取消进行中的授权，返回 `{"status":"ok"}`。
+
+成功后使用凭证 ID 查看并复制专属 Key。客户端调用 CPA 时将专属 Key 作为 Bearer 凭据。用户中心的登录令牌仅用于 User API。
+
+**重新授权**使用 `POST /credentials/:id/reauthorize` 和 `{}`。Home 沿用原供应商，要求账号身份一致。重新授权保留凭证 ID、所有者、启停状态、Key 和代理，清理已失效的认证错误，并保留仍有效的额度和执行冷却。Meta 使用上游返回的邮箱识别账号。Kimi 的两个入口均缺少稳定账号 ID，Home 只能识别同一份授权，无法对独立授权按账号去重。正常刷新不影响绑定。如果需要重新登录 Kimi，请添加新凭证并使用新的专属 Key，原凭证不会被不同的授权覆盖。
 
 首次授权会为用户预占一个可用的 SOCKS5 代理。同一用户的并发会话共享一个名额。第一个成功的会话在同一事务中确认绑定、创建凭证和生成专属 Key。失败、取消或过期时，最后一个有效会话结束才会释放预占。删除全部凭证仍保留正式绑定。只有管理员可以更换或解除绑定。用户浏览器访问授权页面的网络由用户控制。
 
 ### 管理私有凭证
 
-`GET /credentials` 返回 `{"items":[…]}`。`GET /credentials/:id` 返回单条记录。下例展示了一个额度窗口，未知时间或数值可能为 `null`。
+`GET /credentials` 返回 `{"items":[…]}`。`GET /credentials/:id` 返回单条记录。下例展示了一个额度窗口，未知时间或数值可能为 `null`。部分供应商没有可展示的 `account_id`，此时返回空字符串。额度采集取决于供应商支持情况。
 
 ```json
 {
@@ -722,7 +742,7 @@ Authorization: Bearer user.jwt.token
 
 专属 Key 与 `/api-keys` 中可编辑的普通 Key 分开管理。专属 Key 只能调度对应的单个凭证，权限与渠道组、模型组取交集，交集为空时拒绝访问。禁用、冷却、额度耗尽或服务不可用时不会切换账号。普通 Key 只能访问公共池。模型列表使用相同的访问范围。`/billing/overview` 和 `/billing/charges` 只返回登录用户的使用与消费数据。
 
-`409 account_conflict` 表示账号已绑定或重新授权身份不符。`400 invalid_callback` 表示回调地址或状态值有误。拒绝授权返回 `400 oauth_denied`。换取令牌失败可能返回 `502 oauth_exchange_failed`，会话终止后需重新发起授权。`503 account_capacity_exhausted` 表示新用户可用容量不足。`503 account_service_unavailable` 表示原服务暂不可用。用户响应不包含代理配置、上游令牌、PKCE 验证值或原始凭证文件。
+`400 unsupported_provider` 表示供应商不受支持或尚未配置，`502 oauth_start_failed` 表示无法发起授权。`409 account_conflict` 表示账号已绑定或重新授权身份不符。`400 invalid_callback` 表示回调地址或状态值有误。拒绝授权返回 `400 oauth_denied`。换取令牌失败可能返回 `502 oauth_exchange_failed`，会话终止后需重新发起授权。`503 account_capacity_exhausted` 表示新用户可用容量不足。`503 account_service_unavailable` 表示原服务暂不可用。用户响应不包含代理配置、上游令牌、PKCE 验证值或原始凭证文件。
 
 部署、升级和 CPA 网络出口限制见[管理端文档](../management/api_CN.md#私有凭证与固定代理)。
 
@@ -733,6 +753,8 @@ Authorization: Bearer user.jwt.token
 两个路由回答的是不同的问题。`/user/models` 回答"这个集群能提供什么模型"，访客在拥有账号之前就可以查询。`/user/models/accessible` 回答"我能调用什么、价格是多少、最近表现如何"，答案取决于调用方自己的 API keys 与商务条款。
 
 两个响应都不包含 Management API 数据、凭据身份、节点身份、路由细节、价格规则 ID、价格规则来源、价格规则备注，以及任何其他用户的数据。
+
+多个凭证发布相同模型 ID 时，目录使用最近一次注册的模型定义展示 `display_name`、`context_length` 等字段。存在凭证或渠道限制时，Home 只从调用方可见的凭证中选择该定义。实际请求仍按调度选中的凭证执行其限制。
 
 v8 模型元数据也可来自上游分组/key 的模型配置：`display-name`、正数 `max-context-length` 和显式 `thinking` 会进入运行时目录。OpenAI 兼容模型还可声明 `image`、`input-modalities`、`output-modalities`；OAuth 别名可覆盖 `display-name`。这些设置影响现有 User API 响应字段，不新增 `/v8/user` 路由。`weight`、`is-compat` 等凭证选项不作为用户模型字段返回。
 

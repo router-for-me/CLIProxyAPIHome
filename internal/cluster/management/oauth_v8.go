@@ -20,10 +20,8 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "provider is required"})
 	case "kimi", "kimi-ai":
 		h.RequestKimiToken(c)
-	case "copilot":
-		h.RequestCopilotToken(c)
-	case "meta":
-		h.RequestMetaToken(c)
+	case "copilot", "meta":
+		h.requestDeviceLogin(c, provider)
 	default:
 		if !h.ServePluginAuthURL(c) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "provider_not_found"})

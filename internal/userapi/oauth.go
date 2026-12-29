@@ -6,16 +6,23 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
 	log "github.com/sirupsen/logrus"
 )
+
+var userOAuthProviders = []string{"codex", "claude", "antigravity", "xai", "devin", "google-ultra", "kimi", "kimi-ai", "meta", "copilot"}
+
+var errInvalidCallback = errors.New("invalid OAuth callback")
 
 // Each login uses its own configuration, including its assigned proxy.
 func (h *Handler) grantConfig(raw string) *sdkconfig.Config {
@@ -43,10 +50,12 @@ func (h *Handler) startOAuth(c *gin.Context) {
 		return
 	}
 	provider := strings.ToLower(strings.TrimSpace(body.Provider))
-	if provider == "" {
+	target := c.Param("id")
+	if provider == "" && target == "" {
 		provider = "codex"
 	}
-	if provider != "codex" {
+	available := h.availableOAuthProviders()
+	if provider != "" && !slices.Contains(available, provider) {
 		respondError(c, http.StatusBadRequest, "unsupported_provider", nil)
 		return
 	}
@@ -56,25 +65,139 @@ func (h *Handler) startOAuth(c *gin.Context) {
 		credentialError(c, errRand)
 		return
 	}
-	ctx, cancel := requestContext(c)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
-	session, raw, errSession := h.repo.BeginUserOAuth(ctx, owner, provider, state, c.Param("id"))
+	session, raw, errSession := h.repo.BeginUserOAuth(ctx, owner, provider, state, target)
 	if errSession != nil {
 		credentialError(c, errSession)
 		return
 	}
-	login, errStart := grants.BeginBrowserLogin(ctx, h.grantConfig(raw), provider, state, true)
-	if errStart != nil || login == nil || login.SessionProvider != provider {
-		h.failOAuth(ctx, owner, state)
-		respondError(c, http.StatusBadGateway, "oauth_start_failed", nil)
+	// A failed start must release its reservation even when the request ends.
+	var client *http.Client
+	prepared := false
+	defer func() {
+		if !prepared {
+			if client != nil {
+				client.CloseIdleConnections()
+			}
+			h.failOAuth(ctx, owner, state)
+		}
+	}()
+	provider = session.Provider
+	capability, ok := grants.LookupOAuthProvider(provider)
+	if !ok || !slices.Contains(available, provider) {
+		respondError(c, http.StatusBadRequest, "unsupported_provider", nil)
 		return
 	}
-	if errSave := h.repo.PrepareUserOAuth(ctx, owner, state, login.SessionData); errSave != nil {
-		h.failOAuth(ctx, owner, state)
+	if !proxyutil.ValidSOCKS5(raw) {
+		credentialError(c, cluster.ErrProxyUnavailable)
+		return
+	}
+	cfg := h.grantConfig(raw)
+	response := gin.H{"status": "pending", "provider": provider, "state": state}
+	var data map[string]any
+	var lifetime time.Duration
+	var device *auth.DeviceLogin
+	if capability.BrowserSession != "" {
+		login, errStart := grants.BeginBrowserLogin(ctx, cfg, provider, state, true)
+		if errStart != nil || login == nil || login.SessionData == nil || login.SessionProvider != capability.BrowserSession {
+			if errors.Is(errStart, grants.ErrLoginNotConfigured) {
+				respondError(c, http.StatusBadRequest, "unsupported_provider", nil)
+				return
+			}
+			respondError(c, http.StatusBadGateway, "oauth_start_failed", nil)
+			return
+		}
+		// Bind pasted redirects to the SDK-generated URL, including providers
+		// whose SDK session only contains the PKCE verifier and challenge.
+		link, errURL := url.Parse(login.URL)
+		if errURL != nil || link.Query().Get("redirect_uri") == "" {
+			respondError(c, http.StatusBadGateway, "oauth_start_failed", nil)
+			return
+		}
+		data, lifetime = login.SessionData, login.Lifetime
+		data["redirect_uri"] = link.Query().Get("redirect_uri")
+		response["url"], response["flow"] = login.URL, "browser"
+	} else {
+		var errClient error
+		client, errClient = userOAuthClient(raw)
+		if errClient != nil {
+			credentialError(c, errClient)
+			return
+		}
+		var errStart error
+		device, errStart = auth.BeginDeviceLogin(ctx, cfg, provider, client)
+		if errStart != nil {
+			respondError(c, http.StatusBadGateway, "oauth_start_failed", nil)
+			return
+		}
+		if device.ExpiresIn > 0 && device.ExpiresIn < int(cluster.OAuthSessionTTL/time.Second) {
+			lifetime = time.Duration(device.ExpiresIn) * time.Second
+		}
+		response["url"], response["flow"] = device.URL, "device"
+		if device.UserCode != "" {
+			response["user_code"] = device.UserCode
+		}
+	}
+	if lifetime > 0 && lifetime < session.ExpiresAt.Sub(session.CreatedAt) {
+		session.ExpiresAt = session.CreatedAt.Add(lifetime)
+	}
+	if errSave := h.repo.PrepareUserOAuth(ctx, owner, state, data, session.ExpiresAt); errSave != nil {
 		credentialError(c, errSave)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"status": "pending", "provider": provider, "state": state, "url": login.URL, "expires_at": session.ExpiresAt})
+	prepared = true
+	if device != nil {
+		go h.pollDeviceLogin(owner, session, raw, device, client)
+	}
+	response["expires_at"] = session.ExpiresAt
+	c.JSON(http.StatusOK, response)
+}
+
+// The start request ends before the user grants access. A cancellation
+// on any Home node must also stop this node's SDK poller.
+func (h *Handler) pollDeviceLogin(owner uint, s *cluster.OAuthSessionRecord, raw string, device *auth.DeviceLogin, client *http.Client) {
+	defer client.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(context.Background(), s.ExpiresAt.Sub(s.CreatedAt))
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				current, errStatus := h.repo.UserOAuthStatus(ctx, owner, s.State)
+				if errStatus != nil || current.Status != "pending" {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	record, errLogin := device.Complete(ctx)
+	cancel()
+	<-done
+	storeCtx, cancelStore := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelStore()
+	if errLogin != nil {
+		h.failOAuth(storeCtx, owner, s.State)
+		return
+	}
+	session, proxy, errClaim := h.repo.ClaimUserOAuth(storeCtx, owner, s.State)
+	if errClaim != nil || proxy != raw || session.Provider != s.Provider {
+		h.failOAuth(storeCtx, owner, s.State)
+		return
+	}
+	id, errSave := h.saveCredential(storeCtx, owner, session, record)
+	if errSave != nil {
+		h.failOAuth(storeCtx, owner, s.State)
+		return
+	}
+	h.refreshCredential(storeCtx, id)
 }
 
 func (h *Handler) oauthStatus(c *gin.Context) {
@@ -109,25 +232,44 @@ type userCallback struct {
 	Error       string `json:"error"`
 }
 
-// The redirect URL is parsed locally, never fetched. Require the state shown
-// in the user's current dialog to match the provider's redirect exactly.
-func (b *userCallback) valid() bool {
-	if b.State == "" || len(b.State) > 128 {
-		return false
+// Only the authenticated owner's pending browser session can accept a code.
+// The redirect URL is parsed locally and never fetched.
+func (b *userCallback) validate(s *cluster.OAuthSessionRecord) error {
+	provider, ok := grants.LookupOAuthProvider(s.Provider)
+	if !ok || provider.BrowserSession == "" {
+		return errInvalidCallback
 	}
 	if raw := strings.TrimSpace(b.RedirectURL); raw != "" {
+		data, errData := cluster.OAuthSessionData(s)
+		if errData != nil {
+			return errData
+		}
+		expected, _ := data["redirect_uri"].(string)
+		if expected == "" && s.Provider == "codex" {
+			// Sessions started before provider-aware callback validation.
+			expected = "http://localhost:1455/auth/callback"
+		}
 		u, errParse := url.Parse(raw)
-		if errParse != nil || u.Scheme != "http" || u.User != nil || (u.Host != "localhost:1455" && u.Host != "127.0.0.1:1455") || u.Path != "/auth/callback" || u.Fragment != "" || b.Code != "" || b.Error != "" {
-			return false
+		if errParse != nil || u.Scheme != "http" || u.User != nil || u.Fragment != "" || u.RawPath != "" || b.Code != "" || b.Error != "" {
+			return errInvalidCallback
+		}
+		if s.Provider == "codex" && u.Host == "127.0.0.1:1455" {
+			u.Host = "localhost:1455"
+		}
+		if u.Scheme+"://"+u.Host+u.Path != expected {
+			return errInvalidCallback
 		}
 		q, errQuery := url.ParseQuery(u.RawQuery)
-		if errQuery != nil || len(q["state"]) != 1 || q.Get("state") != b.State || len(q["code"]) > 1 || len(q["error"]) > 1 {
-			return false
+		if errQuery != nil || len(q["state"]) != 1 || q.Get("state") != b.State || len(q["code"])+len(q["error"]) != 1 {
+			return errInvalidCallback
 		}
 		b.Code, b.Error = q.Get("code"), q.Get("error")
 	}
 	b.Code = strings.TrimSpace(b.Code)
-	return (b.Code != "") != (b.Error != "")
+	if (b.Code != "") == (b.Error != "") {
+		return errInvalidCallback
+	}
+	return nil
 }
 
 func (h *Handler) completeOAuth(c *gin.Context) {
@@ -135,14 +277,18 @@ func (h *Handler) completeOAuth(c *gin.Context) {
 	if !decodeJSONBody(c, &body) {
 		return
 	}
-	if !body.valid() {
+	if body.State == "" || len(body.State) > 128 {
 		respondError(c, http.StatusBadRequest, "invalid_callback", nil)
 		return
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
 	defer cancel()
 	owner := c.GetUint(credentialOwner)
-	session, raw, errClaim := h.repo.ClaimUserOAuth(ctx, owner, body.State)
+	session, raw, errClaim := h.repo.ClaimUserOAuth(ctx, owner, body.State, body.validate)
+	if errors.Is(errClaim, errInvalidCallback) {
+		respondError(c, http.StatusBadRequest, "invalid_callback", nil)
+		return
+	}
 	if errors.Is(errClaim, cluster.ErrOAuthSessionNotPending) {
 		h.respondSession(c, ctx, body.State)
 		return
@@ -174,24 +320,36 @@ func (h *Handler) completeOAuth(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "complete", "provider": session.Provider, "credential_id": id})
 }
 
-func (h *Handler) exchangeCredential(ctx context.Context, owner uint, session *cluster.OAuthSessionRecord, raw, code string) (string, error) {
-	if !proxyutil.ValidSOCKS5(raw) || session.Provider != "codex" {
-		return "", cluster.ErrProxyUnavailable
+func userOAuthClient(raw string) (*http.Client, error) {
+	if !proxyutil.ValidSOCKS5(raw) {
+		return nil, cluster.ErrProxyUnavailable
 	}
 	tr, mode, errBuild := proxyutil.BuildHTTPTransport(raw)
 	if errBuild != nil || tr == nil || mode != proxyutil.ModeProxy {
-		return "", cluster.ErrProxyUnavailable
+		return nil, cluster.ErrProxyUnavailable
 	}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, CheckRedirect: proxyutil.SameOriginRedirectPolicy(nil)}
+	return &http.Client{Transport: tr, CheckRedirect: proxyutil.SameOriginRedirectPolicy(nil), Timeout: 60 * time.Second}, nil
+}
+
+func (h *Handler) exchangeCredential(ctx context.Context, owner uint, session *cluster.OAuthSessionRecord, raw, code string) (string, error) {
+	client, errClient := userOAuthClient(raw)
+	if errClient != nil {
+		return "", errClient
+	}
+	defer client.CloseIdleConnections()
 	data, errData := cluster.OAuthSessionData(session)
 	if errData != nil {
 		return "", errData
 	}
-	record, errGrant := grants.CompleteBrowserLogin(ctx, h.grantConfig(raw), session.Provider, session.State, code, data, client)
+	provider, _ := grants.LookupOAuthProvider(session.Provider)
+	record, errGrant := grants.CompleteBrowserLogin(ctx, h.grantConfig(raw), provider.BrowserSession, session.State, code, data, client)
 	if errGrant != nil {
 		return "", errGrant
 	}
+	return h.saveCredential(ctx, owner, session, record)
+}
+
+func (h *Handler) saveCredential(ctx context.Context, owner uint, session *cluster.OAuthSessionRecord, record *sdkauth.Auth) (string, error) {
 	if record == nil || record.Provider != session.Provider {
 		return "", cluster.ErrAccountConflict
 	}
@@ -199,10 +357,14 @@ func (h *Handler) exchangeCredential(ctx context.Context, owner uint, session *c
 	if errMeta != nil {
 		return "", errMeta
 	}
-	for _, field := range []string{"access_token", "refresh_token"} {
-		if token, _ := metadata[field].(string); strings.TrimSpace(token) == "" {
-			return "", errors.New("incomplete Codex OAuth grant")
-		}
+	provider, ok := grants.LookupOAuthProvider(record.Provider)
+	access, _ := metadata["access_token"].(string)
+	if record.Provider == "devin" {
+		access, _ = metadata["session_token"].(string)
+	}
+	view := &sdkauth.Auth{Provider: record.Provider, Metadata: metadata, Attributes: record.Attributes}
+	if !ok || strings.TrimSpace(access) == "" || (provider.RefreshFamily != "" && grants.BuiltInRefreshReason(view) != "") {
+		return "", errors.New("incomplete OAuth grant")
 	}
 	delete(metadata, "uuid")
 	if session.AuthID != "" {
@@ -220,7 +382,7 @@ func (h *Handler) exchangeCredential(ctx context.Context, owner uint, session *c
 	if errParse != nil {
 		return "", errParse
 	}
-	if len(auths) != 1 || auths[0] == nil || auths[0].ID != id {
+	if len(auths) != 1 || auths[0] == nil || auths[0].ID != id || auths[0].Provider != session.Provider {
 		return "", cluster.ErrAccountConflict
 	}
 	var key string

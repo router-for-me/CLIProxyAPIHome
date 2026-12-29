@@ -98,8 +98,17 @@ func socksConnect(conn net.Conn) error {
 		return errHost
 	}
 	host := string(data[:length])
-	if host != "auth.openai.com" && host != "chatgpt.com" || data[length] != 1 || data[length+1] != 187 {
-		return errors.New("unexpected upstream")
+	if data[length] != 1 || data[length+1] != 187 {
+		return errors.New("expected an HTTPS upstream")
+	}
+	switch host {
+	case "auth.openai.com", "chatgpt.com", "platform.claude.com", "api.anthropic.com", "auth.x.ai",
+		"api.devin.ai", "server.codeium.com", "oauth2.googleapis.com", "www.googleapis.com",
+		"daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com", "aicode.googleapis.com",
+		"auth.kimi.com", "auth.kimi.ai", "github.com", "api.github.com", "api.individual.githubcopilot.com",
+		"auth.meta.com", "api.meta.ai":
+	default:
+		return fmt.Errorf("unexpected test upstream %q", host)
 	}
 	if _, errWrite := conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}); errWrite != nil {
 		return errWrite
@@ -166,7 +175,7 @@ func privateEndpoint(t *testing.T, router http.Handler, method, path string, bod
 	if response.Code != want {
 		t.Fatalf("%s %s = %d, want %d", method, strings.Split(path, "?")[0], response.Code, want)
 	}
-	for _, secret := range []string{"socks5://", "exit-user", "exit-secret", "refresh-alice", "access-alice", "code_verifier", "id_token\"", "proxy_url", "127.0.0.1:"} {
+	for _, secret := range []string{"socks5://", "exit-user", "exit-secret", "refresh-alice", "access-alice", "code_verifier", "id_token\"", "proxy_url", "127.0.0.1:", "private-fixture-", "device_code", "dca_token", "session_token", "antigravity_account_binding"} {
 		if strings.Contains(response.Body.String(), secret) {
 			t.Fatalf("private material in %s response", method)
 		}
@@ -176,6 +185,22 @@ func privateEndpoint(t *testing.T, router http.Handler, method, path string, bod
 		t.Fatal(errDecode)
 	}
 	return result
+}
+
+// Tests using this transport run serially. They trust only the test exit's
+// TLS certificate and fail any attempt to dial a direct upstream.
+func privateTestRoots(t *testing.T) *x509.CertPool {
+	t.Helper()
+	roots := x509.NewCertPool()
+	old := http.DefaultTransport
+	testTransport := old.(*http.Transport).Clone()
+	testTransport.TLSClientConfig = &tls.Config{RootCAs: roots, ServerName: "example.com", MinVersion: tls.VersionTLS12}
+	testTransport.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("direct connections prohibited in test")
+	}
+	http.DefaultTransport = testTransport
+	t.Cleanup(func() { http.DefaultTransport = old; testTransport.CloseIdleConnections() })
+	return roots
 }
 
 // This test is serial because it installs trust for httptest's certificate.
@@ -190,15 +215,7 @@ func TestUserCredentialCodexViaSOCKS(t *testing.T) {
 	collector := quota.NewCollector(h.repo, quota.Options{Owner: "test", GlobalProxyURL: "socks5://127.0.0.1:1"})
 	h.QuotaRecollect = collector
 	t.Cleanup(collector.Wait)
-	roots := x509.NewCertPool()
-	old := http.DefaultTransport
-	testTransport := old.(*http.Transport).Clone()
-	testTransport.TLSClientConfig = &tls.Config{RootCAs: roots, ServerName: "example.com", MinVersion: tls.VersionTLS12}
-	testTransport.DialContext = func(context.Context, string, string) (net.Conn, error) {
-		return nil, errors.New("direct connections prohibited in test")
-	}
-	http.DefaultTransport = testTransport
-	t.Cleanup(func() { http.DefaultTransport = old; testTransport.CloseIdleConnections() })
+	roots := privateTestRoots(t)
 	type owner struct {
 		upstream                              *codexUpstream
 		id                                    uint
@@ -351,8 +368,16 @@ func TestUserCredentialCodexViaSOCKS(t *testing.T) {
 	} {
 		privateEndpoint(t, router, tc.method, path+tc.suffix, gin.H{"disabled": true}, other.bearer, 404)
 	}
+	reg := registry.GetGlobalRegistry()
+	otherEpoch := reg.ClientRegistrationEpoch(other.credential)
 	privateEndpoint(t, router, "PATCH", path, gin.H{"disabled": true}, first.bearer, 200)
+	if len(reg.GetModelsForClient(first.credential)) != 0 || reg.ClientRegistrationEpoch(other.credential) <= otherEpoch {
+		t.Fatal("disabling a private credential did not reload the full catalog")
+	}
 	privateEndpoint(t, router, "PATCH", path, gin.H{"disabled": false}, first.bearer, 200)
+	if len(reg.GetModelsForClient(first.credential)) == 0 {
+		t.Fatal("re-enabled credential is missing from the catalog")
+	}
 	rotated := privateEndpoint(t, router, "POST", path+"/key/rotate", nil, first.bearer, 200)
 	if rotated["api_key"] == first.key {
 		t.Fatal("rotation did not replace the key")
@@ -399,6 +424,9 @@ func TestUserCredentialCodexViaSOCKS(t *testing.T) {
 		}
 	}
 	privateEndpoint(t, router, "DELETE", path, nil, first.bearer, 200)
+	if _, found := h.runtime.CoreManager().GetByID(first.credential); found || len(reg.GetModelsForClient(first.credential)) != 0 {
+		t.Fatal("deleted credential survived the full reload")
+	}
 	privateEndpoint(t, router, "GET", path, nil, first.bearer, 404)
 	if valid, errKey := h.repo.ValidateAPIKey(ctx, rotated["api_key"].(string)); errKey != nil || valid {
 		t.Fatal("key survived deletion")

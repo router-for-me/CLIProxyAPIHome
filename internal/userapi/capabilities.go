@@ -7,6 +7,17 @@ import (
 	"github.com/router-for-me/CLIProxyAPIHome/internal/buildinfo"
 )
 
+func (h *Handler) availableOAuthProviders() []string {
+	cfg := h.runtime.Config()
+	providers := make([]string, 0, len(userOAuthProviders))
+	for _, provider := range userOAuthProviders {
+		if cfg.OAuthProviderEnabled(provider) {
+			providers = append(providers, provider)
+		}
+	}
+	return providers
+}
+
 // GetCapabilities reports optional User API features without exposing mail configuration.
 //
 // The manifest spans subsystems on purpose: a client reads it once at startup to
@@ -15,6 +26,7 @@ import (
 func (h *Handler) GetCapabilities(c *gin.Context) {
 	enabled := h.userEmailEnabled()
 	c.JSON(http.StatusOK, gin.H{
+		"oauth_providers": h.availableOAuthProviders(),
 		"capabilities": gin.H{
 			"email_registration": enabled,
 			"email_verification": enabled,

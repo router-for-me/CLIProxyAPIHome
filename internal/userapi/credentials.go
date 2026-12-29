@@ -54,7 +54,8 @@ func quotaResponse(q cluster.QuotaCredentialSnapshot) gin.H {
 func credentialResponse(item cluster.UserCredential) gin.H {
 	a := item.Auth
 	email, _ := a.Metadata["email"].(string)
-	account := a.CodexAccountID()
+	username, _ := a.Metadata["username"].(string)
+	userName, _ := a.Metadata["user_name"].(string)
 	var refreshed any
 	if !a.LastRefreshedAt.IsZero() {
 		refreshed = a.LastRefreshedAt
@@ -63,7 +64,7 @@ func credentialResponse(item cluster.UserCredential) gin.H {
 	if key := item.Key.APIKey; len(key) > 8 {
 		masked = "••••" + key[len(key)-4:]
 	}
-	return gin.H{"id": a.ID, "name": firstNonEmpty(email, account, a.Provider), "provider": a.Provider, "account_id": account,
+	return gin.H{"id": a.ID, "name": firstNonEmpty(email, username, userName, item.AccountID, a.Provider), "provider": a.Provider, "account_id": item.AccountID,
 		"status": a.Status, "disabled": a.Disabled, "service_available": item.ServiceAvailable, "created_at": a.CreatedAt,
 		"last_refreshed_at": refreshed, "api_key_id": item.Key.ID, "masked_key": masked, "quota": quotaResponse(item.Quota)}
 }
@@ -134,9 +135,10 @@ func (h *Handler) changeCredential(c *gin.Context) {
 // The database transaction has committed. Cluster events retry local refresh
 // if a client disconnects or a reload fails after a successful mutation.
 func (h *Handler) refreshCredential(ctx context.Context, id string) {
+	// Record deletions before the full reload merges in-flight index updates.
 	errReload := h.runtime.RefreshClusterAuthIndex(ctx, id)
 	if errReload == nil {
-		errReload = h.runtime.ApplyClusterAuth(ctx, id)
+		errReload = h.runtime.ReloadAuths(ctx)
 	}
 	if errReload != nil {
 		log.Warn("credential reload deferred to cluster event")

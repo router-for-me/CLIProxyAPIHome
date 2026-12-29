@@ -11,6 +11,7 @@ import (
 	copilotauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/copilot"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/util"
 	log "github.com/sirupsen/logrus"
@@ -372,9 +373,19 @@ func (r *Runtime) discoverCopilotModels(ctx context.Context, id string) {
 	if !copilotTokenUsable(full, time.Now()) || full.RuntimeProjection {
 		return
 	}
+	if errProxy := r.coreManager.CheckPrivateProxy(probeCtx, full); errProxy != nil {
+		r.recordCopilotLookupFailure(ctx, id, probe, "proxy", errProxy)
+		return
+	}
 	token := extractAccessToken(full)
 	client := &http.Client{Transport: r.coreManager.AuthRoundTripper(full)}
-	if client.Transport == nil {
+	if full.OwnerUserID != nil {
+		if client.Transport == nil {
+			r.recordCopilotLookupFailure(ctx, id, probe, "proxy", errors.New("private proxy transport unavailable"))
+			return
+		}
+		client.CheckRedirect = proxyutil.SameOriginRedirectPolicy(nil)
+	} else if client.Transport == nil {
 		cfg := r.Config()
 		if cfg != nil {
 			sdkCfg := cfg.SDKConfig

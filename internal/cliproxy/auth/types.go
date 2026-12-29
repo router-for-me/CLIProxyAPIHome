@@ -38,6 +38,8 @@ func (a *Auth) CopilotGrantFingerprint() string {
 type Auth struct {
 	// OwnerUserID is supplied solely by Home storage and is never sent to CPA.
 	OwnerUserID *uint `json:"-"`
+	// PrivateGrantIdentity keeps a grant-only binding stable across token rotations.
+	PrivateGrantIdentity string `json:"-"`
 	// ID uniquely identifies the auth record across restarts.
 	ID string `json:"id"`
 	// Index is a stable runtime identifier derived from auth metadata (not persisted).
