@@ -27,6 +27,7 @@ import (
 
 type Repository struct {
 	db                       *gorm.DB
+	publicCatalog            atomic.Pointer[publicCatalogSnapshot]
 	pluginSyncConfig         atomic.Pointer[pluginSyncConfigSnapshot]
 	cpaSnapshotMu            sync.Mutex
 	sessionRootCacheMu       sync.RWMutex
@@ -117,6 +118,7 @@ func AuthToRecord(auth *coreauth.Auth) (*AuthRecord, error) {
 
 	record := &AuthRecord{
 		UUID:                 auth.ID,
+		UserID:               auth.OwnerUserID,
 		AuthJSON:             JSONB(rawJSON),
 		Version:              1,
 		QuotaIdentityVersion: 1,
@@ -132,6 +134,13 @@ func AuthToRecord(auth *coreauth.Auth) (*AuthRecord, error) {
 		UpdatedAt:            auth.UpdatedAt,
 	}
 
+	if auth.OwnerUserID != nil {
+		identity := privateIdentity(auth)
+		if *auth.OwnerUserID == 0 || identity == "" {
+			return nil, ErrPrivateCredential
+		}
+		record.PrivateIdentity = &identity
+	}
 	if auth.Attributes != nil {
 		record.BaseURL = strings.TrimSpace(auth.Attributes["base_url"])
 		record.APIKeyHash = hashValue(auth.Attributes["api_key"])
@@ -200,6 +209,7 @@ func RecordToAuth(record *AuthRecord) (*coreauth.Auth, error) {
 		grants.RestoreOAuthRoutingMetadata(&view)
 		auth.Attributes, auth.ProxyURL = view.Attributes, view.ProxyURL
 	}
+	auth.OwnerUserID = record.UserID
 	auth.Index = record.Index
 	auth.StateVersion = record.Version
 	auth.CredentialIdentityVersion = quotaCredentialIdentityVersion(*record)
@@ -243,8 +253,22 @@ func (r *Repository) upsertAuthWithResult(ctx context.Context, auth *coreauth.Au
 	out := record
 	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
-			if err := seedCodexClaim(tx, auth.Metadata); err != nil {
-				return err
+			// Public imports and self-service callbacks must agree even when
+			// two nodes receive the same upstream account under different UUIDs.
+			if identity := privateIdentity(auth); record.UserID == nil && auth.StateVersion == 0 && identity != "" {
+				if errLock := lockAPIKeyMutationTransaction(tx); errLock != nil {
+					return errLock
+				}
+				var count int64
+				if errFind := tx.Model(&AuthRecord{}).Where("private_identity = ? AND uuid <> ?", identity, record.UUID).Count(&count).Error; errFind != nil {
+					return errFind
+				}
+				if count != 0 {
+					return ErrAccountConflict
+				}
+			}
+			if errSeed := seedCodexClaim(tx, auth.Metadata); errSeed != nil {
+				return errSeed
 			}
 		}
 
@@ -266,6 +290,18 @@ func (r *Repository) upsertAuthWithResult(ctx context.Context, auth *coreauth.Au
 		case errFirst != nil:
 			return errFirst
 		default:
+			if !sameOptionalUint(existing.UserID, record.UserID) || (existing.UserID != nil && (existing.DeletedAt.Valid || !sameOptionalString(existing.PrivateIdentity, record.PrivateIdentity))) {
+				return ErrPrivateCredential
+			}
+			if existing.UserID != nil {
+				current, errDecode := RecordToAuth(&existing)
+				if errDecode != nil {
+					return errDecode
+				}
+				if auth.ProxyURL != current.ProxyURL || preserveDisabled {
+					return ErrPrivateCredential
+				}
+			}
 			if auth.StateVersion > 0 {
 				switch {
 				case existing.DeletedAt.Valid, existing.Version > auth.StateVersion:
@@ -506,6 +542,12 @@ func (r *Repository) mutateAuthState(ctx context.Context, uuid string, op string
 		auth.ID = uuid
 		auth.Index = uuid
 
+		if op == "refresh-claim" && existing.UserID != nil {
+			p, errProxy := userProxy(txDB, *existing.UserID, ProxyBound, time.Time{})
+			if errProxy != nil || p.ProxyURL != auth.ProxyURL {
+				return ErrProxyUnavailable
+			}
+		}
 		mutation := mutate(auth)
 		switch mutation {
 		case coreauth.StateMutationUnchanged:
@@ -523,6 +565,9 @@ func (r *Repository) mutateAuthState(ctx context.Context, uuid string, op string
 		record, errRecord := AuthToRecord(auth)
 		if errRecord != nil {
 			return errRecord
+		}
+		if !sameOptionalUint(existing.UserID, record.UserID) || !sameOptionalString(existing.PrivateIdentity, record.PrivateIdentity) {
+			return ErrPrivateCredential
 		}
 		identityChanged := quotaCredentialIdentityChanged(*existing, *record)
 		record.QuotaIdentityVersion = quotaCredentialIdentityVersion(*existing)
@@ -833,16 +878,19 @@ func cpaNodeKey(item node.Node) string {
 	return "ip:" + clientIP
 }
 
-// ListAuths returns an auths.
-func (r *Repository) ListAuths(ctx context.Context) ([]*coreauth.Auth, error) {
-	// Normalize auth state before updating runtime indexes.
+// ListAuths loads active credentials, optionally limited to the supplied UUIDs.
+func (r *Repository) ListAuths(ctx context.Context, ids ...string) ([]*coreauth.Auth, error) {
 	db, errDB := r.database()
 	if errDB != nil {
 		return nil, errDB
 	}
 
 	var records []AuthRecord
-	if errFind := db.WithContext(contextOrBackground(ctx)).Order("id").Find(&records).Error; errFind != nil {
+	query := db.WithContext(contextOrBackground(ctx)).Order("id")
+	if len(ids) > 0 {
+		query = query.Where("uuid IN ?", ids)
+	}
+	if errFind := query.Find(&records).Error; errFind != nil {
 		return nil, errFind
 	}
 
@@ -876,6 +924,9 @@ func (r *Repository) SoftDeleteAuthWithVersion(ctx context.Context, uuid string)
 	ctx = contextOrBackground(ctx)
 	deletedVersion := int64(0)
 	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if errLock := lockAPIKeyMutationTransaction(tx); errLock != nil {
+			return errLock
+		}
 		record := AuthRecord{}
 		query := tx.Where("uuid = ?", uuid)
 		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
@@ -897,6 +948,17 @@ func (r *Repository) SoftDeleteAuthWithVersion(ctx context.Context, uuid string)
 		}
 		if errDeleteWindows := tx.Where("credential_id = ?", uuid).Delete(&QuotaWindowRecord{}).Error; errDeleteWindows != nil {
 			return errDeleteWindows
+		}
+		if record.UserID != nil {
+			if errKeys := tx.Where("auth_id = ?", uuid).Delete(&APIKeyRecord{}).Error; errKeys != nil {
+				return errKeys
+			}
+			if errLogin := tx.Model(&OAuthSessionRecord{}).Where("user_id = ? AND auth_id = ? AND status IN ?", *record.UserID, uuid, activeUserLogins).Updates(map[string]any{"status": "cancelled", "data": nil}).Error; errLogin != nil {
+				return errLogin
+			}
+			if errConfig := appendEvent(tx, "config", "upsert", configAPIKeysRootKey, time.Now().UnixNano()); errConfig != nil {
+				return errConfig
+			}
 		}
 		if errEvent := appendEvent(tx, "auth", "delete", record.UUID, record.Version); errEvent != nil {
 			return errEvent
@@ -1024,6 +1086,9 @@ func replaceAPIKeysTxWithStats(ctx context.Context, tx *gorm.DB, keys []string) 
 	for _, key := range keys {
 		keep[key] = struct{}{}
 		if record := existingByKey[key]; record != nil {
+			if record.AuthID != nil && record.DeletedAt.Valid {
+				return APIKeyUpsertStats{}, ErrPrivateCredential
+			}
 			if record.DeletedAt.Valid {
 				if errRestore := tx.WithContext(contextOrBackground(ctx)).Unscoped().
 					Model(&APIKeyRecord{}).
@@ -1048,7 +1113,7 @@ func replaceAPIKeysTxWithStats(ctx context.Context, tx *gorm.DB, keys []string) 
 		if key == "" {
 			continue
 		}
-		if _, ok := keep[key]; ok {
+		if _, ok := keep[key]; ok || record.AuthID != nil {
 			continue
 		}
 		if record.DeletedAt.Valid {
@@ -1084,6 +1149,8 @@ func upsertAPIKeysTxWithStats(ctx context.Context, tx *gorm.DB, keys []string) (
 			stats.Created++
 		case errFirst != nil:
 			return APIKeyUpsertStats{}, errFirst
+		case record.AuthID != nil && record.DeletedAt.Valid:
+			return APIKeyUpsertStats{}, ErrPrivateCredential
 		case record.DeletedAt.Valid:
 			if errRestore := tx.WithContext(contextOrBackground(ctx)).Unscoped().
 				Model(&APIKeyRecord{}).
@@ -1415,7 +1482,7 @@ func (r *Repository) LoadConfigSnapshot(ctx context.Context) (map[string]json.Ra
 	}
 
 	var apiKeyRecords []APIKeyRecord
-	if errFind := db.WithContext(contextOrBackground(ctx)).Order("id").Find(&apiKeyRecords).Error; errFind != nil {
+	if errFind := db.WithContext(contextOrBackground(ctx)).Where("auth_id IS NULL").Order("id").Find(&apiKeyRecords).Error; errFind != nil {
 		return nil, errFind
 	}
 	if len(apiKeyRecords) > 0 {

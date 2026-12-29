@@ -1,0 +1,406 @@
+package userapi
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/quota"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
+)
+
+// Terminate the SOCKS handshake before handing the socket to a TLS test
+// server. No DNS resolution or forwarding outside the loopback interface.
+type mockExit struct {
+	net.Listener
+	t *testing.T
+}
+
+func (l *mockExit) Accept() (net.Conn, error) {
+	conn, errAccept := l.Listener.Accept()
+	if errAccept != nil {
+		return nil, errAccept
+	}
+	if errHandshake := socksConnect(conn); errHandshake != nil {
+		l.t.Errorf("SOCKS handshake: %v", errHandshake)
+		if errClose := conn.Close(); errClose != nil {
+			l.t.Error(errClose)
+		}
+		return nil, errHandshake
+	}
+	return conn, nil
+}
+
+func socksConnect(conn net.Conn) error {
+	if errDeadline := conn.SetDeadline(time.Now().Add(5 * time.Second)); errDeadline != nil {
+		return errDeadline
+	}
+	var data [260]byte
+	read := func(n int) error { _, errRead := io.ReadFull(conn, data[:n]); return errRead }
+	if errRead := read(2); errRead != nil {
+		return errRead
+	}
+	if data[0] != 5 {
+		return errors.New("expected SOCKS5")
+	}
+	if errMethods := read(int(data[1])); errMethods != nil {
+		return errMethods
+	}
+	if _, errWrite := conn.Write([]byte{5, 2}); errWrite != nil {
+		return errWrite
+	}
+	if errAuth := read(2); errAuth != nil {
+		return errAuth
+	}
+	n := int(data[1])
+	if errUser := read(n + 1); errUser != nil {
+		return errUser
+	}
+	if string(data[:n]) != "exit-user" {
+		return errors.New("wrong proxy username")
+	}
+	size := int(data[n])
+	if errPass := read(size); errPass != nil {
+		return errPass
+	}
+	if string(data[:size]) != "exit-secret" {
+		return errors.New("wrong proxy password")
+	}
+	if _, errWrite := conn.Write([]byte{1, 0}); errWrite != nil {
+		return errWrite
+	}
+	if errConnect := read(5); errConnect != nil {
+		return errConnect
+	}
+	if data[0] != 5 || data[1] != 1 || data[3] != 3 {
+		return errors.New("expected a hostname CONNECT")
+	}
+	length := int(data[4])
+	if errHost := read(length + 2); errHost != nil {
+		return errHost
+	}
+	host := string(data[:length])
+	if host != "auth.openai.com" && host != "chatgpt.com" || data[length] != 1 || data[length+1] != 187 {
+		return errors.New("unexpected upstream")
+	}
+	if _, errWrite := conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}); errWrite != nil {
+		return errWrite
+	}
+	return conn.SetDeadline(time.Time{})
+}
+
+type codexUpstream struct {
+	name                     string
+	codes, refreshes, probes atomic.Int32
+	challenge                atomic.Value
+}
+
+func (up *codexUpstream) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch req.URL.Path {
+	case "/oauth/token":
+		name := up.name
+		if req.FormValue("code") == "code-"+up.name+"-second" {
+			name += "-second"
+		}
+		omit := strings.TrimPrefix(req.FormValue("code"), "code-"+name+"-missing-")
+		incomplete := omit == "access_token" || omit == "refresh_token"
+		if req.FormValue("grant_type") == "authorization_code" {
+			digest := sha256.Sum256([]byte(req.FormValue("code_verifier")))
+			if (!incomplete && req.FormValue("code") != "code-"+name) || base64.RawURLEncoding.EncodeToString(digest[:]) != up.challenge.Load() {
+				http.Error(w, "wrong proxy or PKCE", http.StatusBadRequest)
+				return
+			}
+			if !incomplete {
+				up.codes.Add(1)
+			}
+		} else {
+			if req.FormValue("refresh_token") != "refresh-"+up.name {
+				http.Error(w, "wrong proxy", http.StatusBadRequest)
+				return
+			}
+			up.refreshes.Add(1)
+		}
+		payload := fmt.Sprintf(`{"email":"%s@example.org","https://api.openai.com/auth":{"chatgpt_account_id":"%s","chatgpt_plan_type":"plus"}}`, name, name)
+		token := "e30." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".signature"
+		grant := gin.H{"id_token": token, "access_token": "access-" + name, "refresh_token": "refresh-" + name, "expires_in": 3600, "token_type": "Bearer"}
+		if incomplete {
+			delete(grant, omit)
+		}
+		_ = json.NewEncoder(w).Encode(grant)
+	case "/backend-api/wham/usage":
+		if req.Header.Get("Authorization") != "Bearer access-"+up.name || req.Header.Get("Chatgpt-Account-Id") != up.name {
+			http.Error(w, "wrong account", http.StatusForbidden)
+			return
+		}
+		up.probes.Add(1)
+		_, _ = io.WriteString(w, `{"rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":18000,"reset_after_seconds":3600}}}`)
+	case "/backend-api/wham/rate-limit-reset-credits":
+		_, _ = io.WriteString(w, `{"available_count":0,"credits":[]}`)
+	default:
+		http.Error(w, "unexpected upstream", http.StatusNotFound)
+	}
+}
+
+func privateEndpoint(t *testing.T, router http.Handler, method, path string, body any, token string, want int) gin.H {
+	t.Helper()
+	response := performUserJSONRequest(t, router, method, "/user/"+path, body, token)
+	if response.Code != want {
+		t.Fatalf("%s %s = %d, want %d", method, strings.Split(path, "?")[0], response.Code, want)
+	}
+	for _, secret := range []string{"socks5://", "exit-user", "exit-secret", "refresh-alice", "access-alice", "code_verifier", "id_token\"", "proxy_url", "127.0.0.1:"} {
+		if strings.Contains(response.Body.String(), secret) {
+			t.Fatalf("private material in %s response", method)
+		}
+	}
+	var result gin.H
+	if errDecode := json.Unmarshal(response.Body.Bytes(), &result); errDecode != nil {
+		t.Fatal(errDecode)
+	}
+	return result
+}
+
+// This test is serial because it installs trust for httptest's certificate.
+// Each login uses its own actual SOCKS5 dialer and the production SDK endpoint.
+func TestUserCredentialCodexViaSOCKS(t *testing.T) {
+	ctx := t.Context()
+	h, router, db := newUserEmailTestHandler(t, nil)
+	if _, errInit := h.repo.EnsureLifecycleConfig(ctx, 20*time.Second); errInit != nil {
+		t.Fatal(errInit)
+	}
+	h.runtime.SetClusterAdapter(cluster.NewRuntimeAdapter(h.repo, "worker"))
+	collector := quota.NewCollector(h.repo, quota.Options{Owner: "test", GlobalProxyURL: "socks5://127.0.0.1:1"})
+	h.QuotaRecollect = collector
+	t.Cleanup(collector.Wait)
+	roots := x509.NewCertPool()
+	old := http.DefaultTransport
+	testTransport := old.(*http.Transport).Clone()
+	testTransport.TLSClientConfig = &tls.Config{RootCAs: roots, ServerName: "example.com", MinVersion: tls.VersionTLS12}
+	testTransport.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("direct connections prohibited in test")
+	}
+	http.DefaultTransport = testTransport
+	t.Cleanup(func() { http.DefaultTransport = old; testTransport.CloseIdleConnections() })
+	type owner struct {
+		upstream                              *codexUpstream
+		id                                    uint
+		bearer, state, credential, key, proxy string
+	}
+	owners := make([]owner, 2)
+	for i, name := range []string{"alice", "bob"} {
+		a := &owners[i]
+		a.upstream = &codexUpstream{name: name}
+		server := httptest.NewUnstartedServer(a.upstream)
+		server.Listener = &mockExit{Listener: server.Listener, t: t}
+		server.StartTLS()
+		t.Cleanup(server.Close)
+		roots.AddCert(server.Certificate())
+		a.proxy = "socks5://exit-user:exit-secret@" + server.Listener.Addr().String()
+		if _, errProxy := h.repo.CreateProxyPoolItem(ctx, cluster.ProxyPoolUpdate{Name: name, ProxyURL: a.proxy, MaxUsers: 1}); errProxy != nil {
+			t.Fatal(errProxy)
+		}
+		unlimited := true
+		user, errUser := h.repo.CreateUser(ctx, cluster.UserUpdate{Username: &name, CreditsUnlimited: &unlimited})
+		if errUser != nil {
+			t.Fatal(errUser)
+		}
+		a.id = user.ID
+		a.bearer = createUserTestBearerToken(t, h, user.ID, user.SessionVersion)
+		if i == 0 {
+			for _, field := range []string{"access_token", "refresh_token"} {
+				login := privateEndpoint(t, router, "POST", "oauth/start", gin.H{"provider": "codex"}, a.bearer, 200)
+				u, _ := url.Parse(login["url"].(string))
+				a.upstream.challenge.Store(u.Query().Get("code_challenge"))
+				privateEndpoint(t, router, "POST", "oauth/callback", gin.H{"state": login["state"], "code": "code-" + name + "-missing-" + field}, a.bearer, 502)
+				counts, errCounts := h.repo.ProxyOccupancy(ctx)
+				keys, errKeys := h.repo.ListAPIKeyRecordsForUser(ctx, a.id)
+				rows, errRows := h.repo.UserCredentials(ctx, a.id, "")
+				if errCounts != nil || errKeys != nil || errRows != nil || len(counts)+len(keys)+len(rows) != 0 {
+					t.Fatalf("incomplete %s grant left a reservation, credential or key", field)
+				}
+			}
+		}
+		start := privateEndpoint(t, router, "POST", "oauth/start", gin.H{"provider": "codex", "user_id": 9999, "proxy_url": "direct"}, a.bearer, 200)
+		a.state = start["state"].(string)
+		login, errLogin := url.Parse(start["url"].(string))
+		if errLogin != nil || login.Query().Get("state") != a.state || login.Query().Get("code_challenge") == "" {
+			t.Fatal("invalid login URL")
+		}
+		a.upstream.challenge.Store(login.Query().Get("code_challenge"))
+		if admin, errAdmin := h.repo.GetOAuthSession(ctx, a.state); errAdmin != nil || admin != nil {
+			t.Fatal("admin session accepted user state")
+		}
+	}
+	first, other := &owners[0], &owners[1]
+	privateEndpoint(t, router, "GET", "credentials", nil, "", 401)
+	privateEndpoint(t, router, "GET", "oauth/status?state="+first.state, nil, other.bearer, 404)
+	privateEndpoint(t, router, "DELETE", "oauth/session?state="+first.state, nil, other.bearer, 404)
+	privateEndpoint(t, router, "POST", "oauth/callback", gin.H{"state": first.state, "code": "stolen"}, other.bearer, 404)
+	privateEndpoint(t, router, "POST", "oauth/callback", gin.H{"state": first.state, "redirect_url": "http://localhost:1455/auth/callback?code=x&state=wrong"}, first.bearer, 400)
+	// A second Home handler can claim the same database-backed sessions.
+	node := NewHandler(cluster.NewRepository(db), h.runtime)
+	peer := gin.New()
+	Register(peer.Group("/user"), node)
+	results := make(chan int, 2)
+	for i := range owners {
+		a := &owners[i]
+		go func() {
+			callback := "http://localhost:1455/auth/callback?state=" + a.state + "&code=code-" + a.upstream.name
+			response := performUserJSONRequest(t, peer, "POST", "/user/oauth/callback", gin.H{"state": a.state, "redirect_url": callback}, a.bearer)
+			var result struct {
+				ID string `json:"credential_id"`
+			}
+			if errDecode := json.Unmarshal(response.Body.Bytes(), &result); errDecode != nil {
+				t.Error(errDecode)
+			}
+			a.credential = result.ID
+			results <- response.Code
+		}()
+	}
+	for range owners {
+		if code := <-results; code != 200 {
+			t.Errorf("callback status=%d", code)
+		}
+	}
+	if t.Failed() {
+		return
+	}
+	for i := range owners {
+		a := &owners[i]
+		if a.credential == "" {
+			t.Fatal("no credential")
+		}
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.credential) })
+		path := "credentials/" + a.credential
+		replay := privateEndpoint(t, router, "POST", "oauth/callback", gin.H{"state": a.state, "code": "duplicate"}, a.bearer, 200)
+		if replay["status"] != "complete" || replay["credential_id"] != a.credential || a.upstream.codes.Load() != 1 {
+			t.Fatal("callback replay was not idempotent")
+		}
+		list := privateEndpoint(t, router, "GET", "credentials", nil, a.bearer, 200)
+		if len(list["items"].([]any)) != 1 {
+			t.Fatal("list isolation")
+		}
+		row := privateEndpoint(t, router, "GET", path, nil, a.bearer, 200)
+		if row["account_id"] != a.upstream.name || row["service_available"] != true || row["api_key"] != nil || row["masked_key"] == "" {
+			t.Fatal("credential view missing or unsafe")
+		}
+		key := privateEndpoint(t, router, "GET", path+"/key", nil, a.bearer, 200)
+		a.key = key["api_key"].(string)
+		if !strings.HasPrefix(a.key, "cpah_") {
+			t.Fatal("invalid generated key")
+		}
+		auth, _, errGet := h.repo.GetAuth(ctx, a.credential)
+		if errGet != nil || auth.ProxyURL != a.proxy || auth.OwnerUserID == nil || *auth.OwnerUserID != a.id {
+			t.Fatal("incorrect private projection")
+		}
+		authResult, authErr := h.runtime.Authenticate(ctx, http.Header{"Authorization": {"Bearer " + a.key}})
+		if authErr != nil || authResult.Principal != a.key {
+			t.Fatal("dedicated key did not authenticate via the cluster store")
+		}
+		models := registry.GetGlobalRegistry().GetModelsForClient(a.credential)
+		if len(models) == 0 {
+			t.Fatal("missing model registration")
+		}
+		access := getUserModels(t, h.ListAccessibleModels, "/models/accessible", a.bearer)
+		if len(access.Models) == 0 || !access.Access.Restricted || access.Access.Reason != modelAccessReasonCredentials {
+			t.Fatal("dedicated keys must report credential-restricted model access")
+		}
+		model := models[0].ID
+		headers := http.Header{"X-Session-Id": {"shared-session"}}
+		dispatch, errDispatch := h.runtime.DispatchForAPIKey(ctx, model, headers, a.key)
+		if errDispatch != nil || dispatch.AuthID != a.credential || dispatch.Auth.ProxyURL != a.proxy {
+			t.Fatalf("private dispatch: %v", errDispatch)
+		}
+		if _, errPin := h.runtime.DispatchForAPIKeyWithConcurrency(ctx, model, headers, a.key, "", nil, owners[1-i].credential, home.DispatchConcurrencyContext{}); errPin == nil {
+			t.Fatal("pinned credential bypassed scope")
+		}
+		if _, errRetry := h.runtime.DispatchForAPIKeyWithConcurrency(ctx, model, headers, a.key, "", []string{a.credential}, "", home.DispatchConcurrencyContext{RetryRound: 1}); errRetry == nil {
+			t.Fatal("retry switched accounts")
+		}
+		privateEndpoint(t, router, "POST", path+"/quota", nil, a.bearer, 202)
+		collector.Wait()
+		view := privateEndpoint(t, router, "GET", path, nil, a.bearer, 200)["quota"].(map[string]any)
+		if len(view["windows"].([]any)) == 0 || a.upstream.probes.Load() != 1 {
+			t.Fatalf("quota query did not use the selected proxy, probes=%d", a.upstream.probes.Load())
+		}
+		if _, errRefresh := h.runtime.CoreManager().RefreshAuthCredential(ctx, auth); errRefresh != nil || a.upstream.refreshes.Load() != 1 {
+			t.Fatalf("refresh did not use the selected proxy: %v", errRefresh)
+		}
+	}
+	path := "credentials/" + first.credential
+	for _, tc := range []struct{ method, suffix string }{
+		{"GET", ""}, {"GET", "/key"}, {"POST", "/key/rotate"}, {"POST", "/quota"}, {"PATCH", ""}, {"DELETE", ""}, {"POST", "/reauthorize"},
+	} {
+		privateEndpoint(t, router, tc.method, path+tc.suffix, gin.H{"disabled": true}, other.bearer, 404)
+	}
+	privateEndpoint(t, router, "PATCH", path, gin.H{"disabled": true}, first.bearer, 200)
+	privateEndpoint(t, router, "PATCH", path, gin.H{"disabled": false}, first.bearer, 200)
+	rotated := privateEndpoint(t, router, "POST", path+"/key/rotate", nil, first.bearer, 200)
+	if rotated["api_key"] == first.key {
+		t.Fatal("rotation did not replace the key")
+	}
+	start := privateEndpoint(t, router, "POST", path+"/reauthorize", nil, first.bearer, 200)
+	authURL, _ := url.Parse(start["url"].(string))
+	first.upstream.challenge.Store(authURL.Query().Get("code_challenge"))
+	renew := privateEndpoint(t, peer, "POST", "oauth/callback", gin.H{"state": start["state"], "code": "code-alice"}, first.bearer, 200)
+	if renew["credential_id"] != first.credential || privateEndpoint(t, router, "GET", path+"/key", nil, first.bearer, 200)["api_key"] != rotated["api_key"] {
+		t.Fatal("reauthorization changed binding")
+	}
+	// Both accounts are eligible for the same model, user and affinity header.
+	// A cooldown on the first key must never send it to the second account.
+	second := privateEndpoint(t, router, "POST", "oauth/start", gin.H{"provider": "codex"}, first.bearer, 200)
+	secondURL, _ := url.Parse(second["url"].(string))
+	first.upstream.challenge.Store(secondURL.Query().Get("code_challenge"))
+	added := privateEndpoint(t, peer, "POST", "oauth/callback", gin.H{"state": second["state"], "code": "code-alice-second"}, first.bearer, 200)
+	sibling := added["credential_id"].(string)
+	siblingKey := privateEndpoint(t, router, "GET", "credentials/"+sibling+"/key", nil, first.bearer, 200)["api_key"].(string)
+	model := registry.GetGlobalRegistry().GetModelsForClient(first.credential)[0].ID
+	headers := http.Header{"X-Session-Id": {"shared-session"}}
+	for _, exceeded := range []bool{false, true} {
+		retry := time.Now().UTC().Add(time.Hour)
+		_, _, _, errMutate := h.repo.MutateAuth(ctx, first.credential, "update", func(a *coreauth.Auth) bool {
+			blocked := &coreauth.ModelState{Status: coreauth.StatusError, Unavailable: true, NextRetryAfter: retry, UpdatedAt: time.Now().UTC()}
+			if exceeded {
+				blocked.Quota = coreauth.QuotaState{Exceeded: true, Reason: "quota", Scope: "model", NextRecoverAt: retry}
+			}
+			a.ModelStates = map[string]*coreauth.ModelState{model: blocked}
+			return true
+		})
+		if errMutate != nil {
+			t.Fatal(errMutate)
+		}
+		if errReload := h.runtime.ReloadAuths(ctx); errReload != nil {
+			t.Fatal(errReload)
+		}
+		dispatch, errDispatch := h.runtime.DispatchForAPIKey(ctx, model, headers, siblingKey)
+		if errDispatch != nil || dispatch.AuthID != sibling || dispatch.Auth.ProxyURL != first.proxy {
+			t.Fatalf("sibling dispatch: %v", errDispatch)
+		}
+		if _, errBlocked := h.runtime.DispatchForAPIKey(ctx, model, headers, rotated["api_key"].(string)); errBlocked == nil {
+			t.Fatalf("blocked account dispatched with quota exceeded=%t", exceeded)
+		}
+	}
+	privateEndpoint(t, router, "DELETE", path, nil, first.bearer, 200)
+	privateEndpoint(t, router, "GET", path, nil, first.bearer, 404)
+	if valid, errKey := h.repo.ValidateAPIKey(ctx, rotated["api_key"].(string)); errKey != nil || valid {
+		t.Fatal("key survived deletion")
+	}
+}

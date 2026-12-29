@@ -161,6 +161,18 @@ User API handler 通常同时返回机器可读 `error` 和可读 `message`：
 | `POST` | `/login/passkey/options` |
 | `POST` | `/login/totp` |
 | `POST` | `/login/passkey` |
+| `POST` | `/oauth/start` |
+| `GET` | `/oauth/status` |
+| `POST` | `/oauth/callback` |
+| `DELETE` | `/oauth/session` |
+| `GET` | `/credentials` |
+| `GET` | `/credentials/:id` |
+| `PATCH` | `/credentials/:id` |
+| `DELETE` | `/credentials/:id` |
+| `POST` | `/credentials/:id/quota` |
+| `POST` | `/credentials/:id/reauthorize` |
+| `GET` | `/credentials/:id/key` |
+| `POST` | `/credentials/:id/key/rotate` |
 | `GET` | `/me` |
 | `PATCH` | `/password` |
 | `POST` | `/password` |
@@ -655,6 +667,65 @@ Authorization: Bearer user.jwt.token
 { "error": "invalid_token", "message": "invalid token" }
 ```
 
+## 我的凭证与 Codex OAuth
+
+以下路径均以 `/user` 为前缀，并要求有效的 `Authorization: Bearer <用户登录令牌>`。请使用 HTTPS，退出登录时清除客户端缓存。Home 从登录上下文取得用户身份。请求参数不能指定所有者、代理、原始凭证、令牌或 Key 绑定。查询不存在的凭证、公共凭证、他人的凭证或 OAuth 会话均返回 `404`。
+
+### 添加账号与重新授权
+
+1. 调用 `POST /oauth/start`，请求体为 `{"provider":"codex"}`。首版仅支持 Codex。重新授权时改用 `POST /credentials/:id/reauthorize` 和 `{}`，必须登录原账号。重新授权保留凭证 ID、所有者、启停状态、Key 和代理。重新授权会清理已失效的认证错误，保留仍有效的额度和执行冷却。
+2. 在用户浏览器打开响应中的 `url`。仅在本次授权中保留 `state`。示例省略了部分授权地址和随机状态值。
+
+```json
+{"status":"pending","provider":"codex","state":"example-state","url":"https://auth.openai.com/oauth/authorize?state=example-state&…","expires_at":"2026-12-28T10:20:00Z"}
+```
+
+3. 浏览器跳转至本机地址后，即使页面无法打开，也可以复制完整地址。在 `POST /oauth/callback` 的 JSON 请求体中提交该地址。支持 `http://localhost:1455/auth/callback` 和 `http://127.0.0.1:1455/auth/callback`，地址中的状态值必须和本次授权一致。也可以直接提交 `state` 加 `code` 或 `error`，后两项只能选一项。请勿把授权码放入 Home 请求 URL、日志或浏览器持久化存储。
+
+```json
+{"state":"example-state","redirect_url":"http://localhost:1455/auth/callback?code=example-code&state=example-state"}
+```
+
+```json
+{"status":"complete","provider":"codex","credential_id":"b35c8a12-8f6c-484b-90b8-4ecfa08500be"}
+```
+
+4. `GET /oauth/status?state=example-state` 返回 `status`、`provider`、`credential_id` 和 `expires_at`。可能的状态为 `starting`、`pending`、`exchanging`、`complete`、`error`、`cancelled`。重复回调读取当前结果，不会二次换取令牌。登录会话有效期为 20 分钟，成功结果保留 1 分钟。轮询返回 `404` 时可刷新列表确认账号是否已添加。调用 `DELETE /oauth/session?state=example-state` 可取消进行中的授权，返回 `{"status":"ok"}`。
+5. 成功后使用凭证 ID 查看并复制专属 Key。客户端调用 CPA 时将专属 Key 作为 Bearer 凭据。用户中心的登录令牌仅用于 User API。
+
+首次授权会为用户预占一个可用的 SOCKS5 代理。同一用户的并发会话共享一个名额。第一个成功的会话在同一事务中确认绑定、创建凭证和生成专属 Key。失败、取消或过期时，最后一个有效会话结束才会释放预占。删除全部凭证仍保留正式绑定。只有管理员可以更换或解除绑定。用户浏览器访问授权页面的网络由用户控制。
+
+### 管理私有凭证
+
+`GET /credentials` 返回 `{"items":[…]}`。`GET /credentials/:id` 返回单条记录。下例展示了一个额度窗口，未知时间或数值可能为 `null`。
+
+```json
+{
+  "id":"b35c8a12-8f6c-484b-90b8-4ecfa08500be","name":"owner@example.org",
+  "provider":"codex","account_id":"account-1","status":"active","disabled":false,
+  "service_available":true,"created_at":"2026-12-28T10:07:00Z","last_refreshed_at":null,
+  "api_key_id":24,"masked_key":"••••abcd",
+  "quota":{"status":"ok","freshness":"fresh","observed_at":"2026-12-28T10:09:00Z",
+    "reset_at":"2026-12-28T15:00:00Z",
+    "windows":[{"id":"primary","remaining_ratio":0.75,"window_seconds":18000,"reset_at":"2026-12-28T15:00:00Z"}]}
+}
+```
+
+| 操作 | 结果 |
+| --- | --- |
+| `PATCH /credentials/:id`，提交 `{"disabled":true}` 或 `{"disabled":false}` | 启停凭证，返回 `200 {"status":"ok"}`。 |
+| `GET /credentials/:id` | 详情中的 `quota` 为已保存的额度快照，包含各窗口的剩余量或比例及重置时间。 |
+| `POST /credentials/:id/quota` | 请求新一轮采集。`202 {"accepted":1}` 表示已排队，零表示没有新增任务。采集完成后重新调用 `GET /credentials/:id` 查看快照。 |
+| `GET /credentials/:id/key` | 返回 `{"id":24,"api_key":"cpah_example"}`。请勿在前端持久化明文。 |
+| `POST /credentials/:id/key/rotate` | 返回相同格式和 Key ID，使用新密钥。旧密钥立即失去调度权限，下次请求前需更新客户端。 |
+| `DELETE /credentials/:id` | 撤销 Key，删除凭证及额度快照，返回 `200 {"status":"ok"}`。 |
+
+专属 Key 与 `/api-keys` 中可编辑的普通 Key 分开管理。专属 Key 只能调度对应的单个凭证，权限与渠道组、模型组取交集，交集为空时拒绝访问。禁用、冷却、额度耗尽或服务不可用时不会切换账号。普通 Key 只能访问公共池。模型列表使用相同的访问范围。`/billing/overview` 和 `/billing/charges` 只返回登录用户的使用与消费数据。
+
+`409 account_conflict` 表示账号已绑定或重新授权身份不符。`400 invalid_callback` 表示回调地址或状态值有误。拒绝授权返回 `400 oauth_denied`。换取令牌失败可能返回 `502 oauth_exchange_failed`，会话终止后需重新发起授权。`503 account_capacity_exhausted` 表示新用户可用容量不足。`503 account_service_unavailable` 表示原服务暂不可用。用户响应不包含代理配置、上游令牌、PKCE 验证值或原始凭证文件。
+
+部署、升级和 CPA 网络出口限制见[管理端文档](../management/api_CN.md#私有凭证与固定代理)。
+
 ## 模型目录
 
 模型目录路由位于 `/user` 基础路径下，因此完整路径是 `/user/models` 和 `/user/models/accessible`。`/user/models` 无需认证；`/user/models/accessible` 需要 `/user/register` 或 `/user/login` 返回的 Bearer token。两个路由都不接受也不需要 Management Key。
@@ -682,7 +753,7 @@ v8 模型元数据也可来自上游分组/key 的模型配置：`display-name`�
 
 ### GET `/models`
 
-返回公开目录：集群当前能够提供的全部模型。
+返回由公共凭证和本地执行器提供的公开模型目录。
 
 无需任何 header。
 
@@ -851,11 +922,11 @@ Authorization: Bearer user.jwt.token
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `restricted` | boolean | 当用户的每一个 API key 都被限定在 model groups 内时为 `true`。 |
+| `restricted` | boolean | 没有 Key，或每个 Key 都有凭证、渠道或模型限制时为 `true`。无分组限制的普通 Key 仍只允许使用公共凭证。 |
 | `api_key_count` | number | 用户持有的 API key 数量。 |
-| `reason` | string | `unrestricted`、`model_groups` 或 `no_api_keys`。用于向用户解释列表为什么是空的，而不是只显示一个空态。 |
+| `reason` | string | `unrestricted`、`model_groups`、`credentials`（含专属 Key 和渠道限制）或 `no_api_keys`。 |
 
-访问范围是用户各个 key 的并集而非交集：只要持有一个未限定范围的 key，整个目录都可访问。一个 key 都没有则任何模型都不可访问，因为没有凭据的账号无法调用集群。
+列表合并当前用户各个 Key 在应用凭证与分组限制后可访问的模型。未配置分组的普通 Key 也不能访问私有凭证。没有 Key 时可访问列表为空。公共目录及共享可用性样本排除私有账号。
 
 `pricing` 是价格阶梯而不是标量，因为计费先按 service tier 再按输入规模解析：
 
@@ -1029,7 +1100,7 @@ API key routes 只操作绑定到当前认证 `user.id` 的 API key。
 
 ### GET `/api-keys`
 
-列出当前认证用户拥有的 API key。
+列出当前认证用户拥有的普通 API key。专属 Key 在 `/credentials` 下管理。
 
 请求头：
 

@@ -19,38 +19,50 @@ const (
 )
 
 type ProxyPoolRecord struct {
-	ID             string         `gorm:"column:id;primaryKey"`
-	Name           string         `gorm:"column:name;not null"`
-	ProxyURL       string         `gorm:"column:proxy_url;not null"`
-	Enabled        bool           `gorm:"column:enabled;not null;default:true"`
-	Scope          string         `gorm:"column:scope;not null;default:global;index:idx_proxy_pool_scope_priority,priority:1"`
-	Priority       int            `gorm:"column:priority;not null;default:0;index:idx_proxy_pool_scope_priority,priority:2"`
-	LastTestedAt   *time.Time     `gorm:"column:last_tested_at"`
-	LastTestResult string         `gorm:"column:last_test_result;not null;default:untested"`
-	Note           string         `gorm:"column:note;type:text"`
-	CreatedAt      time.Time      `gorm:"column:created_at;index:idx_proxy_pool_scope_priority,priority:3"`
-	UpdatedAt      time.Time      `gorm:"column:updated_at"`
-	DeletedAt      gorm.DeletedAt `gorm:"column:deleted_at;index"`
+	MaxUsers             int            `gorm:"column:max_users;not null;default:0"`
+	HealthStatus         string         `gorm:"column:health_status;not null;default:untested"`
+	ConsecutiveFailures  int            `gorm:"column:consecutive_failures;not null;default:0"`
+	FailureThreshold     int            `gorm:"column:failure_threshold;not null;default:1"`
+	CheckIntervalSeconds int            `gorm:"column:check_interval_seconds;not null;default:0"`
+	NextCheckAt          *time.Time     `gorm:"column:next_check_at;index"`
+	ID                   string         `gorm:"column:id;primaryKey"`
+	Name                 string         `gorm:"column:name;not null"`
+	ProxyURL             string         `gorm:"column:proxy_url;not null"`
+	Enabled              bool           `gorm:"column:enabled;not null;default:true"`
+	Scope                string         `gorm:"column:scope;not null;default:global;index:idx_proxy_pool_scope_priority,priority:1"`
+	Priority             int            `gorm:"column:priority;not null;default:0;index:idx_proxy_pool_scope_priority,priority:2"`
+	LastTestedAt         *time.Time     `gorm:"column:last_tested_at"`
+	LastTestResult       string         `gorm:"column:last_test_result;not null;default:untested"`
+	Note                 string         `gorm:"column:note;type:text"`
+	CreatedAt            time.Time      `gorm:"column:created_at;index:idx_proxy_pool_scope_priority,priority:3"`
+	UpdatedAt            time.Time      `gorm:"column:updated_at"`
+	DeletedAt            gorm.DeletedAt `gorm:"column:deleted_at;index"`
 }
 
 func (ProxyPoolRecord) TableName() string { return "proxy_pool" }
 
 type ProxyPoolUpdate struct {
-	Name     string
-	ProxyURL string
-	Enabled  *bool
-	Scope    string
-	Priority int
-	Note     string
+	MaxUsers             int
+	FailureThreshold     int
+	CheckIntervalSeconds int
+	Name                 string
+	ProxyURL             string
+	Enabled              *bool
+	Scope                string
+	Priority             int
+	Note                 string
 }
 
 type ProxyPoolPatch struct {
-	Name     *string
-	ProxyURL *string
-	Enabled  *bool
-	Scope    *string
-	Priority *int
-	Note     *string
+	MaxUsers             *int `json:"max_users"`
+	FailureThreshold     *int `json:"failure_threshold"`
+	CheckIntervalSeconds *int `json:"check_interval_seconds"`
+	Name                 *string
+	ProxyURL             *string
+	Enabled              *bool
+	Scope                *string
+	Priority             *int
+	Note                 *string
 }
 
 func (r *Repository) CreateProxyPoolItem(ctx context.Context, update ProxyPoolUpdate) (*ProxyPoolRecord, error) {
@@ -58,13 +70,10 @@ func (r *Repository) CreateProxyPoolItem(ctx context.Context, update ProxyPoolUp
 	if errValidate != nil {
 		return nil, errValidate
 	}
-	db, errDB := r.database()
-	if errDB != nil {
-		return nil, errDB
-	}
-
 	record := &ProxyPoolRecord{
-		ID:             billingID("proxy"),
+		ID:       billingID("proxy"),
+		MaxUsers: normalized.MaxUsers, FailureThreshold: normalized.FailureThreshold, CheckIntervalSeconds: normalized.CheckIntervalSeconds,
+		HealthStatus:   ProxyPoolTestResultUntested,
 		Name:           normalized.Name,
 		ProxyURL:       normalized.ProxyURL,
 		Enabled:        proxyPoolEnabledOrDefault(normalized.Enabled),
@@ -73,8 +82,16 @@ func (r *Repository) CreateProxyPoolItem(ctx context.Context, update ProxyPoolUp
 		LastTestResult: ProxyPoolTestResultUntested,
 		Note:           normalized.Note,
 	}
-	ctx = contextOrBackground(ctx)
-	errTx := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	errTx := r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
+		if record.MaxUsers > 0 {
+			counts, errList := proxyURLCounts(tx)
+			if errList != nil {
+				return errList
+			}
+			if counts[proxyFingerprint(record.ProxyURL)] != 0 {
+				return fmt.Errorf("duplicate proxy")
+			}
+		}
 		if errCreate := tx.Create(record).Error; errCreate != nil {
 			return errCreate
 		}
@@ -123,125 +140,153 @@ func (r *Repository) UpdateProxyPoolItem(ctx context.Context, id string, update 
 	if errValidate != nil {
 		return nil, errValidate
 	}
-	db, errDB := r.database()
-	if errDB != nil {
-		return nil, errDB
-	}
-
-	ctx = contextOrBackground(ctx)
-	record := &ProxyPoolRecord{}
-	errTx := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if errFirst := tx.Where("id = ?", strings.TrimSpace(id)).First(record).Error; errFirst != nil {
-			return errFirst
-		}
-		updates := map[string]any{
-			"name":      normalized.Name,
-			"proxy_url": normalized.ProxyURL,
-			"enabled":   proxyPoolEnabledOrDefault(normalized.Enabled),
-			"scope":     normalized.Scope,
-			"priority":  normalized.Priority,
-			"note":      normalized.Note,
-		}
-		if errUpdate := tx.Model(record).Updates(updates).Error; errUpdate != nil {
-			return errUpdate
-		}
-		return tx.Where("id = ?", record.ID).First(record).Error
-	})
-	if errTx != nil {
-		return nil, errTx
-	}
-	return record, nil
+	enabled := proxyPoolEnabledOrDefault(normalized.Enabled)
+	return r.PatchProxyPoolItem(ctx, id, ProxyPoolPatch{Name: &normalized.Name, ProxyURL: &normalized.ProxyURL, Enabled: &enabled, Scope: &normalized.Scope, Priority: &normalized.Priority, Note: &normalized.Note,
+		MaxUsers: &normalized.MaxUsers, FailureThreshold: &normalized.FailureThreshold, CheckIntervalSeconds: &normalized.CheckIntervalSeconds})
 }
 
 func (r *Repository) PatchProxyPoolItem(ctx context.Context, id string, patch ProxyPoolPatch) (*ProxyPoolRecord, error) {
+	records, errPatch := r.PatchProxyPoolItems(ctx, []string{id}, patch)
+	if errPatch != nil {
+		return nil, errPatch
+	}
+	return &records[0], nil
+}
+
+func (r *Repository) PatchProxyPoolItems(ctx context.Context, ids []string, patch ProxyPoolPatch) ([]ProxyPoolRecord, error) {
+	if len(ids) == 0 || len(ids) > 1000 {
+		return nil, fmt.Errorf("expected 1 to 1000 proxy IDs")
+	}
+	if len(ids) > 1 && patch.ProxyURL != nil {
+		return nil, fmt.Errorf("update proxy addresses individually")
+	}
 	updates, errValidate := proxyPoolPatchUpdates(patch)
 	if errValidate != nil {
 		return nil, errValidate
 	}
-	db, errDB := r.database()
-	if errDB != nil {
-		return nil, errDB
-	}
-
-	ctx = contextOrBackground(ctx)
-	record := &ProxyPoolRecord{}
-	errTx := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if errFirst := tx.Where("id = ?", strings.TrimSpace(id)).First(record).Error; errFirst != nil {
-			return errFirst
+	var records []ProxyPoolRecord
+	errTx := r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
+		if errFind := tx.Where("id IN ?", ids).Order("id").Find(&records).Error; errFind != nil {
+			return errFind
+		}
+		if len(records) != len(ids) {
+			return gorm.ErrRecordNotFound
+		}
+		var counts map[string]int
+		cancel := patch.Enabled != nil && !*patch.Enabled
+		for i := range records {
+			record := &records[i]
+			raw, capacity := record.ProxyURL, record.MaxUsers
+			if patch.ProxyURL != nil {
+				raw = strings.TrimSpace(*patch.ProxyURL)
+			}
+			if patch.MaxUsers != nil {
+				capacity = *patch.MaxUsers
+			}
+			if capacity > 0 && !proxyutil.ValidSOCKS5(raw) {
+				return ErrInvalidSOCKS5
+			}
+			var userIDs []uint
+			if raw != record.ProxyURL {
+				if errBound := tx.Model(&UserProxyBinding{}).Where("proxy_id = ? AND status = ?", record.ID, ProxyBound).Order("user_id").Pluck("user_id", &userIDs).Error; errBound != nil {
+					return errBound
+				}
+				if len(userIDs) > 0 && !proxyutil.ValidSOCKS5(raw) {
+					return ErrInvalidSOCKS5
+				}
+				cancel = true
+			}
+			if (capacity > 0 || len(userIDs) > 0) && (raw != record.ProxyURL || record.MaxUsers == 0) {
+				// Scan the existing pool once, even when opting a whole legacy batch in.
+				if counts == nil {
+					var errCount error
+					counts, errCount = proxyURLCounts(tx)
+					if errCount != nil {
+						return errCount
+					}
+				}
+				digest := proxyFingerprint(raw)
+				if counts[digest] > 1 || (counts[digest] == 1 && digest != proxyFingerprint(record.ProxyURL)) {
+					return fmt.Errorf("duplicate proxy")
+				}
+			}
+			if raw != record.ProxyURL {
+				for _, userID := range userIDs {
+					if errSync := syncUserProxy(tx, userID, raw); errSync != nil {
+						return errSync
+					}
+				}
+				updates["last_tested_at"], updates["last_test_result"] = nil, ProxyPoolTestResultUntested
+				updates["consecutive_failures"], updates["health_status"] = 0, ProxyPoolTestResultUntested
+				updates["next_check_at"] = nil
+			}
+		}
+		if cancel {
+			if errCancel := cancelProxyLogins(tx, ids, now); errCancel != nil {
+				return errCancel
+			}
 		}
 		if len(updates) > 0 {
-			if errUpdate := tx.Model(record).Updates(updates).Error; errUpdate != nil {
+			if errUpdate := tx.Model(&ProxyPoolRecord{}).Where("id IN ?", ids).Updates(updates).Error; errUpdate != nil {
 				return errUpdate
 			}
 		}
-		return tx.Where("id = ?", record.ID).First(record).Error
+		return tx.Where("id IN ?", ids).Order("id").Find(&records).Error
 	})
-	if errTx != nil {
-		return nil, errTx
-	}
-	return record, nil
+	return records, errTx
 }
 
 func (r *Repository) DeleteProxyPoolItem(ctx context.Context, id string) error {
-	db, errDB := r.database()
-	if errDB != nil {
-		return errDB
-	}
-	result := db.WithContext(contextOrBackground(ctx)).Where("id = ?", strings.TrimSpace(id)).Delete(&ProxyPoolRecord{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
+	id = strings.TrimSpace(id)
+	return r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
+		var count int64
+		if errCount := tx.Model(&UserProxyBinding{}).Where("proxy_id = ? AND (status = ? OR reserved_until > ?)", id, ProxyBound, now).Count(&count).Error; errCount != nil {
+			return errCount
+		}
+		if count > 0 {
+			return ErrProxyInUse
+		}
+		result := tx.Where("id = ?", id).Delete(&ProxyPoolRecord{})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+}
+
+func validateCapacity(maxUsers, threshold, interval int) error {
+	switch {
+	case maxUsers < 0 || maxUsers > 1000000:
+		return fmt.Errorf("max_users must be between 0 and 1000000")
+	case threshold < 1 || threshold > 100:
+		return fmt.Errorf("failure_threshold must be between 1 and 100")
+	case interval != 0 && (interval < 10 || interval > 86400):
+		return fmt.Errorf("check_interval_seconds must be 0 or between 10 and 86400")
 	}
 	return nil
 }
 
-func (r *Repository) MarkProxyPoolTestResult(ctx context.Context, id string, result string, testedAt time.Time) (*ProxyPoolRecord, error) {
-	result = strings.ToLower(strings.TrimSpace(result))
-	switch result {
-	case ProxyPoolTestResultPassed, ProxyPoolTestResultFailed:
-	default:
-		return nil, fmt.Errorf("unsupported proxy pool test result %q", result)
-	}
-	if testedAt.IsZero() {
-		testedAt = time.Now().UTC()
-	} else {
-		testedAt = testedAt.UTC()
-	}
-
-	db, errDB := r.database()
-	if errDB != nil {
-		return nil, errDB
-	}
-	ctx = contextOrBackground(ctx)
-	record := &ProxyPoolRecord{}
-	errTx := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if errFirst := tx.Where("id = ?", strings.TrimSpace(id)).First(record).Error; errFirst != nil {
-			return errFirst
-		}
-		if errUpdate := tx.Model(record).Updates(map[string]any{
-			"last_tested_at":   testedAt,
-			"last_test_result": result,
-		}).Error; errUpdate != nil {
-			return errUpdate
-		}
-		return tx.Where("id = ?", record.ID).First(record).Error
-	})
-	if errTx != nil {
-		return nil, errTx
-	}
-	return record, nil
-}
-
 func normalizeProxyPoolUpdate(update ProxyPoolUpdate) (ProxyPoolUpdate, error) {
+	if update.FailureThreshold == 0 {
+		update.FailureThreshold = 1
+	}
 	normalized := ProxyPoolUpdate{
+		MaxUsers: update.MaxUsers, FailureThreshold: update.FailureThreshold, CheckIntervalSeconds: update.CheckIntervalSeconds,
 		Name:     strings.TrimSpace(update.Name),
 		ProxyURL: strings.TrimSpace(update.ProxyURL),
 		Enabled:  update.Enabled,
 		Scope:    strings.ToLower(strings.TrimSpace(update.Scope)),
 		Priority: update.Priority,
 		Note:     strings.TrimSpace(update.Note),
+	}
+	if errCapacity := validateCapacity(normalized.MaxUsers, normalized.FailureThreshold, normalized.CheckIntervalSeconds); errCapacity != nil {
+		return normalized, errCapacity
+	}
+	if normalized.MaxUsers > 0 && !proxyutil.ValidSOCKS5(normalized.ProxyURL) {
+		return normalized, ErrInvalidSOCKS5
 	}
 	if normalized.Name == "" {
 		return normalized, fmt.Errorf("name is required")
@@ -263,6 +308,23 @@ func normalizeProxyPoolUpdate(update ProxyPoolUpdate) (ProxyPoolUpdate, error) {
 
 func proxyPoolPatchUpdates(patch ProxyPoolPatch) (map[string]any, error) {
 	updates := make(map[string]any)
+	capacity, threshold, interval := 0, 1, 0
+	if patch.MaxUsers != nil {
+		capacity = *patch.MaxUsers
+		updates["max_users"] = capacity
+	}
+	if patch.FailureThreshold != nil {
+		threshold = *patch.FailureThreshold
+		updates["failure_threshold"] = threshold
+	}
+	if patch.CheckIntervalSeconds != nil {
+		interval = *patch.CheckIntervalSeconds
+		updates["check_interval_seconds"] = interval
+		updates["next_check_at"] = nil
+	}
+	if errCapacity := validateCapacity(capacity, threshold, interval); errCapacity != nil {
+		return nil, errCapacity
+	}
 	if patch.Name != nil {
 		name := strings.TrimSpace(*patch.Name)
 		if name == "" {
@@ -304,7 +366,7 @@ func proxyPoolPatchUpdates(patch ProxyPoolPatch) (map[string]any, error) {
 func validateProxyPoolURL(proxyURL string) error {
 	setting, errParse := proxyutil.Parse(proxyURL)
 	if errParse != nil {
-		return errParse
+		return fmt.Errorf("invalid proxy_url")
 	}
 	if setting.Mode != proxyutil.ModeProxy || setting.URL == nil {
 		return fmt.Errorf("proxy_url must include a supported proxy scheme and host")

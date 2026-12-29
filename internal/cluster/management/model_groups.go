@@ -369,12 +369,13 @@ func modelGroupDetailRecordToMap(record *cluster.ModelGroupDetailRecord) (gin.H,
 		channels = []uint{}
 	}
 	return gin.H{
-		"id":             record.ID,
-		"model_group_id": record.ModelGroupID,
-		"model_id":       coreauth.CanonicalModelID(record.ModelID),
-		"channels":       channels,
-		"created_at":     record.CreatedAt,
-		"updated_at":     record.UpdatedAt,
-		"deleted_at":     deletedAtValue(record.DeletedAt),
+		"id":               record.ID,
+		"model_group_id":   record.ModelGroupID,
+		"model_id":         coreauth.CanonicalModelID(record.ModelID),
+		"channels":         channels,
+		"channels_removed": record.ChannelsRemoved,
+		"created_at":       record.CreatedAt,
+		"updated_at":       record.UpdatedAt,
+		"deleted_at":       deletedAtValue(record.DeletedAt),
 	}, nil
 }

@@ -4,9 +4,12 @@ package auth
 // Nil sets are unrestricted; non-nil empty sets deny all access.
 // It deliberately excludes transient scheduling and concurrency state.
 type ModelAccess struct {
-	authIDs      map[string]struct{}
-	modelIDs     map[string]struct{}
-	modelAuthIDs map[string]map[string]struct{}
+	// AllowLocalExecutors preserves credential-free routes when an otherwise
+	// unrestricted public key is narrowed to the public credential set.
+	AllowLocalExecutors bool
+	authIDs             map[string]struct{}
+	modelIDs            map[string]struct{}
+	modelAuthIDs        map[string]map[string]struct{}
 }
 
 // NewModelAccess normalizes catalog restrictions using the dispatch filters.
@@ -49,7 +52,7 @@ func (a *ModelAccess) Allows(authID, modelID string) bool {
 	if a == nil {
 		return true
 	}
-	return authAllowedByID(authID, a.authIDs) &&
+	return ((authID == "" && a.AllowLocalExecutors) || authAllowedByID(authID, a.authIDs)) &&
 		modelAllowedByID(modelID, a.modelIDs) &&
 		authAllowedByID(authID, a.modelAuthIDs[normalizedAllowedModelID(modelID)])
 }

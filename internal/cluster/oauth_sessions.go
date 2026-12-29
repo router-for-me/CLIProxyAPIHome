@@ -10,6 +10,7 @@ import (
 
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -85,7 +86,14 @@ func (r *Repository) UpsertOAuthSession(ctx context.Context, record *OAuthSessio
 	if errDelete := deleteExpiredCompletedOAuthSessions(ctx, db, time.Now().UTC()); errDelete != nil {
 		return errDelete
 	}
-	return db.WithContext(contextOrBackground(ctx)).Save(record).Error
+	if record.UserID != nil {
+		return ErrOAuthSessionNotPending
+	}
+	return db.WithContext(contextOrBackground(ctx)).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "state"}},
+		DoUpdates: clause.AssignmentColumns([]string{"provider", "status", "error", "data", "created_at", "updated_at", "expires_at", "completed_at"}),
+		Where:     clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "oauth_sessions.user_id IS NULL"}}},
+	}).Create(record).Error
 }
 
 // GetOAuthSession returns an o auth session.
@@ -100,7 +108,7 @@ func (r *Repository) GetOAuthSession(ctx context.Context, state string) (*OAuthS
 		return nil, fmt.Errorf("oauth state is required")
 	}
 	record := &OAuthSessionRecord{}
-	errFirst := db.WithContext(contextOrBackground(ctx)).Where("state = ?", state).First(record).Error
+	errFirst := db.WithContext(contextOrBackground(ctx)).Where("user_id IS NULL AND state = ?", state).First(record).Error
 	if errors.Is(errFirst, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -119,12 +127,12 @@ func (r *Repository) GetOAuthSession(ctx context.Context, state string) (*OAuthS
 		record.Error = "OAuth flow timed out"
 		record.UpdatedAt = now
 		if errExpire := db.WithContext(contextOrBackground(ctx)).Model(&OAuthSessionRecord{}).
-			Where("state = ? AND status = ? AND expires_at <= ?", state, "", now).
+			Where("user_id IS NULL AND state = ? AND status = ? AND expires_at <= ?", state, "", now).
 			Updates(map[string]any{"status": "error", "error": record.Error, "updated_at": now, "data": nil}).Error; errExpire != nil {
 			return nil, errExpire
 		}
 		// Reload after the conditional write to preserve a concurrent completion or cancellation.
-		if errReload := db.WithContext(contextOrBackground(ctx)).Where("state = ?", state).First(record).Error; errReload != nil {
+		if errReload := db.WithContext(contextOrBackground(ctx)).Where("user_id IS NULL AND state = ?", state).First(record).Error; errReload != nil {
 			return nil, errReload
 		}
 	}
@@ -133,7 +141,7 @@ func (r *Repository) GetOAuthSession(ctx context.Context, state string) (*OAuthS
 
 func deleteExpiredCompletedOAuthSessions(ctx context.Context, db *gorm.DB, now time.Time) error {
 	return db.WithContext(contextOrBackground(ctx)).
-		Where("status = ? AND expires_at <= ?", "complete", now).
+		Where("user_id IS NULL AND status = ? AND expires_at <= ?", "complete", now).
 		Delete(&OAuthSessionRecord{}).Error
 }
 
@@ -184,7 +192,7 @@ func (r *Repository) MergeOAuthSessionData(ctx context.Context, state string, va
 	record.UpdatedAt = time.Now().UTC()
 	result := db.WithContext(contextOrBackground(ctx)).
 		Model(record).
-		Where("state = ? AND status = ? AND expires_at > ?", state, "", record.UpdatedAt).
+		Where("user_id IS NULL AND state = ? AND status = ? AND expires_at > ?", state, "", record.UpdatedAt).
 		Select("data", "updated_at").
 		Updates(record)
 	if result.Error != nil {
@@ -205,7 +213,7 @@ func (r *Repository) CompleteOAuthSession(ctx context.Context, state string) err
 	errComplete := completePendingOAuthSession(ctx, db, state)
 	if errors.Is(errComplete, ErrOAuthSessionNotPending) {
 		var record OAuthSessionRecord
-		if errRead := db.WithContext(contextOrBackground(ctx)).Where("state = ?", strings.TrimSpace(state)).First(&record).Error; errRead == nil && record.Status == "complete" {
+		if errRead := db.WithContext(contextOrBackground(ctx)).Where("user_id IS NULL AND state = ?", strings.TrimSpace(state)).First(&record).Error; errRead == nil && record.Status == "complete" {
 			return nil
 		}
 	}
@@ -242,7 +250,7 @@ func (r *Repository) CompleteOAuthSessionWithAuths(ctx context.Context, state st
 func completePendingOAuthSession(ctx context.Context, db *gorm.DB, state string) error {
 	now := time.Now().UTC()
 	result := db.WithContext(contextOrBackground(ctx)).Model(&OAuthSessionRecord{}).
-		Where("state = ? AND status = ? AND expires_at > ?", strings.TrimSpace(state), "", now).
+		Where("user_id IS NULL AND state = ? AND status = ? AND expires_at > ?", strings.TrimSpace(state), "", now).
 		Updates(map[string]any{"status": "complete", "error": "", "data": nil,
 			"updated_at": now, "expires_at": now.Add(oauthCompletedSessionTTL), "completed_at": &now})
 	if result.Error != nil {
@@ -267,7 +275,7 @@ func (r *Repository) SetOAuthSessionError(ctx context.Context, state string, mes
 	now := time.Now().UTC()
 	return db.WithContext(contextOrBackground(ctx)).
 		Model(&OAuthSessionRecord{}).
-		Where("state = ? AND status = ? AND expires_at > ?", strings.TrimSpace(state), "", now).
+		Where("user_id IS NULL AND state = ? AND status = ? AND expires_at > ?", strings.TrimSpace(state), "", now).
 		Updates(map[string]any{
 			"status":     "error",
 			"error":      message,
@@ -285,7 +293,7 @@ func (r *Repository) CancelOAuthSession(ctx context.Context, state string) (bool
 		return false, errDB
 	}
 	result := db.WithContext(contextOrBackground(ctx)).Model(&OAuthSessionRecord{}).
-		Where("state = ? AND status = ?", strings.TrimSpace(state), "").
+		Where("user_id IS NULL AND state = ? AND status = ?", strings.TrimSpace(state), "").
 		Updates(map[string]any{"status": "error", "error": "Authentication cancelled", "data": nil, "updated_at": time.Now().UTC()})
 	return result.RowsAffected > 0, result.Error
 }

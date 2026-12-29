@@ -43,23 +43,108 @@ func TestConcurrencyPolicyExportImportRoundTrip(t *testing.T) {
 	}
 }
 
-func TestExportLocalStateWritesEmptyConcurrencyPolicySection(t *testing.T) {
-	repo := newCredentialFoundationTestRepository(t)
-	outputDir := t.TempDir()
-	if _, errExport := ExportLocalState(context.Background(), ExportOptions{Repository: repo, OutputDir: outputDir, AuthDirName: "auth"}); errExport != nil {
+func exportExchangeConfig(t *testing.T, repo *Repository) (string, map[string]any) {
+	t.Helper()
+	dir := t.TempDir()
+	if _, errExport := ExportLocalState(t.Context(), ExportOptions{Repository: repo, OutputDir: dir, AuthDirName: "auth"}); errExport != nil {
 		t.Fatal(errExport)
 	}
-	data, errRead := os.ReadFile(filepath.Join(outputDir, "config.yaml"))
+	path := filepath.Join(dir, "config.yaml")
+	data, errRead := os.ReadFile(path)
 	if errRead != nil {
 		t.Fatal(errRead)
 	}
-	root := map[string]any{}
-	if errUnmarshal := yaml.Unmarshal(data, &root); errUnmarshal != nil {
-		t.Fatal(errUnmarshal)
+	var root map[string]any
+	if errParse := yaml.Unmarshal(data, &root); errParse != nil {
+		t.Fatal(errParse)
 	}
+	return path, root
+}
+
+func TestExportLocalStateWritesEmptyConcurrencyPolicySection(t *testing.T) {
+	repo := newCredentialFoundationTestRepository(t)
+	_, root := exportExchangeConfig(t, repo)
 	policies, exists := root[credentialConcurrencyPoliciesRootKey].(map[string]any)
 	if !exists || len(policies) != 0 {
 		t.Fatalf("%s = %#v, want empty map", credentialConcurrencyPoliciesRootKey, root[credentialConcurrencyPoliciesRootKey])
+	}
+}
+
+func TestPrivateConcurrencyPolicyFileRoundTrip(t *testing.T) {
+	const publicID = "31313131-3131-4131-8131-313131313131"
+	for _, tc := range []struct {
+		name  string
+		mixed bool
+	}{
+		{"mixed", true},
+		{"private only", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testCredentialStores(t, func(t *testing.T, repo *Repository) {
+				ctx := t.Context()
+				privateTestProxy(t, repo, 1, 2, 0)
+				owner := privateTestUser(t, repo, "owner")
+				finishPrivateLogin(t, repo, owner, "private-001")
+				finishPrivateLogin(t, repo, owner, "private-002")
+				setExchangePolicy(t, repo, "private-001", 3, map[string]int64{"gpt-5": 2})
+				setExchangePolicy(t, repo, "private-002", 5, map[string]int64{"gpt-5": 3})
+				if tc.mixed {
+					public := &coreauth.Auth{ID: publicID, Index: publicID, Provider: "gemini", Attributes: map[string]string{"source": "config:gemini[active]", "api_key": "public-key"}}
+					if _, errSave := repo.UpsertAuth(ctx, public, "create"); errSave != nil {
+						t.Fatal(errSave)
+					}
+					setExchangePolicy(t, repo, publicID, 10, map[string]int64{"gpt-5": 5})
+				}
+				path, root := exportExchangeConfig(t, repo)
+				policies, present := root[credentialConcurrencyPoliciesRootKey].(map[string]any)
+				if !present || (tc.mixed && (len(policies) != 1 || policies[publicID] == nil)) || (!tc.mixed && len(policies) != 0) {
+					t.Fatal("file export must include only public policies")
+				}
+				standalone := map[string]any{}
+				if errExport := repo.ExportCredentialConcurrencyPolicies(ctx, standalone); errExport != nil {
+					t.Fatal(errExport)
+				}
+				direct, ok := standalone[credentialConcurrencyPoliciesRootKey].(map[string]CredentialConcurrencyExchangePolicy)
+				if !ok || len(direct) != len(policies) || (tc.mixed && direct[publicID].MaxInFlight == nil) {
+					t.Fatal("standalone export must include only public policies")
+				}
+				opts := ImportOptions{ConfigPath: path, Repository: repo}
+				if _, errImport := ImportLocalState(ctx, opts); errImport != nil {
+					t.Fatal(errImport)
+				}
+				assertExchangePolicy(t, repo, "private-001", 3, map[string]int64{"gpt-5": 2})
+				assertExchangePolicy(t, repo, "private-002", 5, map[string]int64{"gpt-5": 3})
+				reimport := func() error {
+					t.Helper()
+					updated, errMarshal := yaml.Marshal(root)
+					if errMarshal != nil {
+						t.Fatal(errMarshal)
+					}
+					writeFile(t, path, string(updated))
+					_, errImport := ImportLocalState(ctx, opts)
+					return errImport
+				}
+				if tc.mixed {
+					assertExchangePolicy(t, repo, publicID, 10, map[string]int64{"gpt-5": 5})
+					delete(policies, publicID)
+					if errClear := reimport(); errClear != nil {
+						t.Fatal(errClear)
+					}
+					assertExchangePolicy(t, repo, publicID, 0, nil)
+					assertExchangePolicy(t, repo, "private-001", 3, map[string]int64{"gpt-5": 2})
+				}
+				root[configAPIKeysRootKey] = []string{"rollback-key"}
+				policies["private-001"] = map[string]any{"max-in-flight": 9}
+				if errPrivate := reimport(); !errors.Is(errPrivate, ErrConcurrencyCredentialNotFound) {
+					t.Fatalf("explicit private policy in ordinary file: %v", errPrivate)
+				}
+				assertExchangePolicy(t, repo, "private-001", 3, map[string]int64{"gpt-5": 2})
+				assertExchangePolicy(t, repo, "private-002", 5, map[string]int64{"gpt-5": 3})
+				if valid, errKey := repo.ValidateAPIKey(ctx, "rollback-key"); errKey != nil || valid {
+					t.Fatalf("failed policy import did not roll back API key changes: %v", errKey)
+				}
+			})
+		})
 	}
 }
 
@@ -79,18 +164,7 @@ func TestExportLocalStateExportsPoliciesOnlyForSerializedCredentials(t *testing.
 	setExchangePolicy(t, repo, configID, 2, nil)
 	setExchangePolicy(t, repo, runtimeID, 3, nil)
 
-	outputDir := t.TempDir()
-	if _, errExport := ExportLocalState(ctx, ExportOptions{Repository: repo, OutputDir: outputDir, AuthDirName: "auth"}); errExport != nil {
-		t.Fatal(errExport)
-	}
-	data, errRead := os.ReadFile(filepath.Join(outputDir, "config.yaml"))
-	if errRead != nil {
-		t.Fatal(errRead)
-	}
-	root := map[string]any{}
-	if errUnmarshal := yaml.Unmarshal(data, &root); errUnmarshal != nil {
-		t.Fatal(errUnmarshal)
-	}
+	_, root := exportExchangeConfig(t, repo)
 	policies, okPolicies := root[credentialConcurrencyPoliciesRootKey].(map[string]any)
 	if !okPolicies || len(policies) != 1 || policies[configID] == nil || policies[runtimeID] != nil {
 		t.Fatalf("%s = %#v, want only serialized credential %s", credentialConcurrencyPoliciesRootKey, root[credentialConcurrencyPoliciesRootKey], configID)
@@ -120,25 +194,14 @@ func TestFullExportImportExcludesRetiredConcurrencyPolicies(t *testing.T) {
 	setExchangePolicy(t, source, activeID, 2, nil)
 	seedRetiredProviderConcurrencyPolicy(t, source, retiredID)
 
-	outputDir := t.TempDir()
-	if _, errExport := ExportLocalState(ctx, ExportOptions{Repository: source, OutputDir: outputDir, AuthDirName: "auth"}); errExport != nil {
-		t.Fatal(errExport)
-	}
-	data, errRead := os.ReadFile(filepath.Join(outputDir, "config.yaml"))
-	if errRead != nil {
-		t.Fatal(errRead)
-	}
-	root := map[string]any{}
-	if errUnmarshal := yaml.Unmarshal(data, &root); errUnmarshal != nil {
-		t.Fatal(errUnmarshal)
-	}
+	path, root := exportExchangeConfig(t, source)
 	policies, okPolicies := root[credentialConcurrencyPoliciesRootKey].(map[string]any)
 	if !okPolicies || len(policies) != 1 || policies[activeID] == nil || policies[retiredID] != nil {
 		t.Fatalf("%s = %#v, want only active serialized credential %s", credentialConcurrencyPoliciesRootKey, root[credentialConcurrencyPoliciesRootKey], activeID)
 	}
 
 	target := newCredentialFoundationTestRepository(t)
-	if _, errImport := ImportLocalState(ctx, ImportOptions{ConfigPath: filepath.Join(outputDir, "config.yaml"), Repository: target}); errImport != nil {
+	if _, errImport := ImportLocalState(ctx, ImportOptions{ConfigPath: path, Repository: target}); errImport != nil {
 		t.Fatal(errImport)
 	}
 	assertExchangePolicy(t, target, activeID, 2, nil)
@@ -174,18 +237,7 @@ func TestExportLocalStateConcurrentPolicyMutationKeepsSerializedPoliciesResolvab
 		done <- nil
 	}()
 	for index := 0; index < 10; index++ {
-		outputDir := t.TempDir()
-		if _, errExport := ExportLocalState(ctx, ExportOptions{Repository: repo, OutputDir: outputDir, AuthDirName: "auth"}); errExport != nil {
-			t.Fatal(errExport)
-		}
-		data, errRead := os.ReadFile(filepath.Join(outputDir, "config.yaml"))
-		if errRead != nil {
-			t.Fatal(errRead)
-		}
-		root := map[string]any{}
-		if errUnmarshal := yaml.Unmarshal(data, &root); errUnmarshal != nil {
-			t.Fatal(errUnmarshal)
-		}
+		_, root := exportExchangeConfig(t, repo)
 		policies, okPolicies := root[credentialConcurrencyPoliciesRootKey].(map[string]any)
 		if !okPolicies || len(policies) != 1 || policies[id] == nil {
 			t.Fatalf("%s = %#v, want policy for exported credential %s", credentialConcurrencyPoliciesRootKey, root[credentialConcurrencyPoliciesRootKey], id)

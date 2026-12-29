@@ -955,6 +955,40 @@ func (r *ModelRegistry) GetAvailableModelDefinitions() []*ModelInfo {
 	return models
 }
 
+// AvailableModelsFor snapshots only the matching clients. A shared model ID
+// must not leak a provider or capabilities from a different owner's client.
+func (r *ModelRegistry) AvailableModelsFor(allowed func(clientID, modelID string) bool) []*ModelInfo {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	selected := make(map[string]*ModelInfo)
+	for _, clientID := range slices.Sorted(maps.Keys(r.clientModelInfos)) {
+		for id, info := range r.clientModelInfos[clientID] {
+			reg := r.models[id]
+			if reg == nil || info == nil || !allowed(clientID, id) {
+				continue
+			}
+			if reason, ok := reg.SuspendedClients[clientID]; ok && !strings.EqualFold(reason, "quota") {
+				continue
+			}
+			model := selected[id]
+			if model == nil {
+				model = cloneModelInfo(info)
+				model.Providers = nil
+				selected[id] = model
+			}
+			if provider := r.clientProviders[clientID]; provider != "" && !slices.Contains(model.Providers, provider) {
+				model.Providers = append(model.Providers, provider)
+			}
+		}
+	}
+	models := slices.Collect(maps.Values(selected))
+	for _, model := range models {
+		sort.Strings(model.Providers)
+	}
+	sortModelInfosByID(models)
+	return models
+}
+
 // modelRegistrationProviders returns stable billing provider identifiers for a model registration.
 func modelRegistrationProviders(registration *ModelRegistration) []string {
 	if registration == nil || len(registration.Providers) == 0 {

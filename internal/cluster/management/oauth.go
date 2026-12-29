@@ -18,21 +18,33 @@ import (
 	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/watcher/synthesizer"
 )
 
 // ListAuthFiles preserves the v0 credential list contract without plugin quota metadata.
 func (h *Handler) ListAuthFiles(c *gin.Context) {
-	h.listAuthFiles(c, nil)
+	h.listAuthFiles(c, nil, false)
 }
 
-func (h *Handler) listAuthFiles(c *gin.Context, quotaPluginIDs map[string]string) {
+func (h *Handler) listAuthFiles(c *gin.Context, quotaPluginIDs map[string]string, includeOwnership bool) {
 	ctx, cancel := h.requestContext(c)
 	defer cancel()
 	auths, errAuths := h.repo.ListAuths(ctx)
 	if errAuths != nil {
 		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuths)
 		return
+	}
+	var users map[uint]cluster.UserProxyInfo
+	var keys map[string]uint
+	if includeOwnership {
+		var errRead error
+		users, errRead = h.repo.UserProxyInfo(ctx, 0, "")
+		if errRead == nil {
+			keys, errRead = h.repo.DedicatedKeyIDs(ctx)
+		}
+		if errRead != nil {
+			respondError(c, http.StatusInternalServerError, "credential_owner_load_failed", nil)
+			return
+		}
 	}
 	observation, errObservation := h.repo.ReadInFlightObservation(ctx, h.inFlightStaleAfter())
 	var observationRead *cluster.InFlightObservationReadModel
@@ -56,7 +68,37 @@ func (h *Handler) listAuthFiles(c *gin.Context, quotaPluginIDs map[string]string
 			continue
 		}
 		entry := authFileEntry(auth)
-		if pluginID := quotaPluginIDs[strings.ToLower(strings.TrimSpace(auth.Provider))]; pluginID != "" {
+		if includeOwnership {
+			ownership := "public"
+			var info cluster.UserProxyInfo
+			if auth.OwnerUserID != nil {
+				ownership = "private"
+				info = users[*auth.OwnerUserID]
+				entry["user_id"] = *auth.OwnerUserID
+				entry["username"] = info.Username
+				entry["proxy_id"] = info.ProxyID
+				entry["proxy_name"] = info.ProxyName
+				entry["api_key_id"] = keys[auth.ID]
+				delete(entry, "proxy_url")
+			}
+			entry["ownership"] = ownership
+			if filter := c.Query("ownership"); filter != "" && filter != ownership {
+				continue
+			}
+			if filter := c.Query("user_id"); filter != "" && (auth.OwnerUserID == nil || filter != strconv.FormatUint(uint64(*auth.OwnerUserID), 10)) {
+				continue
+			}
+			if filter := c.Query("proxy_id"); filter != "" && filter != info.ProxyID {
+				continue
+			}
+			if filter := c.Query("provider"); filter != "" && !strings.EqualFold(filter, auth.Provider) {
+				continue
+			}
+			if filter := c.Query("status"); filter != "" && filter != string(auth.Status) {
+				continue
+			}
+		}
+		if pluginID := quotaPluginIDs[strings.ToLower(strings.TrimSpace(auth.Provider))]; pluginID != "" && auth.OwnerUserID == nil {
 			entry["supports_quota"] = true
 			entry["quota_provider"] = auth.Provider
 			entry["quota_plugin_id"] = pluginID
@@ -264,6 +306,10 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	}
 	removeOAuthFieldPatchIdentifierFields(body)
 	removeOAuthFieldPatchConcurrencyFields(body)
+	if auth.OwnerUserID != nil && len(body) > 0 {
+		respondError(c, http.StatusConflict, "private_credential", nil)
+		return
+	}
 	changed, errPatch := applyOAuthFieldPatch(auth, body)
 	if errPatch != nil {
 		respondError(c, http.StatusBadRequest, "invalid body", errPatch)
@@ -362,31 +408,11 @@ func (h *Handler) storeOAuthPayloadWithContext(ctx context.Context, raw []byte, 
 
 // synthesizeOAuthPayload handles a synthesize o auth payload.
 func (h *Handler) synthesizeOAuthPayload(raw []byte, fileUUID string, originalFilename string) ([]*coreauth.Auth, error) {
-	// Resolve credential context before calling upstream OAuth services.
-	cfg := h.runtime.Config()
-	authPath := fileUUID + ".json"
-	sctx := &synthesizer.SynthesisContext{
-		Config:      cfg,
-		AuthDir:     "",
-		Now:         time.Now().UTC(),
-		IDGenerator: synthesizer.NewStableIDGenerator(),
-		ClusterMode: true,
+	parser := h.pluginAuthParser
+	if parser == nil && h.runtime != nil {
+		parser = h.runtime
 	}
-	if h.pluginAuthParser != nil {
-		sctx.PluginAuthParser = h.pluginAuthParser
-	} else if h.runtime != nil {
-		sctx.PluginAuthParser = h.runtime
-	}
-	sctx.UUIDForAuth = func(auth *coreauth.Auth) string {
-		_ = auth
-		return fileUUID
-	}
-	auths, errSynthesize := synthesizer.SynthesizeAuthFile(sctx, authPath, raw)
-	if errSynthesize != nil {
-		return nil, errSynthesize
-	}
-	cluster.ApplyOriginalAuthFileName(auths, originalFilename)
-	return auths, nil
+	return cluster.SynthesizeOAuthPayload(h.runtime.Config(), parser, raw, fileUUID, originalFilename)
 }
 
 // replaceOAuthPayloadAuths handles a replace o auth payload auths.

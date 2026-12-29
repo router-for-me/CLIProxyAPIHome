@@ -140,26 +140,8 @@ func apiKeyEntriesResponse(entries []cluster.APIKeyEntry) gin.H {
 		if key == "" {
 			continue
 		}
-		channels := append([]uint(nil), entry.Channels...)
-		if channels == nil {
-			channels = []uint{}
-		}
-		modelGroups := append([]uint(nil), entry.ModelGroups...)
-		if modelGroups == nil {
-			modelGroups = []uint{}
-		}
 		keys = append(keys, key)
-		items = append(items, gin.H{
-			"id":           entry.ID,
-			"api_key_id":   entry.ID,
-			"api-key":      key,
-			"api_key":      key,
-			"display_name": optionalAPIKeyDisplayNameValue(entry.DisplayName),
-			"user-id":      optionalUserIDValue(entry.UserID),
-			"user_id":      optionalUserIDValue(entry.UserID),
-			"channels":     channels,
-			"model_groups": modelGroups,
-		})
+		items = append(items, apiKeyEntryToMap(entry))
 	}
 	return gin.H{
 		"api-keys":        keys,
@@ -426,7 +408,7 @@ func (h *Handler) createAPIKeyEntry(c *gin.Context) {
 			return
 		}
 	}
-	responseEntry, errResponseEntry := clusterAPIKeyEntryFromRecord(record)
+	responseEntry, errResponseEntry := cluster.APIKeyEntryFromRecord(record)
 	if errResponseEntry != nil {
 		respondError(c, http.StatusInternalServerError, "api_key_load_failed", errResponseEntry)
 		return
@@ -571,7 +553,7 @@ func (h *Handler) patchAPIKeyEntries(c *gin.Context) error {
 			return nil
 		}
 	}
-	responseEntry, errResponseEntry := clusterAPIKeyEntryFromRecord(record)
+	responseEntry, errResponseEntry := cluster.APIKeyEntryFromRecord(record)
 	if errResponseEntry != nil {
 		respondError(c, http.StatusInternalServerError, "api_key_load_failed", errResponseEntry)
 		return nil
@@ -647,6 +629,8 @@ func applyAPIKeyEntryUpdate(update *cluster.APIKeyAdminUpdate, entry cluster.API
 
 func respondAPIKeyMutationError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, cluster.ErrPrivateCredential):
+		respondError(c, http.StatusConflict, "dedicated_api_key", err)
 	case errors.Is(err, cluster.ErrDeletedAccessGroup):
 		respondError(c, http.StatusBadRequest, "invalid_access_group", err)
 	case cluster.IsAPIKeyConflictError(err):
@@ -685,30 +669,24 @@ func respondAPIKeyRequestError(c *gin.Context, err error) {
 	respondError(c, http.StatusBadRequest, "invalid_body", err)
 }
 
-func clusterAPIKeyEntryFromRecord(record *cluster.APIKeyRecord) (cluster.APIKeyEntry, error) {
-	return cluster.APIKeyEntryFromRecord(record)
-}
-
 func apiKeyEntryToMap(entry cluster.APIKeyEntry) gin.H {
-	channels := append([]uint(nil), entry.Channels...)
-	if channels == nil {
-		channels = []uint{}
-	}
-	modelGroups := append([]uint(nil), entry.ModelGroups...)
-	if modelGroups == nil {
-		modelGroups = []uint{}
-	}
-	return gin.H{
+	item := gin.H{
 		"id":           entry.ID,
 		"api_key_id":   entry.ID,
+		"auth_id":      entry.AuthID,
 		"api-key":      strings.TrimSpace(entry.APIKey),
 		"api_key":      strings.TrimSpace(entry.APIKey),
 		"display_name": optionalAPIKeyDisplayNameValue(entry.DisplayName),
 		"user-id":      optionalUserIDValue(entry.UserID),
 		"user_id":      optionalUserIDValue(entry.UserID),
-		"channels":     channels,
-		"model_groups": modelGroups,
+		"channels":     append([]uint{}, entry.Channels...),
+		"model_groups": append([]uint{}, entry.ModelGroups...),
 	}
+	if entry.AuthID != nil {
+		item["channels_removed"] = entry.ChannelsRemoved
+		item["model_groups_removed"] = entry.ModelGroupsRemoved
+	}
+	return item
 }
 
 func optionalAPIKeyDisplayNameValue(displayName *string) any {

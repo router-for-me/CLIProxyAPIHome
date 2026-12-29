@@ -454,6 +454,10 @@ func (a *RuntimeAdapter) cacheAuthSnapshot(uuid string, record *AuthRecord, auth
 		return false
 	}
 	a.storeAuthIndexLocked(uuid, item)
+	if item.OwnerUserID != nil {
+		delete(a.fullCache, uuid)
+		return true
+	}
 	if a.fullCache == nil {
 		a.fullCache = make(map[string]*coreauth.Auth)
 	}
@@ -654,6 +658,14 @@ func (a *RuntimeAdapter) removeAuthIndexIfUnchanged(uuid string, observedVersion
 	return true
 }
 
+// CheckPrivateProxy validates a grant immediately before a refresh.
+func (a *RuntimeAdapter) CheckPrivateProxy(ctx context.Context, auth *coreauth.Auth) error {
+	if !a.Enabled() {
+		return ErrProxyUnavailable
+	}
+	return a.repo.CheckPrivateProxy(ctx, auth)
+}
+
 // GetFullAuth returns a full auth.
 func (a *RuntimeAdapter) GetFullAuth(ctx context.Context, uuid string) (*coreauth.Auth, error) {
 	// Normalize auth state before updating runtime indexes.
@@ -692,29 +704,14 @@ func (a *RuntimeAdapter) GetFullAuth(ctx context.Context, uuid string) (*coreaut
 		auth.Index = uuid
 		auth.RuntimeRefreshBlocked = coreauth.RefreshBlocksDispatch(auth)
 
-		item := authIndexFromRecord(record, auth)
-		a.mu.Lock()
-		if a.authSnapshotSupersededLocked(uuid, item.Version) {
-			a.mu.Unlock()
-			if ctx != nil {
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				default:
-				}
+		if !a.cacheAuthSnapshot(uuid, record, auth) {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 			continue
 		}
-		a.storeAuthIndexLocked(uuid, item)
-		if a.fullCache == nil {
-			a.fullCache = make(map[string]*coreauth.Auth)
-		}
-		cached := auth.Clone()
-		cached.StateVersion = item.Version
-		cached.RuntimeDisableCooling = cloneOptionalBool(item.DisableCooling)
-		a.fullCache[uuid] = cached
-		a.mu.Unlock()
-		return cached.Clone(), nil
+		auth.RuntimeDisableCooling = cloneOptionalBool(auth.DisableCoolingOverride())
+		return auth, nil
 	}
 }
 
@@ -734,7 +731,18 @@ func (a *RuntimeAdapter) InvalidateFullAuth(uuid string) {
 	a.mu.Unlock()
 }
 
-// ListMinimalAuths returns a minimal auths.
+// MinimalAuth returns the latest observed projection, or nil for a deleted row.
+func (a *RuntimeAdapter) MinimalAuth(uuid string) *coreauth.Auth {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	item, active := a.index[uuid]
+	if !active {
+		return nil
+	}
+	return authFromIndex(item)
+}
+
+// ListMinimalAuths returns the active credential projections.
 func (a *RuntimeAdapter) ListMinimalAuths() []*coreauth.Auth {
 	if a == nil {
 		return nil
@@ -774,6 +782,7 @@ func authIndexFromRecord(record *AuthRecord, auth *coreauth.Auth) AuthIndex {
 		item.ModelsHash = record.ModelsHash
 	}
 	if auth != nil {
+		item.OwnerUserID = auth.OwnerUserID
 		item.CredentialIdentityVersion = auth.CredentialIdentityVersion
 		if item.UUID == "" {
 			item.UUID = strings.TrimSpace(auth.ID)
@@ -862,6 +871,7 @@ func authFromIndex(item AuthIndex) *coreauth.Auth {
 		RuntimeDisableCooling: cloneOptionalBool(item.DisableCooling),
 
 		CredentialIdentityVersion: item.CredentialIdentityVersion,
+		OwnerUserID:               item.OwnerUserID,
 	}
 }
 

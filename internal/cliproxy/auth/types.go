@@ -36,6 +36,8 @@ func (a *Auth) CopilotGrantFingerprint() string {
 
 // Auth encapsulates the runtime state and metadata associated with a single credential.
 type Auth struct {
+	// OwnerUserID is supplied solely by Home storage and is never sent to CPA.
+	OwnerUserID *uint `json:"-"`
 	// ID uniquely identifies the auth record across restarts.
 	ID string `json:"id"`
 	// Index is a stable runtime identifier derived from auth metadata (not persisted).

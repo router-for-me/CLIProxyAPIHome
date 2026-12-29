@@ -40,7 +40,7 @@ func (p *defaultRoundTripperProvider) RoundTripperFor(auth *coreauth.Auth) http.
 
 	transport, _, errBuild := proxyutil.BuildHTTPTransport(proxyStr)
 	if errBuild != nil {
-		log.Errorf("%v", errBuild)
+		log.Warn("cannot build credential proxy transport")
 		return nil
 	}
 	if transport == nil {

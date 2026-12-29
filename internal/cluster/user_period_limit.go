@@ -849,6 +849,9 @@ func ensureAPIKeyUserBillingAllowed(ctx context.Context, db *gorm.DB, record *AP
 	if errFirst != nil {
 		return errFirst
 	}
+	if user.Disabled {
+		return gorm.ErrRecordNotFound
+	}
 	defaultUserPeriodLimitFields(&user)
 	if !user.CreditsUnlimited && user.Credits <= 0 {
 		return fmt.Errorf("%s: %s", homeerrors.TypeUserCreditsInsufficient, homeerrors.MessageUserCreditsInsufficient)

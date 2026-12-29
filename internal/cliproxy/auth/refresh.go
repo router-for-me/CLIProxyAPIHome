@@ -14,6 +14,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPIHome/internal/auth/oautherror"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
 )
 
 // refreshCredential adapts an SDK acquisition to Home transport and diagnostics.
@@ -22,9 +23,15 @@ func refreshCredential(ctx context.Context, cfg *config.Config, auth *Auth, rt h
 	if auth == nil || auth.AuthKind() == AuthKindAPIKey {
 		return nil, nil
 	}
+	if auth.OwnerUserID != nil && (rt == nil || !proxyutil.ValidSOCKS5(auth.ProxyURL)) {
+		return nil, errors.New("credential service temporarily unavailable")
+	}
 	var client *http.Client
 	if rt != nil {
 		client = &http.Client{Transport: rt, Timeout: 30 * time.Second}
+		if auth.OwnerUserID != nil {
+			client.CheckRedirect = proxyutil.SameOriginRedirectPolicy(nil)
+		}
 	}
 	projected := auth.policyCredential()
 	antigravity := strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity")

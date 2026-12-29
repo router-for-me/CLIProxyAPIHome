@@ -82,6 +82,10 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 		return
 	}
 
+	if auth.OwnerUserID != nil && h.repo.CheckPrivateProxy(c.Request.Context(), auth) != nil {
+		respondError(c, http.StatusServiceUnavailable, "credential_unavailable", nil)
+		return
+	}
 	host := h.runtime.PluginHost()
 
 	pluginID := strings.TrimSpace(body.PluginID)
@@ -90,7 +94,7 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 		provider = auth.Provider
 	}
 
-	if host != nil {
+	if host != nil && auth.OwnerUserID == nil {
 		req := pluginapi.QuotaFetchRequest{
 			AuthIndex:  auth.Index,
 			AuthID:     auth.ID,
@@ -154,6 +158,10 @@ func (h *Handler) ResetCredentialQuota(c *gin.Context) {
 		return
 	}
 
+	if auth.OwnerUserID != nil {
+		respondError(c, http.StatusConflict, "private_credential", nil)
+		return
+	}
 	host := h.runtime.PluginHost()
 
 	if host == nil {
@@ -273,6 +281,10 @@ func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string
 		return
 	}
 
+	if auth.OwnerUserID != nil {
+		respondError(c, http.StatusConflict, "private_credential", nil)
+		return
+	}
 	host := h.runtime.PluginHost()
 
 	if host == nil || !host.HasQuotaProviderForPlugin(pluginID) {
@@ -325,6 +337,10 @@ func (h *Handler) ResetPluginQuota(c *gin.Context) {
 		return
 	}
 
+	if auth.OwnerUserID != nil {
+		respondError(c, http.StatusConflict, "private_credential", nil)
+		return
+	}
 	host := h.runtime.PluginHost()
 
 	if host == nil || !host.HasQuotaProviderForPlugin(pluginID) {

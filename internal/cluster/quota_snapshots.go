@@ -132,6 +132,12 @@ type QuotaWindowRecord struct {
 
 func (QuotaWindowRecord) TableName() string { return "quota_window" }
 
+// QuotaRecollectTrigger starts an asynchronous quota collection round. It is
+// implemented by the quota collector and injected at server build time.
+type QuotaRecollectTrigger interface {
+	TriggerCollection(ctx context.Context, credentialIDs map[string]struct{}, providers map[string]struct{}) (int, error)
+}
+
 type QuotaWindow struct {
 	ID             string     `json:"id"`
 	Label          *string    `json:"label"`
@@ -1072,22 +1078,39 @@ func (r *Repository) loadQuotaCredentials(ctx context.Context, now time.Time, id
 	if errFind := authQuery.Find(&authRecords).Error; errFind != nil {
 		return nil, errFind
 	}
+	snapshots, windows, errQuota := loadQuotaData(db.WithContext(ctx), idValues, includeWindows)
+	if errQuota != nil {
+		return nil, errQuota
+	}
+	items := make([]QuotaCredentialSnapshot, 0, len(authRecords))
+	for index := range authRecords {
+		auth, errAuth := quotaAuthFromRecord(&authRecords[index])
+		if errAuth != nil {
+			return nil, errAuth
+		}
+		item := quotaCredentialFromAuth(authRecords[index], auth, snapshots[auth.ID], windows[auth.ID], now)
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+func loadQuotaData(db *gorm.DB, idValues []string, includeWindows bool) (map[string]QuotaSnapshotRecord, map[string][]QuotaWindow, error) {
 	var snapshots []QuotaSnapshotRecord
-	snapshotQuery := db.WithContext(ctx)
+	snapshotQuery := db
 	if len(idValues) > 0 {
 		snapshotQuery = snapshotQuery.Where("credential_id IN ?", idValues)
 	}
 	if errFind := snapshotQuery.Find(&snapshots).Error; errFind != nil {
-		return nil, errFind
+		return nil, nil, errFind
 	}
 	var windowRecords []QuotaWindowRecord
 	if includeWindows {
-		windowQuery := db.WithContext(ctx).Order("credential_id ASC, priority ASC, window_id ASC")
+		windowQuery := db.Order("credential_id ASC, priority ASC, window_id ASC")
 		if len(idValues) > 0 {
 			windowQuery = windowQuery.Where("credential_id IN ?", idValues)
 		}
 		if errFind := windowQuery.Find(&windowRecords).Error; errFind != nil {
-			return nil, errFind
+			return nil, nil, errFind
 		}
 	}
 	snapshotByCredential := make(map[string]QuotaSnapshotRecord, len(snapshots))
@@ -1098,16 +1121,7 @@ func (r *Repository) loadQuotaCredentials(ctx context.Context, now time.Time, id
 	for _, record := range windowRecords {
 		windowsByCredential[record.CredentialID] = append(windowsByCredential[record.CredentialID], quotaWindowDTO(record))
 	}
-	items := make([]QuotaCredentialSnapshot, 0, len(authRecords))
-	for index := range authRecords {
-		auth, errAuth := quotaAuthFromRecord(&authRecords[index])
-		if errAuth != nil {
-			return nil, errAuth
-		}
-		item := quotaCredentialFromAuth(authRecords[index], auth, snapshotByCredential[authRecords[index].UUID], windowsByCredential[authRecords[index].UUID], now)
-		items = append(items, item)
-	}
-	return items, nil
+	return snapshotByCredential, windowsByCredential, nil
 }
 
 func quotaAuthFromRecord(record *AuthRecord) (*coreauth.Auth, error) {

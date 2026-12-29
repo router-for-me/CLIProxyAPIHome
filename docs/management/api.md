@@ -220,6 +220,11 @@ The following v8 routes are derived from `internal/managementhttp/routes_v8.go` 
 | `GET` | `/plugins/store` |
 | `POST` | `/plugins/store/:id/install` |
 | `POST` | `/plugins/store/:id/uninstall` |
+| `POST` | `/proxy/proxy-pools/import` |
+| `PATCH` | `/proxy/proxy-pools/batch` |
+| `POST` | `/proxy/proxy-pools/batch/test` |
+| `PUT` | `/users/:id/proxy` |
+| `DELETE` | `/users/:id/proxy` |
 | `GET` | `/proxy/proxy-pools` |
 | `POST` | `/proxy/proxy-pools` |
 | `DELETE` | `/proxy/proxy-pools/:id` |
@@ -1031,6 +1036,64 @@ Common errors:
 { "error": "cpa_node_not_found", "message": "detail" }
 ```
 
+## Private credentials and fixed proxies
+
+These operations require a management key under `/v8/management`. Users connect Codex accounts through the [User API](../user/api.md#my-credentials-and-codex-oauth). Keep management endpoints and the proxy list behind administrator authentication. The existing list includes sensitive proxy URLs. Do not log request bodies, authorization headers, redirects or the unredacted proxy list.
+
+### Provision capacity
+
+Use `POST /proxy/proxy-pools` or `PATCH /proxy/proxy-pools/:id` to set these additional fields. Existing fields, including `scope=global` and `priority`, are preserved.
+
+| Field | Meaning |
+| --- | --- |
+| `max_users` | Integer 0–1,000,000, default 0. Zero stops new allocations. One dedicates the exit to one user. Lowering capacity preserves existing assignments. |
+| `failure_threshold` | Consecutive failures before suspending current users, 1–100, default 1. |
+| `check_interval_seconds` | 0 disables scheduled checks. Otherwise use 10–86,400 seconds. The coordinator claims due checks with a database lease. |
+
+`POST /proxy/proxy-pools/import` accepts 1–1,000 lines as a JSON array. Paste one SOCKS5 URL per line in the console. Supply an explicit host and port. Percent-encode reserved characters in authentication fields. Both `socks5` and `socks5h` use remote destination resolution. Blank lines are skipped. Duplicate detection covers the request and active pool rows, including disabled rows. Messages contain one-based line numbers and safe reason codes. The optional common settings are `enabled`, `priority`, `max_users`, `failure_threshold` and `check_interval_seconds`.
+
+```json
+{"lines":["socks5://user:password@192.0.2.1:1080","socks5://192.0.2.2:1080","socks5://192.0.2.2:1080","bad-line"],"max_users":20,"enabled":true,"priority":10,"failure_threshold":2,"check_interval_seconds":300}
+```
+
+```json
+{"imported":2,"failed":1,"duplicates":1,"errors":[{"line":3,"reason":"duplicate"},{"line":4,"reason":"invalid_socks5_url"}]}
+```
+
+`PATCH /proxy/proxy-pools/batch` updates a selection atomically. Provide 1–1,000 distinct `ids` and one or more common settings. For example, `{"ids":["proxy_a","proxy_b"],"max_users":20,"enabled":true}` returns `{"updated":2}`. `POST /proxy/proxy-pools/batch/test` accepts `{"ids":["proxy_a","proxy_b"]}` and returns `{"items":[{"id":"proxy_a","result":"passed","message":"Proxy test returned HTTP 204"},{"id":"proxy_b","result":"failed","message":"Proxy test failed"}]}`. The same test runs for manual, batch and scheduled checks.
+
+`GET /proxy/proxy-pools` adds `stats` with `total`, `healthy`, `failed`, `max_users`, `bound_users`, `reserved_users`, `remaining_users` and `load_ratio`. Per-item fields also include `credential_count`, `health_status`, `consecutive_failures` and the three settings above. `last_tested_at` and `last_test_result` describe the latest check. Health is `untested`, `passed` or `failed`. `enabled` is an independent administrative switch. A failed check immediately blocks new users. Reaching the threshold suspends existing traffic until a passing result. A successful test never reverses a manual disable. Test new proxies before assigning capacity, since untested enabled SOCKS5 entries with positive capacity are eligible.
+
+### Allocation and recovery
+
+Home checks the user's binding first. On first login it compares `(bound_users + reserved_users) / max_users` across eligible proxies, prefers higher numeric priority on a tie and randomly selects among equal ties. Counts come from the active relationships. Remaining capacity excludes full, disabled, failed, deleted and invalid exits. Load is a fraction and may exceed 1 after a capacity reduction. If remaining capacity is zero, add or restore capacity before onboarding new users. For 100 successful sign-ins on ten equally available proxies with twenty slots each, each exit holds ten users.
+
+The reservation and OAuth session are written together under a PostgreSQL transaction advisory lock or SQLite writer transaction. All pending logins for the same owner share one slot until the last live session ends. The default login lifetime is 20 minutes. Only one node can claim an exchange. Home commits the credential, its dedicated key, the binding and the completed session together. Network calls occur outside the transaction. Expired reservations no longer count, even before the coordinator removes them. Confirmed users can add accounts when their own exit is full.
+
+### Manage a user and their credentials
+
+- `GET /users?proxy_id=proxy_a` lists the affected users. `GET /users` and `GET /users/:id` include `disabled` and `proxy_binding`. A typical binding is shown below. An empty `status` means no assignment. `reserved` may include `reserved_until`. `bound` is permanent. `unbound` is an explicit administrative release.
+- `PUT /users/:id/proxy` with `{"proxy_id":"proxy_b"}` assigns or moves the user. `DELETE /users/:id/proxy` explicitly releases the exit and suspends use until reassignment. Both return `{"status":"ok"}`. A full or unavailable target returns `409 proxy_unavailable` with the original assignment intact. A change cancels outstanding logins and updates every private credential's `ProxyURL` in the same transaction. Editing the proxy URL updates all affected users and clears old test results.
+- `POST /users` and `PUT/PATCH /users/:id` accept `disabled`. Disabling invalidates sessions, stops dispatch and retains confirmed bindings. User deletion revokes keys, deletes private credentials and releases the slot. Deleting the last credential alone retains the slot. Remove or move affected users before deleting a proxy. An active assignment or reservation causes `409 proxy_in_use`.
+- `GET /credentials?ownership=private&user_id=7&proxy_id=proxy_b&provider=codex&status=active` supports independent filters. `ownership` is `public` or `private`. Private items include `user_id`, `username`, `proxy_id`, `proxy_name` and `api_key_id`. Use the existing status and delete endpoints. Edit the proxy through the owner. Arbitrary credential field changes are rejected for private accounts.
+- `GET /access/api-keys` identifies dedicated entries with `auth_id`. No key update or config replacement can remove that binding or transfer it to another owner. Rotate a key through its credential or the existing management patch operation. Delete the credential to revoke the key. Public keys cannot select private accounts. Dedicated keys must satisfy the single linked credential, owner, proxy, channel and model restrictions together. Empty intersections remain denied during pinning, retries and session affinity. Existing billing, concurrency, cooldown and quota controls still apply.
+
+```json
+{"user_id":7,"username":"alice","proxy_id":"proxy_b","proxy_name":"East","status":"bound","health_status":"passed","enabled":true,"credential_count":2}
+```
+
+### Upgrade and egress policy
+
+Back up the database, drain older Home nodes and update them together before enabling self-service. Do not run older schedulers against private rows. Startup migrates SQLite and PostgreSQL to schema 23. Use one Home process per SQLite database and PostgreSQL for concurrent nodes. Existing credentials and keys keep nullable `auth.user_id` and `api_key.auth_id` unset. Active private identities and dedicated key links have unique indexes. Existing users default to enabled without an assignment. The `user_proxy_binding` primary key is `user_id`. OAuth sessions store the owner, proxy, renewal target and PKCE data. Existing proxies start at zero capacity and inherit their last test result when available. Enable positive capacity only after review.
+
+Use `-db-export <snapshot.zip>` and `-db-import <snapshot.zip>` to preserve private credentials, ownership, dedicated keys, confirmed bindings and concurrency policies. A restore skips OAuth sessions and temporary reservations. Protect the archive as it contains credentials and proxy authentication data.
+
+Ordinary `-export` omits private credentials, dedicated keys and their concurrency policies. On `-import`, omitting `credential-concurrency-policies` preserves all policies. Supplying it replaces the public set, so `{}` clears public limits. Home rejects an explicit private ID in this section and rolls back the import. Existing private total and per-model limits remain intact. Administrators can still change them with `PATCH /credentials/:credential_id/concurrency-policy`.
+
+The browser uses the user's network. Home selects a valid SOCKS5 transport for Codex exchange, refresh and quota, and rejects missing or unhealthy exits. The existing RESP/mTLS response carries the credential's `ProxyURL`. CPA v8.1.39 (`3fd0027da`) can prefer a request-specific proxy over the credential. Its HTTP client can fall back to the context or default transport on proxy construction errors. Its WebSocket dialer can retain the environment/default path on invalid configuration. Home cannot retract a response already issued or control a live connection. Limit Home and CPA egress to approved proxy destinations plus required internal services, restrict trusted proxy overrides, and verify HTTP, SSE and WebSocket routes in the target deployment. The protocol alone cannot guarantee that all direct egress is blocked.
+
+A loopback test with unmodified CPA v8.1.39 (`3fd0027da`) exercised Codex HTTP, SSE, WebSocket and streaming WebSocket execution. The test covered three proxy configurations with two requests per transport and configuration, for 24 requests in total. With a working proxy, both requests used the selected SOCKS5 server. A valid URL pointing at a closed port failed without contacting the upstream. An unsupported URL scheme supplied directly to the executor reached the mock upstream through the default network path. Home rejects that URL before dispatch. A retained CPA WebSocket session may reuse a previously selected credential. Drain retained sessions when immediate revocation is required. These checks used a mock upstream and do not establish how the production network is configured.
+
 ## Users
 
 User records are stored in the cluster repository.
@@ -1266,7 +1329,7 @@ Enforcement is a **soft limit**: cost is known only after the request, so a fina
 
 ### DELETE `/users/:id`
 
-Soft-deletes a user.
+Soft-deletes the user, revokes their keys and private credentials and releases the proxy slot.
 
 Input: no body.
 
@@ -1343,8 +1406,10 @@ Fields:
 | `APIKeyEntry.display_name` | string or null | Optional editable display name. It is metadata only and does not affect authentication or bindings. |
 | `APIKeyEntry.user-id` | integer or null | Bound `user.id`; `null` means unbound. |
 | `APIKeyEntry.user_id` | integer or null | Alias of `user-id`. |
-| `APIKeyEntry.channels` | array of integer | Bound channel group IDs. An empty array is non-restrictive. |
-| `APIKeyEntry.model_groups` | array of integer | Bound model group IDs. An empty array is non-restrictive. |
+| `APIKeyEntry.auth_id` | string or null | Read-only credential ID for a dedicated key. Ordinary keys have `null`. |
+| `APIKeyEntry.channels` | array of integer | Bound channel group IDs. An empty array normally adds no restriction. |
+| `APIKeyEntry.model_groups` | array of integer | Bound model group IDs. An empty array normally adds no restriction. |
+| `APIKeyEntry.channels_removed`, `APIKeyEntry.model_groups_removed` | boolean | Dedicated keys only. A true value means the last group was deleted and the key is blocked. Explicitly set the affected field using `PATCH /access/api-keys` to reset it. |
 
 ### POST `/access/api-keys`
 
@@ -1426,9 +1491,9 @@ Entry fields:
 
 If `user_id` references a missing user, the API returns `404 user_not_found`.
 
-`PUT` is an explicit complete-list replacement operation with last-write-wins semantics. When the same key appears more than once, the last entry is used. `id` and `api_key_id` are response-only for this operation and are ignored in structured input. Unchanged key values preserve their identifiers, removed values are soft-deleted, and new values receive new identifiers unless they restore an identical soft-deleted value. For an existing key value, including a soft-deleted record being restored, omitting `display_name`, `user_id`, `channels`, or `model_groups` preserves the corresponding stored value; this also keeps raw string entries backward compatible. A key value with no existing record uses empty defaults for omitted fields.
+`PUT` is a replacement of the ordinary key list with last-write-wins semantics. When the same key appears more than once, the last entry is used. `id` and `api_key_id` are response-only for this operation and are ignored in structured input. Unchanged key values preserve their identifiers, omitted ordinary keys are soft-deleted, omitted dedicated keys are retained, and new values receive new identifiers unless they restore an identical soft-deleted value. For an existing key value, including a soft-deleted record being restored, omitting `display_name`, `user_id`, `channels`, or `model_groups` preserves the corresponding stored value; this also keeps raw string entries backward compatible. A key value with no existing record uses empty defaults for omitted fields.
 
-`If-Match` is optional for backward compatibility. When supplied, Home verifies one or more strong ETags atomically against the current collection ETag; a stale, weak, wildcard, or malformed validator returns `412 api_keys_precondition_failed` without changing any key. Omitting `If-Match` retains the legacy unconditional replacement behavior. An explicit empty array (`[]`, or one supported wrapper containing `[]`) deletes all keys. `null`, null/blank/invalid entries, missing key values, conflicting key aliases, or multiple wrapper aliases return `400` without changing the collection. `POST`, `PUT`, and `PATCH` request bodies are limited to 1 MiB; oversized requests return `413 request_body_too_large`.
+`If-Match` is optional for backward compatibility. When supplied, Home verifies one or more strong ETags atomically against the current collection ETag; a stale, weak, wildcard, or malformed validator returns `412 api_keys_precondition_failed` without changing any key. Omitting `If-Match` retains the legacy unconditional replacement behavior. An explicit empty array (`[]`, or one supported wrapper containing `[]`) deletes only ordinary keys. Dedicated keys are revoked with their credentials. `null`, null/blank/invalid entries, missing key values, conflicting key aliases, or multiple wrapper aliases return `400` without changing the collection. `POST`, `PUT`, and `PATCH` request bodies are limited to 1 MiB; oversized requests return `413 request_body_too_large`.
 
 Successful response:
 
@@ -1941,7 +2006,7 @@ Returns bounded billing-tier evidence derived from stored usage: `supported`, `w
 
 Lists proxy pool records.
 
-Proxy pool records are stored and tested only in this release. They do not change runtime proxy priority, auth selection, dispatch, or outbound traffic routing. The only supported `scope` is `global`.
+Only `scope=global` is supported. Positive-capacity SOCKS5 proxies participate in fixed user assignment. See [private credentials and fixed proxies](#private-credentials-and-fixed-proxies) for capacity fields and batch operations.
 
 Response:
 
@@ -2005,7 +2070,7 @@ Missing records return:
 
 ### DELETE `/proxy/proxy-pools/:id`
 
-Deletes a proxy pool record.
+Deletes an unassigned proxy. Active bindings or reservations return `409 proxy_in_use`.
 
 Input: no body.
 
@@ -3883,7 +3948,7 @@ Unknown channel response:
 
 ## Channel Groups
 
-Channel groups restrict which auth records a client API key may use. If a client API key has an empty `channels` array, channel-group filtering is not applied.
+Channel groups narrow the set of credentials available to a client API key. An empty `channels` array normally adds no restriction. A dedicated key always remains linked to its own credential. A deleted final channel can block it as described below.
 
 Downstream model listings fetched through CPA with a client API key expose only models registered by enabled credentials within that key's credential and model scopes, including model-specific channel bindings. Both scopes are intersected; when a restricted scope has no matching credential/model, Home returns an empty catalog, never the global catalog. CPA returns HTTP 200 with an empty list in the requested client format for a valid empty Home catalog. Authentication failures, policy lookup failures, and malformed catalog responses remain errors rather than being converted to empty lists. Policy lookup failures return an error. Filtering precedes model deduplication and capability aggregation. Temporary cooldowns and concurrency saturation do not remove otherwise permitted models from the catalog. Management model catalogs are unchanged.
 
@@ -3954,7 +4019,7 @@ Response: `{ "channel_group": ... }`.
 
 ### DELETE `/channel-groups/:id`
 
-Soft-deletes the group and its details, and atomically removes its ID from API key `channels` and model group detail `channels`, including soft-deleted records. Other bindings, key identity, and user ownership are preserved. Removing the last API key channel binding makes credential selection unrestricted by that key; removing the last model-detail channel binding restores inheritance from the key. A config event is published when bindings change, and the local runtime config is refreshed. Disabled groups are not removed.
+Home soft-deletes the group and its details and removes the group ID from key and model-detail `channels` in one transaction. For ordinary keys, removing the final channel restores inheritance. For dedicated keys, deleting the final key channel blocks the key. Deleting the final model-detail channel sets `channels_removed` on that detail and prevents it from granting access to that model. Explicitly configure the affected channels again to reset the restriction. Home retains unrelated bindings and disabled groups, publishes a config event when bindings change and refreshes the local configuration.
 
 On upgrade, startup migration also removes historical references to soft-deleted channel groups. Unknown group IDs are not silently removed.
 
@@ -4073,7 +4138,7 @@ Response:
 
 ## Model Groups
 
-Model groups restrict which model IDs a client API key may use. If a client API key has an empty `model_groups` array, model filtering is not applied.
+Model groups limit which models a client API key can use. An empty `model_groups` array normally adds no model restriction. A dedicated key with `model_groups_removed` set remains blocked.
 
 Each model group detail may also contain `channels`, an array of channel group IDs that limits which credentials can execute that model. Empty or omitted `channels` inherits the client API key's existing credential scope and preserves legacy behavior. A non-empty value resolves the enabled credentials in those channel groups and intersects them by auth ID with the API key's own `channels` scope. If the API key does not restrict channels, the model-specific scope applies directly. If the resulting credential set is empty, dispatch fails closed rather than falling back to unrestricted credentials.
 
@@ -4146,7 +4211,7 @@ Response: `{ "model_group": ... }`.
 
 ### DELETE `/model-groups/:id`
 
-Soft-deletes the model group and its details, and atomically removes its ID from API key `model_groups`, including soft-deleted keys. Other bindings, key identity, and user ownership are preserved. Removing the last model group binding disables model filtering for that key. A config event is published when bindings change, and the local runtime config is refreshed. Disabled groups are not removed.
+Soft-deletes the model group and its details, and atomically removes its ID from API key `model_groups`, including soft-deleted keys. Other bindings, key identity, and user ownership are preserved. Removing the last model group restores ordinary key access. Dedicated keys remain blocked until an administrator explicitly resets the model groups. A config event is published when bindings change, and the local runtime config is refreshed. Disabled groups are not removed.
 
 On upgrade, startup migration also removes historical references to soft-deleted model groups. Unknown group IDs are not silently removed.
 

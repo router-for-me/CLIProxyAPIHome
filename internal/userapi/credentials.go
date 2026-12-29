@@ -1,0 +1,168 @@
+package userapi
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
+	log "github.com/sirupsen/logrus"
+	"gorm.io/gorm"
+)
+
+const credentialOwner = "credentialOwner"
+
+func (h *Handler) requireCredentialOwner(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	ctx, cancel := requestContext(c)
+	user, ok := h.authenticatedUser(c, ctx, authFields{})
+	cancel()
+	if !ok {
+		c.Abort()
+		return
+	}
+	c.Set(credentialOwner, user.ID)
+}
+
+func credentialError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		respondError(c, http.StatusNotFound, "not_found", nil)
+	case errors.Is(err, cluster.ErrAccountConflict):
+		respondError(c, http.StatusConflict, "account_conflict", nil)
+	case errors.Is(err, cluster.ErrOAuthSessionNotPending):
+		respondError(c, http.StatusConflict, "oauth_session_inactive", nil)
+	case errors.Is(err, cluster.ErrProxyCapacity):
+		respondError(c, http.StatusServiceUnavailable, "account_capacity_exhausted", nil)
+	case errors.Is(err, cluster.ErrProxyUnavailable):
+		respondError(c, http.StatusServiceUnavailable, "account_service_unavailable", nil)
+	default:
+		respondError(c, http.StatusInternalServerError, "credential_operation_failed", err)
+	}
+}
+
+func quotaResponse(q cluster.QuotaCredentialSnapshot) gin.H {
+	windows := make([]gin.H, 0, len(q.Windows))
+	for _, w := range q.Windows {
+		windows = append(windows, gin.H{"id": w.ID, "status": w.Status, "unit": w.Unit, "remaining": w.Remaining, "remaining_ratio": w.RemainingRatio,
+			"limit": w.Limit, "used": w.Used, "used_ratio": w.UsedRatio, "is_unlimited": w.IsUnlimited, "reset_at": w.ResetAt, "window_seconds": w.WindowSeconds})
+	}
+	return gin.H{"status": q.QuotaStatus, "freshness": q.Freshness, "observed_at": q.ObservedAt, "reset_at": q.EarliestResetAt, "windows": windows}
+}
+
+func credentialResponse(item cluster.UserCredential) gin.H {
+	a := item.Auth
+	email, _ := a.Metadata["email"].(string)
+	account := a.CodexAccountID()
+	var refreshed any
+	if !a.LastRefreshedAt.IsZero() {
+		refreshed = a.LastRefreshedAt
+	}
+	masked := ""
+	if key := item.Key.APIKey; len(key) > 8 {
+		masked = "••••" + key[len(key)-4:]
+	}
+	return gin.H{"id": a.ID, "name": firstNonEmpty(email, account, a.Provider), "provider": a.Provider, "account_id": account,
+		"status": a.Status, "disabled": a.Disabled, "service_available": item.ServiceAvailable, "created_at": a.CreatedAt,
+		"last_refreshed_at": refreshed, "api_key_id": item.Key.ID, "masked_key": masked, "quota": quotaResponse(item.Quota)}
+}
+
+func (h *Handler) readCredentials(c *gin.Context) {
+	ctx, cancel := requestContext(c)
+	defer cancel()
+	id := c.Param("id")
+	rows, errRows := h.repo.UserCredentials(ctx, c.GetUint(credentialOwner), id)
+	if errRows != nil {
+		credentialError(c, errRows)
+		return
+	}
+	if id != "" {
+		c.JSON(http.StatusOK, credentialResponse(rows[0]))
+		return
+	}
+	items := make([]gin.H, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, credentialResponse(row))
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
+}
+
+func (h *Handler) collectCredentialQuota(c *gin.Context) {
+	ctx, cancel := requestContext(c)
+	defer cancel()
+	a, _, errGet := h.repo.GetAuth(ctx, c.Param("id"))
+	if errGet != nil || a == nil || a.OwnerUserID == nil || *a.OwnerUserID != c.GetUint(credentialOwner) {
+		credentialError(c, gorm.ErrRecordNotFound)
+		return
+	}
+	if h.QuotaRecollect == nil || h.repo.CheckPrivateProxy(ctx, a) != nil {
+		credentialError(c, cluster.ErrProxyUnavailable)
+		return
+	}
+	accepted, errTrigger := h.QuotaRecollect.TriggerCollection(ctx, map[string]struct{}{a.ID: {}}, nil)
+	if errTrigger != nil {
+		credentialError(c, errTrigger)
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{"accepted": accepted})
+}
+
+func (h *Handler) changeCredential(c *gin.Context) {
+	var body struct {
+		Disabled *bool `json:"disabled"`
+	}
+	if c.Request.Method == http.MethodPatch {
+		if !decodeJSONBody(c, &body) {
+			return
+		}
+		if body.Disabled == nil {
+			respondError(c, http.StatusBadRequest, "disabled_required", nil)
+			return
+		}
+	}
+	ctx, cancel := requestContext(c)
+	defer cancel()
+	if errChange := h.repo.ChangeUserCredential(ctx, c.GetUint(credentialOwner), c.Param("id"), body.Disabled); errChange != nil {
+		credentialError(c, errChange)
+		return
+	}
+	h.refreshCredential(ctx, c.Param("id"))
+	respondOK(c)
+}
+
+// The database transaction has committed. Cluster events retry local refresh
+// if a client disconnects or a reload fails after a successful mutation.
+func (h *Handler) refreshCredential(ctx context.Context, id string) {
+	errReload := h.runtime.RefreshClusterAuthIndex(ctx, id)
+	if errReload == nil {
+		errReload = h.runtime.ApplyClusterAuth(ctx, id)
+	}
+	if errReload != nil {
+		log.Warn("credential reload deferred to cluster event")
+	}
+}
+
+func (h *Handler) credentialKey(c *gin.Context) {
+	ctx, cancel := requestContext(c)
+	defer cancel()
+	owner := c.GetUint(credentialOwner)
+	id := c.Param("id")
+	var key *cluster.APIKeyRecord
+	var errKey error
+	if c.Request.Method == http.MethodPost {
+		next, errGenerate := generateAPIKey()
+		if errGenerate != nil {
+			credentialError(c, errGenerate)
+			return
+		}
+		key, errKey = h.repo.UpdateAPIKeyForUser(ctx, owner, 0, "", cluster.APIKeyUserUpdate{CredentialID: id, APIKey: &next})
+	} else {
+		key, errKey = h.repo.UserCredentialKey(ctx, owner, id)
+	}
+	if errKey != nil {
+		credentialError(c, errKey)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"id": key.ID, "api_key": key.APIKey})
+}

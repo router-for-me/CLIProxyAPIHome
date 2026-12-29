@@ -1,7 +1,6 @@
 package management
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,13 +8,10 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 )
 
-// QuotaRecollectTrigger starts an asynchronous quota collection round. It is
-// implemented by the quota collector and injected at server build time.
-type QuotaRecollectTrigger interface {
-	TriggerCollection(ctx context.Context, credentialIDs map[string]struct{}, providers map[string]struct{}) (int, error)
-}
+type QuotaRecollectTrigger = cluster.QuotaRecollectTrigger
 
 // quotaRecollectProviders lists the providers with an active quota collector.
 var quotaRecollectProviders = map[string]struct{}{

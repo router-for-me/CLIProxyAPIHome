@@ -13,7 +13,7 @@ import (
 
 // ListCredentialsV8 includes the quota plugin selected for each credential by the runtime host.
 func (h *Handler) ListCredentialsV8(c *gin.Context) {
-	h.listAuthFiles(c, h.runtime.PluginHost().QuotaProviderPluginIDs(c.Request.Context()))
+	h.listAuthFiles(c, h.runtime.PluginHost().QuotaProviderPluginIDs(c.Request.Context()), true)
 }
 
 // RefreshAuthFiles uses the Home refresh coordinator so refreshed credentials

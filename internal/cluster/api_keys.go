@@ -24,12 +24,15 @@ var ErrAPIKeyExists = errors.New("api key already exists")
 var ErrAPIKeySelectorMismatch = errors.New("api key selector mismatch")
 
 type APIKeyEntry struct {
-	ID          uint
-	APIKey      string
-	DisplayName *string
-	UserID      *uint
-	Channels    []uint
-	ModelGroups []uint
+	AuthID             *string
+	ChannelsRemoved    bool
+	ModelGroupsRemoved bool
+	ID                 uint
+	APIKey             string
+	DisplayName        *string
+	UserID             *uint
+	Channels           []uint
+	ModelGroups        []uint
 }
 
 type APIKeyEntryUpdate struct {
@@ -44,9 +47,10 @@ type APIKeyEntryUpdate struct {
 }
 
 type APIKeyUserUpdate struct {
-	APIKey      *string
-	Channels    *[]uint
-	ModelGroups *[]uint
+	CredentialID string
+	APIKey       *string
+	Channels     *[]uint
+	ModelGroups  *[]uint
 }
 
 type APIKeySelector struct {
@@ -250,6 +254,8 @@ func (r *Repository) CreateAPIKeyWithRuntimeChange(ctx context.Context, update A
 			}
 		case errFirst != nil:
 			return errFirst
+		case existing.AuthID != nil:
+			return ErrAPIKeyExists
 		case existing.DeletedAt.Valid:
 			updates := map[string]any{
 				"user_id":      userID,
@@ -338,6 +344,9 @@ func (r *Repository) UpdateAPIKeyWithRuntimeChange(ctx context.Context, selector
 		}
 		if update.UserID != nil {
 			nextUserID := normalizeOptionalUserID(update.UserID)
+			if record.AuthID != nil && !sameOptionalUint(record.UserID, nextUserID) {
+				return ErrPrivateCredential
+			}
 			if nextUserID != nil {
 				if errUser := ensureUserExists(ctx, tx, *nextUserID); errUser != nil {
 					return errUser
@@ -357,8 +366,9 @@ func (r *Repository) UpdateAPIKeyWithRuntimeChange(ctx context.Context, selector
 			if errCurrent != nil {
 				return errCurrent
 			}
-			if !reflect.DeepEqual(currentChannels, normalizeChannelGroupIDs(*update.Channels)) {
+			if record.ChannelsRemoved || !reflect.DeepEqual(currentChannels, normalizeChannelGroupIDs(*update.Channels)) {
 				updates["channels"] = channelsJSON
+				updates["channels_removed"] = false
 				runtimeChanged = true
 			}
 		}
@@ -371,8 +381,9 @@ func (r *Repository) UpdateAPIKeyWithRuntimeChange(ctx context.Context, selector
 			if errCurrent != nil {
 				return errCurrent
 			}
-			if !reflect.DeepEqual(currentModelGroups, normalizeModelGroupIDs(*update.ModelGroups)) {
+			if record.ModelGroupsRemoved || !reflect.DeepEqual(currentModelGroups, normalizeModelGroupIDs(*update.ModelGroups)) {
 				updates["model_groups"] = modelGroupsJSON
+				updates["model_groups_removed"] = false
 				runtimeChanged = true
 			}
 		}
@@ -384,6 +395,11 @@ func (r *Repository) UpdateAPIKeyWithRuntimeChange(ctx context.Context, selector
 				return ErrAPIKeyExists
 			}
 			return errUpdate
+		}
+		if _, rotating := updates["api_key"]; rotating && record.AuthID != nil {
+			if errRevoke := revokePreviousKey(tx, record); errRevoke != nil {
+				return errRevoke
+			}
 		}
 		if errReload := tx.WithContext(ctx).Where("id = ?", record.ID).First(record).Error; errReload != nil {
 			return errReload
@@ -417,6 +433,9 @@ func (r *Repository) DeleteAPIKey(ctx context.Context, selector APIKeySelector) 
 		record := &APIKeyRecord{}
 		if errFind := findAPIKeyRecord(ctx, tx, selector, record); errFind != nil {
 			return errFind
+		}
+		if record.AuthID != nil {
+			return ErrPrivateCredential
 		}
 		if errDelete := tx.WithContext(ctx).Delete(record).Error; errDelete != nil {
 			return errDelete
@@ -490,6 +509,9 @@ func (r *Repository) UpdateAPIKeyBindings(ctx context.Context, apiKey string, us
 		updates := make(map[string]any)
 		if userID != nil {
 			nextUserID := normalizeOptionalUserID(userID)
+			if record.AuthID != nil && !sameOptionalUint(record.UserID, nextUserID) {
+				return ErrPrivateCredential
+			}
 			if nextUserID != nil {
 				if errUser := ensureUserExists(ctx, tx, *nextUserID); errUser != nil {
 					return errUser
@@ -503,6 +525,7 @@ func (r *Repository) UpdateAPIKeyBindings(ctx context.Context, apiKey string, us
 				return errChannels
 			}
 			updates["channels"] = channelsJSON
+			updates["channels_removed"] = false
 		}
 		if modelGroups != nil {
 			modelGroupsJSON, errModelGroups := apiKeyModelGroupsJSON(*modelGroups)
@@ -510,6 +533,7 @@ func (r *Repository) UpdateAPIKeyBindings(ctx context.Context, apiKey string, us
 				return errModelGroups
 			}
 			updates["model_groups"] = modelGroupsJSON
+			updates["model_groups_removed"] = false
 		}
 		if len(updates) > 0 {
 			if errUpdate := tx.WithContext(ctx).Model(&APIKeyRecord{}).Where("id = ?", record.ID).Updates(updates).Error; errUpdate != nil {
@@ -604,6 +628,8 @@ func (r *Repository) CreateAPIKeyForUser(ctx context.Context, userID uint, updat
 			}
 		case errFirst != nil:
 			return errFirst
+		case existing.AuthID != nil:
+			return ErrAPIKeyExists
 		case existing.DeletedAt.Valid:
 			if errRestore := tx.WithContext(ctx).Unscoped().
 				Model(&APIKeyRecord{}).
@@ -651,7 +677,7 @@ func (r *Repository) UpdateAPIKeyForUser(ctx context.Context, userID uint, id ui
 		return nil, fmt.Errorf("user id is required")
 	}
 	apiKey = strings.TrimSpace(apiKey)
-	if id == 0 && apiKey == "" {
+	if id == 0 && apiKey == "" && update.CredentialID == "" {
 		return nil, fmt.Errorf("api key id or value is required")
 	}
 
@@ -665,9 +691,17 @@ func (r *Repository) UpdateAPIKeyForUser(ctx context.Context, userID uint, id ui
 			return errGroups
 		}
 		query := tx.WithContext(ctx).Where("user_id = ?", userID)
+		if update.CredentialID != "" {
+			if update.Channels != nil || update.ModelGroups != nil || update.APIKey == nil {
+				return ErrPrivateCredential
+			}
+			query = query.Where("auth_id = ? AND EXISTS (SELECT 1 FROM auth WHERE uuid = api_key.auth_id AND user_id = api_key.user_id AND deleted_at IS NULL)", update.CredentialID)
+		} else {
+			query = query.Where("auth_id IS NULL")
+		}
 		if id > 0 {
 			query = query.Where("id = ?", id)
-		} else {
+		} else if apiKey != "" {
 			query = query.Where("api_key = ?", apiKey)
 		}
 		if errFirst := query.First(record).Error; errFirst != nil {
@@ -683,8 +717,6 @@ func (r *Repository) UpdateAPIKeyForUser(ctx context.Context, userID uint, id ui
 				if errAvailable := ensureAPIKeyValueAvailable(ctx, tx, nextKey, record.ID); errAvailable != nil {
 					return errAvailable
 				}
-			}
-			if nextKey != strings.TrimSpace(record.APIKey) {
 				updates["api_key"] = nextKey
 			}
 		}
@@ -709,6 +741,11 @@ func (r *Repository) UpdateAPIKeyForUser(ctx context.Context, userID uint, id ui
 				}
 				return errUpdate
 			}
+			if _, rotating := updates["api_key"]; rotating && record.AuthID != nil {
+				if errRevoke := revokePreviousKey(tx, record); errRevoke != nil {
+					return errRevoke
+				}
+			}
 			if errReload := tx.WithContext(ctx).Where("id = ?", record.ID).First(record).Error; errReload != nil {
 				return errReload
 			}
@@ -719,6 +756,15 @@ func (r *Repository) UpdateAPIKeyForUser(ctx context.Context, userID uint, id ui
 		return nil, errTransaction
 	}
 	return record, nil
+}
+
+// Keep retired dedicated secrets reserved. A later ordinary key create or
+// configuration import must not turn them into unrestricted public keys.
+func revokePreviousKey(tx *gorm.DB, record *APIKeyRecord) error {
+	old := *record
+	old.ID = 0
+	old.DeletedAt = gorm.DeletedAt{Time: time.Now().UTC(), Valid: true}
+	return tx.Create(&old).Error
 }
 
 func ensureAPIKeyValueAvailable(ctx context.Context, tx *gorm.DB, apiKey string, currentID uint) error {
@@ -776,6 +822,9 @@ func (r *Repository) DeleteAPIKeyForUser(ctx context.Context, userID uint, id ui
 		if errFirst := query.First(record).Error; errFirst != nil {
 			return errFirst
 		}
+		if record.AuthID != nil {
+			return ErrPrivateCredential
+		}
 		if errDelete := tx.Delete(record).Error; errDelete != nil {
 			return errDelete
 		}
@@ -825,7 +874,7 @@ func (r *Repository) AllowedDispatchIDsForAPIKey(ctx context.Context, apiKey str
 		return nil, nil, errBilling
 	}
 
-	authIDs, errAuthIDs := allowedAuthIDsForAPIKeyRecord(ctx, db, &record)
+	authIDs, errAuthIDs := r.allowedAuthIDsForAPIKeyRecord(ctx, db, &record)
 	if errAuthIDs != nil {
 		return nil, nil, errAuthIDs
 	}
@@ -860,7 +909,7 @@ func (r *Repository) AllowedDispatchIDsForAPIKeyModel(ctx context.Context, apiKe
 		return nil, nil, errBilling
 	}
 
-	return allowedModelDispatchIDsForAPIKeyRecord(ctx, db, &record, modelID)
+	return r.allowedModelDispatchIDsForAPIKeyRecord(ctx, db, &record, modelID, false)
 }
 
 // AllowedUsageIDsForAPIKeyModel resolves permissions for completed usage without
@@ -881,10 +930,10 @@ func (r *Repository) AllowedUsageIDsForAPIKeyModel(ctx context.Context, apiKey s
 	if errFirst != nil {
 		return nil, nil, errFirst
 	}
-	return allowedModelDispatchIDsForAPIKeyRecord(ctx, db, &record, strings.TrimSpace(modelID))
+	return r.allowedModelDispatchIDsForAPIKeyRecord(ctx, db, &record, strings.TrimSpace(modelID), true)
 }
 
-func allowedModelDispatchIDsForAPIKeyRecord(ctx context.Context, db *gorm.DB, record *APIKeyRecord, modelID string) ([]string, []string, error) {
+func (r *Repository) allowedModelDispatchIDsForAPIKeyRecord(ctx context.Context, db *gorm.DB, record *APIKeyRecord, modelID string, usage bool) ([]string, []string, error) {
 	baseChannelIDs, errBaseChannels := apiKeyChannelsFromJSON(record.Channels)
 	if errBaseChannels != nil {
 		return nil, nil, errBaseChannels
@@ -894,7 +943,7 @@ func allowedModelDispatchIDsForAPIKeyRecord(ctx context.Context, db *gorm.DB, re
 		return nil, nil, errModelDetails
 	}
 	modelIDs := allowedModelIDsFromDetails(modelDetails, modelGroupsRestricted)
-	modelChannelIDs, modelChannelsRestricted, errModelChannels := modelChannelGroupIDsFromDetails(modelDetails, modelID)
+	modelChannelIDs, modelChannelsRestricted, errModelChannels := modelChannelGroupIDsFromDetails(modelDetails, modelID, record.AuthID != nil)
 	if errModelChannels != nil {
 		return nil, nil, errModelChannels
 	}
@@ -912,14 +961,15 @@ func allowedModelDispatchIDsForAPIKeyRecord(ctx context.Context, db *gorm.DB, re
 	if len(baseChannelIDs) > 0 {
 		authIDs = allowedAuthIDsFromChannelGroupDetails(channelDetails, baseChannelIDs)
 	}
-	if !modelChannelsRestricted {
-		return authIDs, modelIDs, nil
+	if modelChannelsRestricted {
+		modelAuthIDs := allowedAuthIDsFromChannelGroupDetails(channelDetails, modelChannelIDs)
+		authIDs = intersectAllowedAuthIDs(authIDs, modelAuthIDs)
 	}
-	modelAuthIDs := allowedAuthIDsFromChannelGroupDetails(channelDetails, modelChannelIDs)
-	return intersectAllowedAuthIDs(authIDs, modelAuthIDs), modelIDs, nil
+	scoped, errScope := r.credentialAccess(ctx, db, record, authIDs, usage)
+	return scoped, modelIDs, errScope
 }
 
-func modelChannelGroupIDsFromDetails(details []ModelGroupDetailRecord, modelID string) ([]uint, bool, error) {
+func modelChannelGroupIDsFromDetails(details []ModelGroupDetailRecord, modelID string, private bool) ([]uint, bool, error) {
 	modelKey := strings.ToLower(canonicalModelGroupModelID(modelID))
 	if modelKey == "" {
 		return nil, false, nil
@@ -935,7 +985,7 @@ func modelChannelGroupIDsFromDetails(details []ModelGroupDetailRecord, modelID s
 		if errDetailChannels != nil {
 			return nil, false, errDetailChannels
 		}
-		if len(detailChannels) == 0 {
+		if len(detailChannels) == 0 && !(private && details[i].ChannelsRemoved) {
 			continue
 		}
 		restricted = true
@@ -992,7 +1042,7 @@ func (r *Repository) AllowedAuthIDsForAPIKey(ctx context.Context, apiKey string)
 		return nil, errFirst
 	}
 
-	return allowedAuthIDsForAPIKeyRecord(ctx, db, &record)
+	return r.allowedAuthIDsForAPIKeyRecord(ctx, db, &record)
 }
 
 // AllowedModelIDsForAPIKey returns model IDs allowed by the API key model group bindings.
@@ -1014,71 +1064,7 @@ func (r *Repository) AllowedModelIDsForAPIKey(ctx context.Context, apiKey string
 	return allowedModelIDsForAPIKeyRecord(ctx, db, &record)
 }
 
-// UserModelAccess summarizes which models one user's API keys may call.
-type UserModelAccess struct {
-	// APIKeyCount is how many active keys the user holds. Zero means the user
-	// cannot call anything yet, which is a different situation from holding a
-	// key that happens to allow nothing.
-	APIKeyCount int
-	// Restricted reports whether every key is scoped to model groups. One
-	// unscoped key is enough to reach everything the cluster serves, so a false
-	// value here makes ModelIDs meaningless.
-	Restricted bool
-	// ModelIDs is the union of canonical model identifiers the scoped keys
-	// allow, sorted for stable output. It is only meaningful when Restricted.
-	ModelIDs []string
-}
-
-// UserModelAccess resolves what the user's own API keys are permitted to call.
-//
-// Access is the union across keys rather than the intersection: a buyer holding
-// a broad key and a narrow one can call everything the broad key reaches, and
-// reporting the intersection would hide models they can actually use today.
-func (r *Repository) UserModelAccess(ctx context.Context, userID uint) (UserModelAccess, error) {
-	db, errDB := r.database()
-	if errDB != nil {
-		return UserModelAccess{}, errDB
-	}
-	if userID == 0 {
-		return UserModelAccess{}, fmt.Errorf("user id is required")
-	}
-
-	ctx = contextOrBackground(ctx)
-	var records []APIKeyRecord
-	if errFind := db.WithContext(ctx).Where("user_id = ?", userID).Order("id").Find(&records).Error; errFind != nil {
-		return UserModelAccess{}, errFind
-	}
-
-	access := UserModelAccess{APIKeyCount: len(records), Restricted: true}
-	if len(records) == 0 {
-		return access, nil
-	}
-
-	seen := make(map[string]struct{})
-	allowed := make([]string, 0)
-	for i := range records {
-		details, restricted, errDetails := allowedModelGroupDetailsForAPIKeyRecord(ctx, db, &records[i])
-		if errDetails != nil {
-			return UserModelAccess{}, errDetails
-		}
-		if !restricted {
-			return UserModelAccess{APIKeyCount: len(records), Restricted: false}, nil
-		}
-		for _, modelID := range allowedModelIDsFromDetails(details, restricted) {
-			key := strings.ToLower(modelID)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			allowed = append(allowed, modelID)
-		}
-	}
-	sort.Strings(allowed)
-	access.ModelIDs = allowed
-	return access, nil
-}
-
-func allowedAuthIDsForAPIKeyRecord(ctx context.Context, db *gorm.DB, record *APIKeyRecord) ([]string, error) {
+func (r *Repository) allowedAuthIDsForAPIKeyRecord(ctx context.Context, db *gorm.DB, record *APIKeyRecord) ([]string, error) {
 	if db == nil {
 		return nil, fmt.Errorf("database connection is nil")
 	}
@@ -1089,10 +1075,15 @@ func allowedAuthIDsForAPIKeyRecord(ctx context.Context, db *gorm.DB, record *API
 	if errChannels != nil {
 		return nil, errChannels
 	}
-	if len(channelIDs) == 0 {
-		return nil, nil
+	var ids []string
+	if len(channelIDs) > 0 {
+		var errAllowed error
+		ids, errAllowed = allowedAuthIDsForChannelGroups(ctx, db, channelIDs)
+		if errAllowed != nil {
+			return nil, errAllowed
+		}
 	}
-	return allowedAuthIDsForChannelGroups(ctx, db, channelIDs)
+	return r.credentialAccess(ctx, db, record, ids, false)
 }
 
 func allowedAuthIDsForChannelGroups(ctx context.Context, db *gorm.DB, channelIDs []uint) ([]string, error) {
@@ -1172,7 +1163,7 @@ func allowedModelGroupDetailsForAPIKeyRecord(ctx context.Context, db *gorm.DB, r
 		return nil, false, errModelGroups
 	}
 	if len(modelGroupIDs) == 0 {
-		return nil, false, nil
+		return nil, record.AuthID != nil && record.ModelGroupsRemoved, nil
 	}
 
 	var details []ModelGroupDetailRecord
@@ -1280,6 +1271,9 @@ func replaceAPIKeyEntriesTxWithStats(ctx context.Context, tx *gorm.DB, entries [
 			record = existingByKey[key]
 		}
 		if record != nil {
+			if record.AuthID != nil && (record.DeletedAt.Valid || (userIDSet && !sameOptionalUint(record.UserID, userID)) || record.APIKey != key) {
+				return APIKeyUpsertStats{}, ErrPrivateCredential
+			}
 			if duplicate := existingByKey[key]; duplicate != nil && duplicate.ID != record.ID {
 				return APIKeyUpsertStats{}, ErrAPIKeyExists
 			}
@@ -1314,6 +1308,7 @@ func replaceAPIKeyEntriesTxWithStats(ctx context.Context, tx *gorm.DB, entries [
 				}
 				if !reflect.DeepEqual(currentChannels, normalizeChannelGroupIDs(*entry.Channels)) {
 					updates["channels"] = channelsJSON
+					updates["channels_removed"] = false
 					updatedEntry = true
 					stats.RuntimeChanged = true
 				}
@@ -1325,6 +1320,7 @@ func replaceAPIKeyEntriesTxWithStats(ctx context.Context, tx *gorm.DB, entries [
 				}
 				if !reflect.DeepEqual(currentModelGroups, normalizeModelGroupIDs(*entry.ModelGroups)) {
 					updates["model_groups"] = modelGroupsJSON
+					updates["model_groups_removed"] = false
 					updatedEntry = true
 					stats.RuntimeChanged = true
 				}
@@ -1360,7 +1356,7 @@ func replaceAPIKeyEntriesTxWithStats(ctx context.Context, tx *gorm.DB, entries [
 	}
 
 	for _, record := range existing {
-		if _, ok := keepIDs[record.ID]; ok {
+		if _, ok := keepIDs[record.ID]; ok || record.AuthID != nil {
 			continue
 		}
 		if record.DeletedAt.Valid {
@@ -1458,19 +1454,25 @@ func apiKeyEntriesETag(entries []APIKeyEntry) (string, error) {
 	for i := range entries {
 		entry := entries[i]
 		fingerprint := struct {
-			ID          uint    `json:"id"`
-			APIKey      string  `json:"api_key"`
-			DisplayName *string `json:"display_name"`
-			UserID      *uint   `json:"user_id"`
-			Channels    []uint  `json:"channels"`
-			ModelGroups []uint  `json:"model_groups"`
+			ID                 uint    `json:"id"`
+			AuthID             *string `json:"auth_id,omitempty"`
+			ChannelsRemoved    bool    `json:"channels_removed,omitempty"`
+			ModelGroupsRemoved bool    `json:"model_groups_removed,omitempty"`
+			APIKey             string  `json:"api_key"`
+			DisplayName        *string `json:"display_name"`
+			UserID             *uint   `json:"user_id"`
+			Channels           []uint  `json:"channels"`
+			ModelGroups        []uint  `json:"model_groups"`
 		}{
-			ID:          entry.ID,
-			APIKey:      entry.APIKey,
-			DisplayName: entry.DisplayName,
-			UserID:      entry.UserID,
-			Channels:    entry.Channels,
-			ModelGroups: entry.ModelGroups,
+			ID:                 entry.ID,
+			AuthID:             entry.AuthID,
+			ChannelsRemoved:    entry.ChannelsRemoved,
+			ModelGroupsRemoved: entry.ModelGroupsRemoved,
+			APIKey:             entry.APIKey,
+			DisplayName:        entry.DisplayName,
+			UserID:             entry.UserID,
+			Channels:           entry.Channels,
+			ModelGroups:        entry.ModelGroups,
 		}
 		if errEncode := encoder.Encode(fingerprint); errEncode != nil {
 			return "", errEncode
@@ -1511,12 +1513,15 @@ func apiKeyEntryFromRecord(record *APIKeyRecord) (APIKeyEntry, error) {
 		return APIKeyEntry{}, errModelGroups
 	}
 	return APIKeyEntry{
-		ID:          record.ID,
-		APIKey:      strings.TrimSpace(record.APIKey),
-		DisplayName: normalizedAPIKeyDisplayName(record.DisplayName),
-		UserID:      normalizeOptionalUserID(record.UserID),
-		Channels:    channels,
-		ModelGroups: modelGroups,
+		ID:                 record.ID,
+		AuthID:             record.AuthID,
+		ChannelsRemoved:    record.ChannelsRemoved,
+		ModelGroupsRemoved: record.ModelGroupsRemoved,
+		APIKey:             strings.TrimSpace(record.APIKey),
+		DisplayName:        normalizedAPIKeyDisplayName(record.DisplayName),
+		UserID:             normalizeOptionalUserID(record.UserID),
+		Channels:           channels,
+		ModelGroups:        modelGroups,
 	}, nil
 }
 

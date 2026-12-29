@@ -288,6 +288,8 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	}
 	go c.runLifecycleCleanupLoop(cleanupCtx)
 	go c.runRebalanceLoop(cleanupCtx)
+	go c.runProxyChecks(cleanupCtx)
+	go c.runExpiredRecordsCleanupLoop(cleanupCtx, "user OAuth", c.repo.PurgeUserOAuth)
 	go c.runExpiredRecordsCleanupLoop(cleanupCtx, "session affinity", c.repo.PurgeExpiredSessionBindings)
 	go c.runExpiredRecordsCleanupLoop(cleanupCtx, "kv store", c.repo.KVPurgeExpired)
 	go c.runExpiredRecordsCleanupLoop(cleanupCtx, "cpa latency summaries", c.repo.PurgeExpiredCPALatencySummaries)

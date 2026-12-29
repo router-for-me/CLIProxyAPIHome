@@ -69,7 +69,7 @@ func TestDeleteAccessGroupRemovesBindings(t *testing.T) {
 				}
 				if i == 1 {
 					if kind == "channel" {
-						allowed, errAllowed := allowedAuthIDsForAPIKeyRecord(ctx, db, &after)
+						allowed, errAllowed := repo.allowedAuthIDsForAPIKeyRecord(ctx, db, &after)
 						if errAllowed != nil || allowed != nil {
 							t.Fatalf("last channel removal remains restricted: %v, %v", allowed, errAllowed)
 						}
@@ -105,7 +105,7 @@ func TestDeleteAccessGroupRemovesBindings(t *testing.T) {
 			if errFirst := db.First(&disabledKey, keys[2].ID).Error; errFirst != nil {
 				t.Fatal(errFirst)
 			}
-			authIDs, errAuth := allowedAuthIDsForAPIKeyRecord(ctx, db, &disabledKey)
+			authIDs, errAuth := repo.allowedAuthIDsForAPIKeyRecord(ctx, db, &disabledKey)
 			modelIDs, errModels := allowedModelIDsForAPIKeyRecord(ctx, db, &disabledKey)
 			if errAuth != nil || errModels != nil || authIDs == nil || modelIDs == nil || len(authIDs) != 0 || len(modelIDs) != 0 {
 				t.Fatalf("disabled restrictions changed: auth=%v models=%v errors=%v/%v", authIDs, modelIDs, errAuth, errModels)

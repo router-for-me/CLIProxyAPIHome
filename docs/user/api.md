@@ -161,6 +161,18 @@ The table below is extracted from the User API route group registered by `intern
 | `POST` | `/login/passkey/options` |
 | `POST` | `/login/totp` |
 | `POST` | `/login/passkey` |
+| `POST` | `/oauth/start` |
+| `GET` | `/oauth/status` |
+| `POST` | `/oauth/callback` |
+| `DELETE` | `/oauth/session` |
+| `GET` | `/credentials` |
+| `GET` | `/credentials/:id` |
+| `PATCH` | `/credentials/:id` |
+| `DELETE` | `/credentials/:id` |
+| `POST` | `/credentials/:id/quota` |
+| `POST` | `/credentials/:id/reauthorize` |
+| `GET` | `/credentials/:id/key` |
+| `POST` | `/credentials/:id/key/rotate` |
 | `GET` | `/me` |
 | `PATCH` | `/password` |
 | `POST` | `/password` |
@@ -655,6 +667,65 @@ Common errors:
 { "error": "invalid_token", "message": "invalid token" }
 ```
 
+## My credentials and Codex OAuth
+
+These paths use the `/user` base and a valid `Authorization: Bearer <user token>`. Use HTTPS, keep the token out of URLs and discard cached responses on logout. Home obtains the owner from the authenticated session. A missing, public or foreign credential or a foreign OAuth state returns `404`. Request fields cannot select a user, proxy, token, raw credential or key binding.
+
+### Connect or renew an account
+
+1. Send `POST /oauth/start` with `{"provider":"codex"}`. Codex is currently the only supported provider. For renewal send `POST /credentials/:id/reauthorize` with `{}` instead. The account must match the original identity. The credential ID, owner, enabled state, key and exit remain unchanged. Renewal clears obsolete authentication errors while preserving independent quota and execution cooldowns.
+2. Open the returned `url` in the user's browser. Store `state` only for the current login. The displayed example abbreviates the provider URL and state.
+
+```json
+{"status":"pending","provider":"codex","state":"example-state","url":"https://auth.openai.com/oauth/authorize?state=example-state&…","expires_at":"2026-12-28T10:20:00Z"}
+```
+
+3. When the browser reaches the loopback redirect, copy the complete URL even if the local page cannot load. Send the URL to Home in the JSON body of `POST /oauth/callback`. The URL must use `http://localhost:1455/auth/callback` or `http://127.0.0.1:1455/auth/callback` and contain exactly the expected state. Alternatively send `state` and exactly one of `code` or `error`. Do not place an authorization code in the Home request URL, logs or persistent browser storage.
+
+```json
+{"state":"example-state","redirect_url":"http://localhost:1455/auth/callback?code=example-code&state=example-state"}
+```
+
+```json
+{"status":"complete","provider":"codex","credential_id":"b35c8a12-8f6c-484b-90b8-4ecfa08500be"}
+```
+
+4. `GET /oauth/status?state=example-state` returns `status`, `provider`, `credential_id` and `expires_at`. Possible states are `starting`, `pending`, `exchanging`, `complete`, `error` and `cancelled`. A repeated callback reads the current result without consuming the code twice. A pending login expires after 20 minutes. Completed results remain queryable for one minute. Recover a completed credential from the list if polling returns `404`. `DELETE /oauth/session?state=example-state` cancels an active login and returns `{"status":"ok"}`.
+5. On success, reveal the dedicated key using the credential ID. Send the key to CPA as a Bearer key. Use the User API session token only for the user workspace.
+
+The first login reserves one available SOCKS5 exit for the user. Concurrent sessions share the reservation. The first success binds it permanently and atomically creates the credential and its key. Failure, cancellation or expiry releases a reservation after the last active login ends. Deleting all accounts leaves a confirmed binding in place. Only an administrator can change or release it. The provider sign-in page uses the browser's own network.
+
+### Manage a private credential
+
+`GET /credentials` returns `{"items":[…]}`. `GET /credentials/:id` returns a single item. This example shows a normalized quota window. Unknown times and quantities can be `null`.
+
+```json
+{
+  "id":"b35c8a12-8f6c-484b-90b8-4ecfa08500be","name":"owner@example.org",
+  "provider":"codex","account_id":"account-1","status":"active","disabled":false,
+  "service_available":true,"created_at":"2026-12-28T10:07:00Z","last_refreshed_at":null,
+  "api_key_id":24,"masked_key":"••••abcd",
+  "quota":{"status":"ok","freshness":"fresh","observed_at":"2026-12-28T10:09:00Z",
+    "reset_at":"2026-12-28T15:00:00Z",
+    "windows":[{"id":"primary","remaining_ratio":0.75,"window_seconds":18000,"reset_at":"2026-12-28T15:00:00Z"}]}
+}
+```
+
+| Operation | Result |
+| --- | --- |
+| `PATCH /credentials/:id` with `{"disabled":true}` or `{"disabled":false}` | Changes the enabled state. Returns `200` and `{"status":"ok"}`. |
+| `GET /credentials/:id` | Includes the stored `quota` object with the remaining amount or ratio and reset time for each window. |
+| `POST /credentials/:id/quota` | Queues a fresh observation. `202 {"accepted":1}` means queued. Zero means no additional job was queued. Read `GET /credentials/:id` again after collection. |
+| `GET /credentials/:id/key` | Returns `{"id":24,"api_key":"cpah_example"}`. Do not persist the revealed key in a UI cache. |
+| `POST /credentials/:id/key/rotate` | Returns the same shape and key ID with a new secret. The previous secret immediately loses dispatch access. Update clients before their next call. |
+| `DELETE /credentials/:id` | Revokes its key and deletes the credential and quota snapshot. Returns `200 {"status":"ok"}`. |
+
+Dedicated keys are separate from the editable `/api-keys` list. A dedicated key can dispatch only its linked credential. Channel and model groups can narrow this permission. An empty intersection denies access. Disabling the credential, a cooldown, exhausted quota or an unavailable exit does not grant access to other accounts. Existing ordinary keys retain public access only. Model listings apply the same scope. `/billing/overview` and `/billing/charges` remain scoped to the authenticated owner.
+
+`409 account_conflict` means the account is already linked or the renewal identity differs. `400 invalid_callback` means the state or redirect is invalid. A denial returns `400 oauth_denied`. An unsuccessful exchange can return `502 oauth_exchange_failed`. Start another login after a terminal error. `503 account_capacity_exhausted` requires more capacity for new users. `503 account_service_unavailable` requires restoration of the existing service. User responses contain no proxy configuration, OAuth tokens, PKCE verifier or credential file.
+
+For deployment, migration and CPA egress limitations, see the [management guide](../management/api.md#private-credentials-and-fixed-proxies).
+
 ## Model Catalog
 
 Model catalog routes are under the `/user` base path, so the full paths are `/user/models` and `/user/models/accessible`. `/user/models` is unauthenticated; `/user/models/accessible` requires the bearer token returned by `/user/register` or `/user/login`. Neither route accepts or requires a Management Key.
@@ -682,7 +753,7 @@ The same rule governs price and availability:
 
 ### GET `/models`
 
-Returns the public catalog: every model the cluster can currently serve.
+Returns the public catalog of models served by public credentials and local executors.
 
 No headers are required.
 
@@ -851,11 +922,11 @@ Example response:
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `restricted` | boolean | `true` when every one of the user's API keys is scoped to model groups. |
+| `restricted` | boolean | `true` if the user has no keys or every key has credential, channel, or model restrictions. An unrestricted ordinary key still covers public credentials only. |
 | `api_key_count` | number | How many API keys the user holds. |
-| `reason` | string | `unrestricted`, `model_groups`, or `no_api_keys`. Lets a client explain an empty list instead of showing a bare zero state. |
+| `reason` | string | `unrestricted`, `model_groups`, `credentials` (including dedicated keys and channel restrictions), or `no_api_keys`. |
 
-Access is a union across the user's keys, not an intersection: holding one unscoped key makes the whole catalog accessible. Holding no key makes nothing accessible, because an account without a credential cannot call the cluster.
+The list combines the models allowed by each owned key after applying its credential and group restrictions. An ordinary key with no group restrictions still excludes private credentials. A user without a key sees no accessible models. The public catalog and shared availability samples exclude private accounts.
 
 `pricing` is a ladder, not a scalar, because a charge resolves by service tier and then by input size:
 
@@ -1029,7 +1100,7 @@ API key routes operate only on API keys bound to the authenticated `user.id`.
 
 ### GET `/api-keys`
 
-Lists API keys owned by the authenticated user.
+Lists ordinary API keys owned by the authenticated user. Dedicated keys are managed under `/credentials`.
 
 Headers:
 

@@ -10,7 +10,7 @@ import (
 // currentDatabaseVersion is shared by the live schema migration gate and the
 // portable snapshot format. Increment it for every required startup migration
 // or snapshot format change, and retain mappings for prior snapshot formats.
-const currentDatabaseVersion = 22
+const currentDatabaseVersion = 23
 
 // databaseModel describes one managed Home database table.
 type databaseModel struct {
@@ -429,6 +429,139 @@ type databaseSnapshotV15QuotaSnapshotRecord struct {
 
 func (databaseSnapshotV15QuotaSnapshotRecord) TableName() string { return "quota_snapshot" }
 
+// Freeze the last snapshot shapes before private credentials and proxy bindings.
+type databaseSnapshotV22AuthRecord struct {
+	UUID     string `gorm:"column:uuid;primaryKey"`
+	AuthJSON JSONB  `gorm:"column:auth_json;not null"`
+	Version  int64  `gorm:"column:version;not null;default:1"`
+	// QuotaIdentityVersion advances when provider/type identity changes or a deleted identity is restored.
+	QuotaIdentityVersion int64           `gorm:"column:quota_identity_version;not null;default:1"`
+	ID                   string          `gorm:"column:id;index:idx_auth_active_order,priority:2"`
+	Index                string          `gorm:"column:index;index:idx_auth_index_active,priority:1"`
+	Provider             string          `gorm:"column:provider"`
+	Label                string          `gorm:"column:label"`
+	Prefix               string          `gorm:"column:prefix"`
+	Status               coreauth.Status `gorm:"column:status"`
+	Disabled             bool            `gorm:"column:disabled"`
+	Unavailable          bool            `gorm:"column:unavailable"`
+	BaseURL              string          `gorm:"column:base_url"`
+	APIKeyHash           string          `gorm:"column:api_key_hash"`
+	CompatName           string          `gorm:"column:compat_name"`
+	ProviderKey          string          `gorm:"column:provider_key"`
+	ModelsHash           string          `gorm:"column:models_hash"`
+	CreatedAt            time.Time       `gorm:"column:created_at"`
+	UpdatedAt            time.Time       `gorm:"column:updated_at"`
+	LastRefreshedAt      *time.Time      `gorm:"column:last_refreshed_at"`
+	NextRefreshAfter     *time.Time      `gorm:"column:next_refresh_after"`
+	NextRetryAfter       *time.Time      `gorm:"column:next_retry_after"`
+	DeletedAt            gorm.DeletedAt  `gorm:"column:deleted_at;index;index:idx_auth_active_order,priority:1;index:idx_auth_index_active,priority:2"`
+}
+
+func (databaseSnapshotV22AuthRecord) TableName() string { return "auth" }
+
+type databaseSnapshotV22APIKeyRecord struct {
+	ID          uint           `gorm:"column:id;primaryKey;autoIncrement;index:idx_api_key_active_order,priority:2"`
+	APIKey      string         `gorm:"column:api_key;not null;uniqueIndex"`
+	DisplayName *string        `gorm:"column:display_name;type:text"`
+	UserID      *uint          `gorm:"column:user_id;index;index:idx_api_key_user_active,priority:1"`
+	Channels    JSONB          `gorm:"column:channels"`
+	ModelGroups JSONB          `gorm:"column:model_groups"`
+	CreatedAt   time.Time      `gorm:"column:created_at"`
+	UpdatedAt   time.Time      `gorm:"column:updated_at"`
+	DeletedAt   gorm.DeletedAt `gorm:"column:deleted_at;index;index:idx_api_key_active_order,priority:1;index:idx_api_key_user_active,priority:2"`
+}
+
+func (databaseSnapshotV22APIKeyRecord) TableName() string { return "api_key" }
+
+type databaseSnapshotV22ModelGroupDetailRecord struct {
+	ID           uint           `gorm:"column:id;primaryKey;autoIncrement;index:idx_model_group_detail_group_active_order,priority:3;index:idx_model_group_detail_model_active_order,priority:4;index:idx_model_group_detail_active_order,priority:3"`
+	ModelGroupID uint           `gorm:"column:model_group_id;not null;index:idx_model_group_detail_group_active_order,priority:1;index:idx_model_group_detail_model_active_order,priority:3;index:idx_model_group_detail_active_order,priority:2"`
+	ModelID      string         `gorm:"column:model_id;not null;index:idx_model_group_detail_model_active_order,priority:1"`
+	Channels     JSONB          `gorm:"column:channels"`
+	CreatedAt    time.Time      `gorm:"column:created_at"`
+	UpdatedAt    time.Time      `gorm:"column:updated_at"`
+	DeletedAt    gorm.DeletedAt `gorm:"column:deleted_at;index;index:idx_model_group_detail_group_active_order,priority:2;index:idx_model_group_detail_model_active_order,priority:2;index:idx_model_group_detail_active_order,priority:1"`
+}
+
+func (databaseSnapshotV22ModelGroupDetailRecord) TableName() string { return "model_group_detail" }
+
+type databaseSnapshotV22OAuthSessionRecord struct {
+	State       string     `gorm:"column:state;primaryKey"`
+	Provider    string     `gorm:"column:provider;index"`
+	Status      string     `gorm:"column:status"`
+	Error       string     `gorm:"column:error"`
+	Data        JSONB      `gorm:"column:data"`
+	CreatedAt   time.Time  `gorm:"column:created_at"`
+	UpdatedAt   time.Time  `gorm:"column:updated_at"`
+	ExpiresAt   time.Time  `gorm:"column:expires_at;index"`
+	CompletedAt *time.Time `gorm:"column:completed_at"`
+}
+
+func (databaseSnapshotV22OAuthSessionRecord) TableName() string { return "oauth_sessions" }
+
+type databaseSnapshotV22UserRecord struct {
+	ID               uint       `gorm:"column:id;primaryKey;autoIncrement;index:idx_user_active_order,priority:2"`
+	Username         string     `gorm:"column:username;not null;index;index:idx_user_username_active,priority:1"`
+	Password         string     `gorm:"column:password;type:text"`
+	Email            *string    `gorm:"column:email;type:text;index"`
+	EmailVerifiedAt  *time.Time `gorm:"column:email_verified_at"`
+	EmailVersion     uint64     `gorm:"column:email_version;not null;default:0"`
+	SessionVersion   uint64     `gorm:"column:session_version;not null;default:0"`
+	Credits          float64    `gorm:"column:credits;not null;default:0"`
+	CreditsUnlimited bool       `gorm:"column:credits_unlimited;not null;default:false"`
+	// BillingMultiplier scales every charge for the user; NULL means 1.
+	BillingMultiplier *float64 `gorm:"column:billing_multiplier"`
+	Timezone          string   `gorm:"column:timezone;not null;default:Asia/Shanghai"`
+	// Period cost limits (null = disabled). Subject is user; all API keys inherit.
+	// window_mode_*: first_use (default; first billable charge opens a duration
+	// window, Claude/Codex-style session), sliding (rolling last-N duration),
+	// calendar (natural day/week/month; 1d/7d/30d only). Legacy alias: fixed -> first_use.
+	Limit5hCredits  *float64 `gorm:"column:limit_5h_credits"`
+	WindowMode5h    string   `gorm:"column:window_mode_5h;not null;default:first_use"`
+	Limit1dCredits  *float64 `gorm:"column:limit_1d_credits"`
+	WindowMode1d    string   `gorm:"column:window_mode_1d;not null;default:first_use"`
+	Limit7dCredits  *float64 `gorm:"column:limit_7d_credits"`
+	WindowMode7d    string   `gorm:"column:window_mode_7d;not null;default:first_use"`
+	WeekResetDay    int      `gorm:"column:week_reset_day;not null;default:1"`
+	WeekResetHour   int      `gorm:"column:week_reset_hour;not null;default:0"`
+	Limit30dCredits *float64 `gorm:"column:limit_30d_credits"`
+	WindowMode30d   string   `gorm:"column:window_mode_30d;not null;default:first_use"`
+	// first_use window runtime state (first billable charge opens the window).
+	PeriodWindowStart5h  *time.Time `gorm:"column:period_window_start_5h"`
+	PeriodWindowStart1d  *time.Time `gorm:"column:period_window_start_1d"`
+	PeriodWindowStart7d  *time.Time `gorm:"column:period_window_start_7d"`
+	PeriodWindowStart30d *time.Time `gorm:"column:period_window_start_30d"`
+	// Soft reset markers: SUM only counts charges at/after max(window_lower, epoch).
+	UsageEpoch5h  *time.Time     `gorm:"column:usage_epoch_5h"`
+	UsageEpoch1d  *time.Time     `gorm:"column:usage_epoch_1d"`
+	UsageEpoch7d  *time.Time     `gorm:"column:usage_epoch_7d"`
+	UsageEpoch30d *time.Time     `gorm:"column:usage_epoch_30d"`
+	MFA           JSONB          `gorm:"column:mfa"`
+	Passkey       JSONB          `gorm:"column:passkey"`
+	CreatedAt     time.Time      `gorm:"column:created_at"`
+	UpdatedAt     time.Time      `gorm:"column:updated_at"`
+	DeletedAt     gorm.DeletedAt `gorm:"column:deleted_at;index;index:idx_user_active_order,priority:1;index:idx_user_username_active,priority:2"`
+}
+
+func (databaseSnapshotV22UserRecord) TableName() string { return "user" }
+
+type databaseSnapshotV22ProxyPoolRecord struct {
+	ID             string         `gorm:"column:id;primaryKey"`
+	Name           string         `gorm:"column:name;not null"`
+	ProxyURL       string         `gorm:"column:proxy_url;not null"`
+	Enabled        bool           `gorm:"column:enabled;not null;default:true"`
+	Scope          string         `gorm:"column:scope;not null;default:global;index:idx_proxy_pool_scope_priority,priority:1"`
+	Priority       int            `gorm:"column:priority;not null;default:0;index:idx_proxy_pool_scope_priority,priority:2"`
+	LastTestedAt   *time.Time     `gorm:"column:last_tested_at"`
+	LastTestResult string         `gorm:"column:last_test_result;not null;default:untested"`
+	Note           string         `gorm:"column:note;type:text"`
+	CreatedAt      time.Time      `gorm:"column:created_at;index:idx_proxy_pool_scope_priority,priority:3"`
+	UpdatedAt      time.Time      `gorm:"column:updated_at"`
+	DeletedAt      gorm.DeletedAt `gorm:"column:deleted_at;index"`
+}
+
+func (databaseSnapshotV22ProxyPoolRecord) TableName() string { return "proxy_pool" }
+
 var databaseSnapshotV1Models = []databaseModel{
 	newDatabaseModel[databaseSnapshotV4AuthRecord]("auth", []string{"uuid"}, false, true),
 	newDatabaseModel[ConfigRecord]("config", []string{"key"}, false, true),
@@ -445,7 +578,7 @@ var databaseSnapshotV1Models = []databaseModel{
 	newDatabaseModel[ModelGroupRecord]("model_group", []string{"id"}, true, true),
 	newDatabaseModel[databaseSnapshotV3APIKeyRecord]("api_key", []string{"id"}, true, true),
 	newDatabaseModel[ChannelGroupDetailRecord]("channel_group_detail", []string{"id"}, true, true),
-	newDatabaseModel[ModelGroupDetailRecord]("model_group_detail", []string{"id"}, true, true),
+	newDatabaseModel[databaseSnapshotV22ModelGroupDetailRecord]("model_group_detail", []string{"id"}, true, true),
 	newDatabaseModel[ClusterNodeRecord]("cluster", []string{"ip", "port"}, false, false),
 	newDatabaseModel[databaseSnapshotV1CPANodeRecord]("cpa_node", []string{"home_ip", "home_port", "node_key"}, false, false),
 	newDatabaseModel[ClusterEventRecord]("cluster_events", []string{"id"}, true, false),
@@ -457,9 +590,9 @@ var databaseSnapshotV1Models = []databaseModel{
 	newDatabaseModel[BillingModelPriceImportOperationRecord]("billing_model_price_import_operation", []string{"id"}, false, true),
 	newDatabaseModel[BillingBalanceRecord]("billing_balance_record", []string{"id"}, false, true),
 	newDatabaseModel[databaseSnapshotV14BillingChargeRecord]("billing_charge", []string{"id"}, false, true),
-	newDatabaseModel[ProxyPoolRecord]("proxy_pool", []string{"id"}, false, true),
+	newDatabaseModel[databaseSnapshotV22ProxyPoolRecord]("proxy_pool", []string{"id"}, false, true),
 	newDatabaseModel[AppLogRecord]("log", []string{"id"}, true, true),
-	newDatabaseModel[OAuthSessionRecord]("oauth_sessions", []string{"state"}, false, false),
+	newDatabaseModel[databaseSnapshotV22OAuthSessionRecord]("oauth_sessions", []string{"state"}, false, false),
 	newDatabaseModel[CertificateRecord]("certificate", []string{"id"}, false, true),
 }
 
@@ -538,7 +671,7 @@ func databaseSnapshotV4ModelRegistry() []databaseModel {
 	models := append([]databaseModel(nil), databaseSnapshotV3Models...)
 	for index := range models {
 		if models[index].name == "api_key" {
-			models[index] = newDatabaseModel[APIKeyRecord]("api_key", []string{"id"}, true, true)
+			models[index] = newDatabaseModel[databaseSnapshotV22APIKeyRecord]("api_key", []string{"id"}, true, true)
 			break
 		}
 	}
@@ -550,7 +683,7 @@ func databaseSnapshotV5ModelRegistry() []databaseModel {
 	for index := range models {
 		switch models[index].name {
 		case "auth":
-			models[index] = newDatabaseModel[AuthRecord]("auth", []string{"uuid"}, false, true)
+			models[index] = newDatabaseModel[databaseSnapshotV22AuthRecord]("auth", []string{"uuid"}, false, true)
 		case "usage":
 			models[index] = newDatabaseModel[databaseSnapshotV5UsageRecord]("usage", []string{"id"}, true, true)
 		}
@@ -574,7 +707,7 @@ func databaseSnapshotV15ModelRegistry() []databaseModel {
 	for index := range models {
 		switch models[index].name {
 		case "user":
-			models[index] = newDatabaseModel[UserRecord]("user", []string{"id"}, true, true)
+			models[index] = newDatabaseModel[databaseSnapshotV22UserRecord]("user", []string{"id"}, true, true)
 		case "billing_model_price":
 			models[index] = newDatabaseModel[BillingModelPriceRecord]("billing_model_price", []string{"id"}, false, true)
 		case "billing_charge":
@@ -602,6 +735,27 @@ func databaseSnapshotV17ModelRegistry() []databaseModel {
 }
 
 func currentDatabaseModels() []databaseModel {
+	models := databaseSnapshotV22ModelRegistry()
+	for i := range models {
+		switch models[i].name {
+		case "auth":
+			models[i] = newDatabaseModel[AuthRecord]("auth", []string{"uuid"}, false, true)
+		case "api_key":
+			models[i] = newDatabaseModel[APIKeyRecord]("api_key", []string{"id"}, true, true)
+		case "model_group_detail":
+			models[i] = newDatabaseModel[ModelGroupDetailRecord]("model_group_detail", []string{"id"}, true, true)
+		case "oauth_sessions":
+			models[i] = newDatabaseModel[OAuthSessionRecord]("oauth_sessions", []string{"state"}, false, false)
+		case "user":
+			models[i] = newDatabaseModel[UserRecord]("user", []string{"id"}, true, true)
+		case "proxy_pool":
+			models[i] = newDatabaseModel[ProxyPoolRecord]("proxy_pool", []string{"id"}, false, true)
+		}
+	}
+	return append(models, newDatabaseModel[UserProxyBinding]("user_proxy_binding", []string{"user_id"}, false, true))
+}
+
+func databaseSnapshotV22ModelRegistry() []databaseModel {
 	models := append([]databaseModel(nil), databaseSnapshotV17Models...)
 	for index := range models {
 		if models[index].name == "usage" {
@@ -636,7 +790,7 @@ func databaseSnapshotModels(formatVersion int) ([]databaseModel, bool) {
 		return databaseSnapshotV17Models, true
 	case 18, 19:
 		// Version 19 only adds expiring Guardian selection metadata.
-		models := append([]databaseModel(nil), homeDatabaseModels...)
+		models := databaseSnapshotV22ModelRegistry()
 		for index := range models {
 			if models[index].name == "usage" {
 				models[index] = newDatabaseModel[databaseSnapshotV19UsageRecord]("usage", []string{"id"}, true, true)
@@ -644,8 +798,9 @@ func databaseSnapshotModels(formatVersion int) ([]databaseModel, bool) {
 			}
 		}
 		return models, true
-	case 20, 21, currentDatabaseVersion:
-		// Version 21 only namespaces existing OpenAI-compatible provider keys.
+	case 20, 21, 22:
+		return databaseSnapshotV22ModelRegistry(), true
+	case currentDatabaseVersion:
 		return homeDatabaseModels, true
 	default:
 		return nil, false
