@@ -159,6 +159,10 @@ func TestPrivateOAuthConcurrentReservation(t *testing.T) {
 			err   error
 		}
 		race := func(same uint) []attempt {
+			wantErr := ErrProxyCapacity
+			if same != 0 {
+				wantErr = ErrUserOAuthLimit
+			}
 			start := make(chan struct{})
 			done := make(chan attempt, len(users))
 			for i, user := range users {
@@ -181,7 +185,7 @@ func TestPrivateOAuthConcurrentReservation(t *testing.T) {
 				a := <-done
 				if a.err == nil {
 					won = append(won, a)
-				} else if !errors.Is(a.err, ErrProxyCapacity) {
+				} else if !errors.Is(a.err, wantErr) {
 					t.Fatal(a.err)
 				}
 			}
@@ -192,7 +196,8 @@ func TestPrivateOAuthConcurrentReservation(t *testing.T) {
 			t.Fatalf("won=%d, capacity=1", len(winners))
 		}
 		winner := winners[0]
-		if more := race(winner.owner); len(more) != 10 {
+		more := race(winner.owner)
+		if len(more) != maxActiveUserLogins-1 {
 			t.Fatalf("shared reservations=%d", len(more))
 		}
 		checkOccupancy(t, r, p.ID, 0, 1, 0)
@@ -217,11 +222,17 @@ func TestPrivateOAuthConcurrentReservation(t *testing.T) {
 		if won != 1 {
 			t.Fatalf("exchanges=%d", won)
 		}
+		if _, _, errStart := r.BeginUserOAuth(ctx, winner.owner, "codex", "overflow", ""); !errors.Is(errStart, ErrUserOAuthLimit) {
+			t.Fatalf("exchanging session did not count toward limit: %v", errStart)
+		}
 		if errFinish := r.CompleteUserOAuth(ctx, winner.owner, winner.state, privateTestAuth("first", "first"), "assigned"); errFinish != nil {
 			t.Fatal(errFinish)
 		}
-		for i := range users {
-			if errCancel := r.FinishUserOAuth(ctx, winner.owner, fmt.Sprintf("request-%d-%d", winner.owner, i), i%2 == 0); errCancel != nil {
+		if _, _, errStart := r.BeginUserOAuth(ctx, winner.owner, "codex", "replacement", ""); errStart != nil {
+			t.Fatal(errStart)
+		}
+		for i, a := range append(more, attempt{state: "replacement"}) {
+			if errCancel := r.FinishUserOAuth(ctx, winner.owner, a.state, i%2 == 0); errCancel != nil {
 				t.Fatal(errCancel)
 			}
 		}
@@ -601,6 +612,58 @@ func TestPrivateLegacyCodexAccounts(t *testing.T) {
 			if _, errImport := r.UpsertAuth(ctx, legacy, "upsert"); !errors.Is(errImport, ErrAccountConflict) {
 				t.Fatalf("duplicate private account via %s: %v", field, errImport)
 			}
+		}
+	})
+}
+
+func TestPrivateCredentialAvailabilityAfterCooldown(t *testing.T) {
+	testCredentialStores(t, func(t *testing.T, r *Repository) {
+		ctx := t.Context()
+		privateTestProxy(t, r, 1, 1, 0)
+		owner := privateTestUser(t, r, "owner")
+		const id = "cooldown-auth"
+		finishPrivateLogin(t, r, owner, id)
+		selector := &coreauth.RoundRobinSelector{}
+		now := time.Now().UTC()
+		for _, tc := range []struct {
+			name                                string
+			retry                               time.Time
+			refreshBlocked, disabled, available bool
+		}{
+			{name: "active", retry: now.Add(time.Hour)},
+			{name: "expired", retry: now.Add(-time.Hour), available: true},
+			{name: "refresh blocked", retry: now.Add(-time.Hour), refreshBlocked: true},
+			{name: "disabled", retry: now.Add(-time.Hour), disabled: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, _, errMutate := r.MutateAuth(ctx, id, "update", func(a *coreauth.Auth) bool {
+					a.Unavailable = true
+					a.NextRetryAfter = tc.retry
+					a.Quota.Exceeded = true
+					a.Quota.NextRecoverAt = tc.retry
+					a.Disabled = tc.disabled
+					a.LastError = nil
+					if tc.refreshBlocked {
+						a.LastError = &coreauth.Error{Code: coreauth.ErrorCodeRefreshOutcomeUnknown}
+					}
+					return true
+				})
+				if errMutate != nil {
+					t.Fatal(errMutate)
+				}
+				rows, errRead := r.UserCredentials(ctx, owner, id)
+				if errRead != nil || len(rows) != 1 {
+					t.Fatalf("credentials=%d, err=%v", len(rows), errRead)
+				}
+				row := rows[0]
+				if tc.available && (!row.Auth.Unavailable || !row.Auth.Quota.Exceeded) {
+					t.Fatal("expected stale cooldown flags")
+				}
+				_, errPick := selector.Pick(ctx, "codex", "gpt-5", coreauth.Options{}, []*coreauth.Auth{row.Auth})
+				if (errPick == nil) != tc.available || row.ServiceAvailable != tc.available {
+					t.Fatalf("service_available=%t, selection error=%v, want available=%t", row.ServiceAvailable, errPick, tc.available)
+				}
+			})
 		}
 	})
 }

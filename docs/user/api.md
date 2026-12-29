@@ -742,6 +742,8 @@ The first login reserves one available SOCKS5 exit for the user. Concurrent sess
 
 Dedicated keys are separate from the editable `/api-keys` list. A dedicated key can dispatch only its linked credential. Channel and model groups can narrow this permission. An empty intersection denies access. Disabling the credential, a cooldown, exhausted quota or an unavailable exit does not grant access to other accounts. Existing ordinary keys retain public access only. Model listings apply the same scope. `/billing/overview` and `/billing/charges` remain scoped to the authenticated owner.
 
+Each user may have up to 4 unexpired OAuth sessions in progress, including renewals. Excess requests return `429 oauth_session_limit`. Each Home process accepts up to 64 simultaneous device logins. When full, it returns `503 device_login_capacity_exhausted`; browser logins are unaffected.
+
 `400 unsupported_provider` indicates an unknown or unconfigured provider. `502 oauth_start_failed` means Home could not start the login. `409 account_conflict` means the account is already linked or the renewal identity differs. `400 invalid_callback` means the state or redirect is invalid. A denial returns `400 oauth_denied`. An unsuccessful exchange can return `502 oauth_exchange_failed`. Start another login after a terminal error. `503 account_capacity_exhausted` requires more capacity for new users. `503 account_service_unavailable` requires restoration of the existing service. User responses contain no proxy configuration, OAuth tokens, PKCE verifier or credential file.
 
 For deployment, migration and CPA egress limitations, see the [management guide](../management/api.md#private-credentials-and-fixed-proxies).

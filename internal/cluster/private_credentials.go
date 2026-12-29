@@ -97,8 +97,7 @@ func (r *Repository) UserCredentials(ctx context.Context, userID uint, id string
 			accountID = ""
 		}
 		items = append(items, UserCredential{Auth: a, Key: key, Quota: quota, AccountID: accountID,
-			ServiceAvailable: p != nil && p.ProxyURL == a.ProxyURL && key.ID != 0 && !a.Disabled && a.Status != coreauth.StatusDisabled &&
-				!coreauth.RefreshBlocksDispatch(a) && !a.Unavailable && !a.Quota.Exceeded})
+			ServiceAvailable: p != nil && p.ProxyURL == a.ProxyURL && key.ID != 0 && a.CredentialAvailable(now)})
 	}
 	return items, nil
 }

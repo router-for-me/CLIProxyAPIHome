@@ -203,6 +203,33 @@ func privateTestRoots(t *testing.T) *x509.CertPool {
 	return roots
 }
 
+func TestCollectCredentialQuotaLookupErrors(t *testing.T) {
+	h, router, db := newUserEmailTestHandler(t, nil)
+	name := "owner"
+	owner, errCreate := h.repo.CreateUser(t.Context(), cluster.UserUpdate{Username: &name})
+	if errCreate != nil {
+		t.Fatal(errCreate)
+	}
+	bearer := createUserTestBearerToken(t, h, owner.ID, owner.SessionVersion)
+	records := []cluster.AuthRecord{
+		{UUID: "public", ID: "public", Index: "public", AuthJSON: cluster.JSONB(`{"id":"public"}`)},
+		{UUID: "broken", ID: "broken", Index: "broken", UserID: &owner.ID, AuthJSON: cluster.JSONB(`{"id":"broken","disabled":[]}`)},
+	}
+	if errInsert := db.Create(&records).Error; errInsert != nil {
+		t.Fatal(errInsert)
+	}
+	for _, id := range []string{"missing", "public"} {
+		result := privateEndpoint(t, router, "POST", "credentials/"+id+"/quota", nil, bearer, http.StatusNotFound)
+		if result["error"] != "not_found" {
+			t.Fatalf("%s: unexpected error code %v", id, result["error"])
+		}
+	}
+	result := privateEndpoint(t, router, "POST", "credentials/broken/quota", nil, bearer, http.StatusInternalServerError)
+	if result["error"] != "credential_operation_failed" || result["message"] != "internal server error" {
+		t.Fatal("credential decoding failure did not return a sanitized internal error")
+	}
+}
+
 // This test is serial because it installs trust for httptest's certificate.
 // Each login uses its own actual SOCKS5 dialer and the production SDK endpoint.
 func TestUserCredentialCodexViaSOCKS(t *testing.T) {

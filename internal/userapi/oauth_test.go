@@ -186,6 +186,45 @@ func TestUserOAuthProvidersViaSOCKS(t *testing.T) {
 			}
 		}
 	}
+	// Acquiring every slot also waits for any preceding poller to exit.
+	fillSlots := func(t *testing.T) {
+		t.Helper()
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for range cap(deviceLoginSlots) {
+			select {
+			case deviceLoginSlots <- struct{}{}:
+				t.Cleanup(func() { <-deviceLoginSlots })
+			case <-deadline.C:
+				t.Fatal("device login slot not released")
+			}
+		}
+	}
+	t.Run("saturated", func(t *testing.T) {
+		fillSlots(t)
+		result := privateEndpoint(t, peer, "POST", "oauth/start", gin.H{"provider": "kimi"}, bearer, 503)
+		if result["error"] != "device_login_capacity_exhausted" {
+			t.Fatalf("unexpected error: %v", result["error"])
+		}
+		if counts, errCount := h.repo.ProxyOccupancy(ctx); errCount != nil || len(counts) != 0 {
+			t.Fatalf("rejected login held a reservation: %v", errCount)
+		}
+		var active int64
+		if errCount := db.Model(&cluster.OAuthSessionRecord{}).Where("user_id = ? AND status IN ?", owner.ID, []string{"starting", "pending", "exchanging"}).Count(&active).Error; errCount != nil || active != 0 {
+			t.Fatalf("active sessions after rejection: %d, %v", active, errCount)
+		}
+		var states []string
+		for range 4 {
+			login := privateEndpoint(t, router, "POST", "oauth/start", gin.H{"provider": "codex"}, bearer, 200)
+			states = append(states, login["state"].(string))
+		}
+		if excess := privateEndpoint(t, peer, "POST", "oauth/start", gin.H{"provider": "codex"}, bearer, 429); excess["error"] != "oauth_session_limit" {
+			t.Fatalf("unexpected error: %v", excess["error"])
+		}
+		for _, state := range states {
+			privateEndpoint(t, peer, "DELETE", "oauth/session?state="+state, nil, bearer, 200)
+		}
+	})
 	cancelled := privateEndpoint(t, router, "POST", "oauth/start", gin.H{"provider": "kimi"}, bearer, 200)
 	cancelPath := "?state=" + cancelled["state"].(string)
 	privateEndpoint(t, peer, "DELETE", "oauth/session"+cancelPath, nil, bearer, 200)
@@ -197,6 +236,7 @@ func TestUserOAuthProvidersViaSOCKS(t *testing.T) {
 	if result := poll(t, denied["state"].(string)); result["status"] != "error" || result["credential_id"] != "" {
 		t.Fatal("denied device flow created a credential")
 	}
+	t.Run("slots_after_cancel_and_denial", fillSlots)
 	up.denyCopilot.Store(false)
 	if counts, errCount := h.repo.ProxyOccupancy(ctx); errCount != nil || len(counts) != 0 {
 		t.Fatalf("cancelled or failed device login held a proxy slot: %v", errCount)
@@ -249,6 +289,7 @@ func TestUserOAuthProvidersViaSOCKS(t *testing.T) {
 				}
 				privateEndpoint(t, peer, "POST", "oauth/callback", gin.H{"state": state, "code": "wrong-flow"}, bearer, 400)
 				result = poll(t, state)
+				fillSlots(t)
 			}
 			if result["status"] != "complete" || result["provider"] != tc.provider {
 				t.Fatalf("unexpected login result: %v", result["status"])

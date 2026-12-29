@@ -31,6 +31,8 @@ func credentialError(c *gin.Context, err error) {
 		respondError(c, http.StatusNotFound, "not_found", nil)
 	case errors.Is(err, cluster.ErrAccountConflict):
 		respondError(c, http.StatusConflict, "account_conflict", nil)
+	case errors.Is(err, cluster.ErrUserOAuthLimit):
+		respondError(c, http.StatusTooManyRequests, "oauth_session_limit", nil)
 	case errors.Is(err, cluster.ErrOAuthSessionNotPending):
 		respondError(c, http.StatusConflict, "oauth_session_inactive", nil)
 	case errors.Is(err, cluster.ErrProxyCapacity):
@@ -93,7 +95,11 @@ func (h *Handler) collectCredentialQuota(c *gin.Context) {
 	ctx, cancel := requestContext(c)
 	defer cancel()
 	a, _, errGet := h.repo.GetAuth(ctx, c.Param("id"))
-	if errGet != nil || a == nil || a.OwnerUserID == nil || *a.OwnerUserID != c.GetUint(credentialOwner) {
+	if errGet != nil {
+		credentialError(c, errGet)
+		return
+	}
+	if a == nil || a.OwnerUserID == nil || *a.OwnerUserID != c.GetUint(credentialOwner) {
 		credentialError(c, gorm.ErrRecordNotFound)
 		return
 	}

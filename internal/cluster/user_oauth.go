@@ -13,7 +13,10 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+const maxActiveUserLogins = 4
+
 var (
+	ErrUserOAuthLimit    = errors.New("too many active OAuth sessions for user")
 	ErrAccountConflict   = errors.New("account already linked or does not match this credential")
 	ErrPrivateCredential = errors.New("private credential association cannot be changed")
 )
@@ -38,6 +41,16 @@ func (r *Repository) BeginUserOAuth(ctx context.Context, userID uint, provider, 
 				return gorm.ErrRecordNotFound
 			}
 			provider = target.Provider
+		}
+		// proxyTransaction serializes this count with session creation across nodes.
+		var active int64
+		if errCount := tx.Model(&OAuthSessionRecord{}).
+			Where("user_id = ? AND status IN ? AND expires_at > ?", userID, activeUserLogins, now).
+			Count(&active).Error; errCount != nil {
+			return errCount
+		}
+		if active >= maxActiveUserLogins {
+			return ErrUserOAuthLimit
 		}
 		created, errCreate := NewOAuthSessionRecord(provider, state, nil, now)
 		if errCreate != nil {

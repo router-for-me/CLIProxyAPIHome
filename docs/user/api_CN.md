@@ -742,6 +742,8 @@ Authorization: Bearer user.jwt.token
 
 专属 Key 与 `/api-keys` 中可编辑的普通 Key 分开管理。专属 Key 只能调度对应的单个凭证，权限与渠道组、模型组取交集，交集为空时拒绝访问。禁用、冷却、额度耗尽或服务不可用时不会切换账号。普通 Key 只能访问公共池。模型列表使用相同的访问范围。`/billing/overview` 和 `/billing/charges` 只返回登录用户的使用与消费数据。
 
+每位用户最多可同时进行 4 个未过期的 OAuth 会话（含重新授权），超限返回 `429 oauth_session_limit`。每个 Home 进程最多同时处理 64 个设备登录，满载时返回 `503 device_login_capacity_exhausted`，不影响浏览器登录。
+
 `400 unsupported_provider` 表示供应商不受支持或尚未配置，`502 oauth_start_failed` 表示无法发起授权。`409 account_conflict` 表示账号已绑定或重新授权身份不符。`400 invalid_callback` 表示回调地址或状态值有误。拒绝授权返回 `400 oauth_denied`。换取令牌失败可能返回 `502 oauth_exchange_failed`，会话终止后需重新发起授权。`503 account_capacity_exhausted` 表示新用户可用容量不足。`503 account_service_unavailable` 表示原服务暂不可用。用户响应不包含代理配置、上游令牌、PKCE 验证值或原始凭证文件。
 
 部署、升级和 CPA 网络出口限制见[管理端文档](../management/api_CN.md#私有凭证与固定代理)。

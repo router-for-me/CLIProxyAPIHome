@@ -22,6 +22,9 @@ import (
 
 var userOAuthProviders = []string{"codex", "claude", "antigravity", "xai", "devin", "google-ultra", "kimi", "kimi-ai", "meta", "copilot"}
 
+// Shared by all handlers in this process, including device grants still starting.
+var deviceLoginSlots = make(chan struct{}, 64)
+
 var errInvalidCallback = errors.New("invalid OAuth callback")
 
 // Each login uses its own configuration, including its assigned proxy.
@@ -119,6 +122,18 @@ func (h *Handler) startOAuth(c *gin.Context) {
 		data["redirect_uri"] = link.Query().Get("redirect_uri")
 		response["url"], response["flow"] = login.URL, "browser"
 	} else {
+		select {
+		case deviceLoginSlots <- struct{}{}:
+			// A prepared device session transfers its slot to the poller.
+			defer func() {
+				if !prepared {
+					<-deviceLoginSlots
+				}
+			}()
+		default:
+			respondError(c, http.StatusServiceUnavailable, "device_login_capacity_exhausted", nil)
+			return
+		}
 		var errClient error
 		client, errClient = userOAuthClient(raw)
 		if errClient != nil {
@@ -157,6 +172,7 @@ func (h *Handler) startOAuth(c *gin.Context) {
 // The start request ends before the user grants access. A cancellation
 // on any Home node must also stop this node's SDK poller.
 func (h *Handler) pollDeviceLogin(owner uint, s *cluster.OAuthSessionRecord, raw string, device *auth.DeviceLogin, client *http.Client) {
+	defer func() { <-deviceLoginSlots }()
 	defer client.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(context.Background(), s.ExpiresAt.Sub(s.CreatedAt))
 	defer cancel()
