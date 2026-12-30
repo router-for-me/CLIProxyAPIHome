@@ -2268,7 +2268,13 @@ Supported actions are `stop`, `stop-and-cooldown`, `continue`, and `continue-and
 
 Lists OAuth/file-backed credentials.
 
-Input: none.
+The list includes public and private credentials by default. Combine `ownership` (`public` or `private`), `user_id`, `proxy_id`, `provider` (case-insensitive), and `status` to narrow the results. Entries are sorted by `name` in ascending order. Entries with the same name keep their database row ID order.
+
+Download, status changes, field updates, deletion, and refresh apply the same query filters before selecting a credential.
+
+- Prefer the returned `id` for a single action. An explicit ID outside the filtered list returns `404` without falling back to a filename. If a name matches multiple entries, the request returns `409 ambiguous_credential_name`. Retry with the ID.
+- Where supported, query `index` is the zero-based position in the current filtered list. Use the same filters as the list request. A private target without `ownership=private` returns `400 private_ownership_required`. Use an ID if the list may have changed.
+- Invalid ownership, repeated query parameters, conflicting values for aliases of the same selector, invalid indexes, and combining an index with another selector return `400`.
 
 Example response:
 
@@ -2443,7 +2449,7 @@ Optional model fields are omitted rather than serialized as `null`; `quota` is i
 
 ### GET `/credentials/download`
 
-Downloads one credential JSON.
+Downloads one credential JSON using the filters and ordering of `GET /credentials`.
 
 Query parameters:
 
@@ -2455,7 +2461,7 @@ Query parameters:
 | `id` | string | conditionally | DB auth ID. |
 | `uuid` | string | conditionally | Alias of `id`. |
 | `auth_index` | string | conditionally | Auth ID or runtime index. |
-| `index` | integer | conditionally | Zero-based OAuth auth index. |
+| `index` | integer | conditionally | Zero-based position in the filtered list. |
 
 Response: `application/json; charset=utf-8` attachment.
 
@@ -2493,7 +2499,7 @@ Raw JSON response:
 
 ### DELETE `/credentials`
 
-Deletes credential records or files.
+Deletes OAuth/file-backed credentials. The same filters as `GET /credentials` apply. For a single deletion, prefer the `id` returned by the list. If both ID and filename are supplied, only the ID is used.
 
 Query parameters:
 
@@ -2505,8 +2511,12 @@ Query parameters:
 | `id` | string | DB auth ID. |
 | `uuid` | string | Alias of `id`. |
 | `auth_index` | string | Auth ID or runtime index. |
-| `index` | integer | Zero-based OAuth auth index. |
-| `all` | `true`, `1`, or `*` | Delete all OAuth/file-backed credentials. |
+| `index` | integer | Zero-based position in the current list with the same filters and ordering. A private target requires `ownership=private`. |
+| `all` | `true`, `1`, or `*` | Delete all matching public credentials by default. Set `ownership=private` explicitly to delete matching private credentials instead. |
+
+For example, `DELETE /v8/management/credentials?all=true&ownership=private&user_id=7` deletes only user 7's private credentials and revokes their dedicated keys.
+
+Combining `all` with a single target returns `400`. A name that still matches multiple credentials returns `409 ambiguous_credential_name`. If no credential matches, a single deletion returns `404` and a bulk deletion returns `200` with `deleted: 0`.
 
 Example responses:
 
@@ -2538,7 +2548,7 @@ Example request:
 | `name` | string | yes | Filename, DB auth ID, runtime auth index, or display name. |
 | `disabled` | boolean | yes | `true` disables the auth; `false` enables it. |
 
-This route currently reads the selector from `name`; it does not read separate body `id`, `uuid`, `auth_index`, or `index` fields for this endpoint.
+The body must contain `name`. Pass the credential ID in `name` to distinguish duplicate filenames. Separate body `id`, `uuid`, `auth_index`, and `index` fields are ignored. The query accepts the filters from `GET /credentials`.
 
 Example response:
 
@@ -2575,7 +2585,9 @@ Selector fields:
 | --- | --- | --- |
 | `name`, `file`, `filename` | string | Filename or display name. |
 | `id`, `uuid`, `auth_index` | string | DB auth ID selector. |
-| query `index` | integer | Zero-based OAuth auth index selector. |
+| query `index` | integer | Zero-based position in the filtered list. The legacy JSON body field `index` identifies a credential by ID. |
+
+The query accepts the filters from `GET /credentials`. This includes requests that only change concurrency limits. Specify a single target across the query and body.
 
 Editable fields:
 
@@ -2612,12 +2624,18 @@ Manually refreshes OAuth/file-backed credentials through Home's refresh coordina
 | JSON field / query | Type | Meaning |
 | --- | --- | --- |
 | `name` | string | Credential filename/name or identifier used by the OAuth credential lookup. |
-| `auth_index` | string | Alternative credential identifier. |
-| `all` | boolean | Refresh all enabled OAuth/file credentials; query form is `all=true`. |
+| `auth_index`, `id`, `uuid` | string | Credential ID. |
+| query `index` | integer | Zero-based position in the filtered list. |
+| `all` | boolean | Refresh matching enabled OAuth/file credentials. The query form is `all=true`. |
+| `ownership`, `user_id`, `proxy_id`, `provider`, `status` | Same as the list | Apply filters to both single and bulk refreshes. Conflicting filters in the body and query return `400`. |
 
-A JSON body is optional when selectors are supplied in the query. Body `name` and `auth_index` take precedence over query values; `all=true` in either place selects all. Without `all`, a name or auth index is required. File-backed credentials classified as `apikey` (including `api_key` / `api-key` aliases, except Codex credentials with `use_siwc: true`) are skipped during `all=true` bulk refresh and rejected without performing an upstream OAuth token exchange on single-credential refresh. Copilot officially supports only standard OAuth device-flow token exchange.
+A JSON body is optional when selectors are supplied in the query. Body selectors take precedence over query values of the same name. Without `all`, supply a single target.
 
-Single-credential success returns `{"ok":true,"auth":{...}}`, where `auth` has the `/credentials` entry shape. Batch success returns:
+For compatibility, `all=true` in either place takes precedence over `name` and `auth_index`. Combining `all=true` with `id`, `uuid`, or query `index` returns `400`. With no filters, bulk refresh covers both public and private credentials. Use `POST /v8/management/credentials/refresh?all=true&ownership=public` for the public pool only.
+
+File-backed credentials classified as `apikey` (including `api_key` / `api-key` aliases, except Codex credentials with `use_siwc: true`) are skipped during `all=true` bulk refresh and rejected without performing an upstream OAuth token exchange on single-credential refresh. Copilot officially supports only standard OAuth device-flow token exchange.
+
+Single-credential success returns `{"ok":true,"auth":{...}}`, where `auth` has the `/credentials` entry shape. Private entries include ownership and proxy binding fields and omit `proxy_url`. A successful batch returns a result per attempted refresh.
 
 ```json
 {

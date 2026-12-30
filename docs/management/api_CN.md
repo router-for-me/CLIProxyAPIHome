@@ -2259,7 +2259,13 @@ Gemini/Interactions 接受 API key 或非空分组 base URL。Vertex 将 `api-ke
 
 列出 OAuth/file-backed credentials。
 
-输入：无。
+默认同时列出公共和私有凭证。可组合使用 `ownership`（`public` 或 `private`）、`user_id`、`proxy_id`、`provider`（不区分大小写）和 `status` 筛选。结果按 `name` 升序排列，同名项保持数据库行 ID 的顺序。
+
+下载、启停、字段更新、删除和刷新均先应用相同的查询筛选条件，再定位凭证。
+
+- 单条操作建议使用列表返回的 `id`。显式指定的 ID 不在筛选范围内时返回 `404`，不会再按文件名查找。筛选后名称仍匹配多条记录时返回 `409 ambiguous_credential_name`，请改用 ID。
+- 支持查询参数 `index` 的接口按当前筛选结果从 0 开始计数，请携带与列表相同的筛选条件。按序号命中私有凭证但未指定 `ownership=private` 时返回 `400 private_ownership_required`。列表可能发生变化时请使用 ID。
+- 归属无效、重复传入同一查询参数、同一定位字段的别名取值冲突、序号格式错误或为负数、将序号与其他定位参数混用时返回 `400`。
 
 输出示例：
 
@@ -2433,7 +2439,7 @@ Query 参数：
 
 ### GET `/credentials/download`
 
-下载一个 credential JSON。
+按 `GET /credentials` 的筛选条件和排序下载单条凭证的 JSON 文件。
 
 Query 参数：
 
@@ -2445,7 +2451,7 @@ Query 参数：
 | `id` | string | 条件必填 | DB auth ID。 |
 | `uuid` | string | 条件必填 | `id` 的 alias。 |
 | `auth_index` | string | 条件必填 | Auth ID 或 runtime index。 |
-| `index` | integer | 条件必填 | OAuth auth 的从 0 开始下标。 |
+| `index` | integer | 条件必填 | 目标在筛选后列表中的序号，从 0 开始。 |
 
 输出：`application/json; charset=utf-8` 附件。
 
@@ -2483,7 +2489,7 @@ Raw JSON 输出：
 
 ### DELETE `/credentials`
 
-删除 credential records 或文件。
+删除 OAuth 或文件凭证。支持与 `GET /credentials` 相同的筛选条件。单条删除建议使用列表返回的 `id`。同时提供 ID 和文件名时，只按 ID 查找。
 
 Query 参数：
 
@@ -2495,8 +2501,12 @@ Query 参数：
 | `id` | string | DB auth ID。 |
 | `uuid` | string | `id` 的 alias。 |
 | `auth_index` | string | Auth ID 或 runtime index。 |
-| `index` | integer | OAuth auth 的从 0 开始下标。 |
-| `all` | `true`、`1` 或 `*` | 删除全部 OAuth/file-backed credentials。 |
+| `index` | integer | 使用相同筛选条件和排序时，目标在当前列表中的序号，从 0 开始。按序号删除私有凭证须指定 `ownership=private`。 |
+| `all` | `true`、`1` 或 `*` | 默认只删除匹配的公共凭证。显式指定 `ownership=private` 时只删除匹配的私有凭证。 |
+
+例如，`DELETE /v8/management/credentials?all=true&ownership=private&user_id=7` 只删除用户 7 的私有凭证，并撤销这些凭证绑定的专属 Key。
+
+将 `all` 与单条定位参数混用时返回 `400`。名称匹配多条凭证时返回 `409 ambiguous_credential_name`。没有匹配项时，单条删除返回 `404`，批量删除返回 `200` 且 `deleted` 为 0。
 
 输出示例：
 
@@ -2528,7 +2538,7 @@ Query 参数：
 | `name` | string | 是 | Filename、DB auth ID、runtime auth index 或 display name。 |
 | `disabled` | boolean | 是 | `true` 禁用，`false` 启用。 |
 
-该接口当前只从 `name` 读取 selector；不会读取 body 中独立的 `id`、`uuid`、`auth_index` 或 `index` 字段。
+请求体必须包含 `name`。文件名重复时，将凭证 ID 传入 `name`。请求体中独立的 `id`、`uuid`、`auth_index` 和 `index` 字段会被忽略。查询参数支持 `GET /credentials` 的筛选条件。
 
 输出示例：
 
@@ -2565,7 +2575,9 @@ Selector 字段：
 | --- | --- | --- |
 | `name`, `file`, `filename` | string | Filename 或 display name。 |
 | `id`, `uuid`, `auth_index` | string | DB auth ID selector。 |
-| query `index` | integer | OAuth auth 从 0 开始下标 selector。 |
+| query `index` | integer | 目标在筛选后列表中的序号，从 0 开始。为兼容旧客户端，JSON 请求体中的 `index` 仍表示凭证 ID。 |
+
+查询参数支持 `GET /credentials` 的筛选条件，仅修改并发上限时也会生效。查询参数和请求体应指向同一条凭证。
 
 可编辑字段：
 
@@ -2602,12 +2614,18 @@ Selector 字段：
 | JSON 字段 / 查询参数 | 类型 | 含义 |
 | --- | --- | --- |
 | `name` | string | OAuth 凭证查找使用的文件名、名称或标识。 |
-| `auth_index` | string | 可替代 name 的凭证标识。 |
-| `all` | boolean | 刷新全部已启用的 OAuth/文件凭证；查询参数形式为 `all=true`。 |
+| `auth_index`、`id`、`uuid` | string | 凭证 ID。 |
+| query `index` | integer | 目标在筛选后列表中的序号，从 0 开始。 |
+| `all` | boolean | 刷新筛选范围内已启用的 OAuth 或文件凭证。查询参数形式为 `all=true`。 |
+| `ownership`、`user_id`、`proxy_id`、`provider`、`status` | 同列表 | 单条和批量刷新都支持这些筛选条件。请求体与查询参数的筛选条件冲突时返回 `400`。 |
 
-通过查询参数提供选择器时可以省略 JSON 请求体。请求体中的 `name` 和 `auth_index` 优先于查询参数；任一位置的 `all=true` 都表示全部。未指定 all 时必须提供 name 或 auth index。显式分类为 `apikey`（含 `api_key` / `api-key` 别名，启用 `use_siwc: true` 的 Codex 凭证除外）的文件凭证在 `all=true` 批量刷新时会被跳过，在单凭证刷新时会直接拒绝且不触发上游 OAuth 换票；Copilot 仅官方支持标准 OAuth 设备流换票。
+通过查询参数指定目标时可以省略 JSON 请求体。请求体中的定位参数优先于同名查询参数。未指定 `all` 时须指定单条凭证。
 
-单凭证成功返回 `{"ok":true,"auth":{...}}`，`auth` 使用 `/credentials` 的条目结构。批量成功返回：
+为兼容旧客户端，任一位置的 `all=true` 都优先于 `name` 和 `auth_index`。将 `all=true` 与 `id`、`uuid` 或查询参数 `index` 混用时返回 `400`。未传筛选条件时，批量刷新同时覆盖公共和私有凭证。只刷新公共池可使用 `POST /v8/management/credentials/refresh?all=true&ownership=public`。
+
+显式分类为 `apikey`（含 `api_key` / `api-key` 别名，启用 `use_siwc: true` 的 Codex 凭证除外）的文件凭证在 `all=true` 批量刷新时会被跳过，在单凭证刷新时会直接拒绝且不触发上游 OAuth 换票。Copilot 仅官方支持标准 OAuth 设备流换票。
+
+单凭证成功返回 `{"ok":true,"auth":{...}}`，`auth` 使用 `/credentials` 的条目结构。私有凭证包含归属和代理绑定字段，省略 `proxy_url`。批量刷新成功时，响应逐条列出实际尝试刷新的结果。
 
 ```json
 {

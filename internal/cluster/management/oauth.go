@@ -7,7 +7,9 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +27,48 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 	h.listAuthFiles(c, nil, false)
 }
 
+// matchingOAuthFiles filters the repository result in place. Only lists and
+// positional lookups need the display order.
+func matchingOAuthFiles(auths []*coreauth.Auth, query url.Values, users map[uint]cluster.UserProxyInfo, orderByName bool) []*coreauth.Auth {
+	ownership, userID, proxyID := query.Get("ownership"), query.Get("user_id"), query.Get("proxy_id")
+	provider, status := query.Get("provider"), query.Get("status")
+	files := auths[:0]
+	for _, auth := range auths {
+		if !isOAuthAuth(auth) {
+			continue
+		}
+		if provider != "" && !strings.EqualFold(provider, auth.Provider) {
+			continue
+		}
+		if status != "" && status != string(auth.Status) {
+			continue
+		}
+		if auth.OwnerUserID == nil {
+			if (ownership != "" && ownership != "public") || userID != "" || proxyID != "" {
+				continue
+			}
+		} else {
+			if ownership != "" && ownership != "private" {
+				continue
+			}
+			if userID != "" && userID != strconv.FormatUint(uint64(*auth.OwnerUserID), 10) {
+				continue
+			}
+			if proxyID != "" && proxyID != users[*auth.OwnerUserID].ProxyID {
+				continue
+			}
+		}
+		files = append(files, auth)
+	}
+	if orderByName {
+		// Keep the database row order from ListAuths for identical filenames.
+		sort.SliceStable(files, func(i, j int) bool {
+			return authFileDisplayName(files[i]) < authFileDisplayName(files[j])
+		})
+	}
+	return files
+}
+
 func (h *Handler) listAuthFiles(c *gin.Context, quotaPluginIDs map[string]string, includeOwnership bool) {
 	ctx, cancel := h.requestContext(c)
 	defer cancel()
@@ -33,17 +77,36 @@ func (h *Handler) listAuthFiles(c *gin.Context, quotaPluginIDs map[string]string
 		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuths)
 		return
 	}
+	var query url.Values
+	if includeOwnership {
+		query = c.Request.URL.Query()
+	}
+	files, observedAt, errEntries := h.authFileEntries(ctx, auths, query, quotaPluginIDs, includeOwnership)
+	if errEntries != nil {
+		respondError(c, http.StatusInternalServerError, "credential_owner_load_failed", nil)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"in_flight_observed_at": observedAt, "files": files})
+}
+
+// authFileEntries keeps single refresh responses consistent with the management list.
+func (h *Handler) authFileEntries(ctx context.Context, auths []*coreauth.Auth, query url.Values, quotaPluginIDs map[string]string, includeOwnership bool) ([]gin.H, any, error) {
 	var users map[uint]cluster.UserProxyInfo
 	var keys map[string]uint
-	if includeOwnership {
+	if includeOwnership && slices.ContainsFunc(auths, func(a *coreauth.Auth) bool {
+		return a != nil && a.OwnerUserID != nil
+	}) {
+		var owner uint
+		if len(auths) == 1 {
+			owner = *auths[0].OwnerUserID
+		}
 		var errRead error
-		users, errRead = h.repo.UserProxyInfo(ctx, 0, "")
+		users, errRead = h.repo.UserProxyInfo(ctx, owner, query.Get("proxy_id"))
 		if errRead == nil {
 			keys, errRead = h.repo.DedicatedKeyIDs(ctx)
 		}
 		if errRead != nil {
-			respondError(c, http.StatusInternalServerError, "credential_owner_load_failed", nil)
-			return
+			return nil, nil, errRead
 		}
 	}
 	observation, errObservation := h.repo.ReadInFlightObservation(ctx, h.inFlightStaleAfter())
@@ -62,40 +125,21 @@ func (h *Handler) listAuthFiles(c *gin.Context, quotaPluginIDs map[string]string
 		state := states[index]
 		statesByCredential[state.CredentialID] = state
 	}
+	auths = matchingOAuthFiles(auths, query, users, true)
 	files := make([]gin.H, 0, len(auths))
 	for _, auth := range auths {
-		if !isOAuthAuth(auth) {
-			continue
-		}
 		entry := authFileEntry(auth)
 		if includeOwnership {
-			ownership := "public"
-			var info cluster.UserProxyInfo
+			entry["ownership"] = "public"
 			if auth.OwnerUserID != nil {
-				ownership = "private"
-				info = users[*auth.OwnerUserID]
+				entry["ownership"] = "private"
+				info := users[*auth.OwnerUserID]
 				entry["user_id"] = *auth.OwnerUserID
 				entry["username"] = info.Username
 				entry["proxy_id"] = info.ProxyID
 				entry["proxy_name"] = info.ProxyName
 				entry["api_key_id"] = keys[auth.ID]
 				delete(entry, "proxy_url")
-			}
-			entry["ownership"] = ownership
-			if filter := c.Query("ownership"); filter != "" && filter != ownership {
-				continue
-			}
-			if filter := c.Query("user_id"); filter != "" && (auth.OwnerUserID == nil || filter != strconv.FormatUint(uint64(*auth.OwnerUserID), 10)) {
-				continue
-			}
-			if filter := c.Query("proxy_id"); filter != "" && filter != info.ProxyID {
-				continue
-			}
-			if filter := c.Query("provider"); filter != "" && !strings.EqualFold(filter, auth.Provider) {
-				continue
-			}
-			if filter := c.Query("status"); filter != "" && filter != string(auth.Status) {
-				continue
 			}
 		}
 		if pluginID := quotaPluginIDs[strings.ToLower(strings.TrimSpace(auth.Provider))]; pluginID != "" && auth.OwnerUserID == nil {
@@ -114,29 +158,26 @@ func (h *Handler) listAuthFiles(c *gin.Context, quotaPluginIDs map[string]string
 		}
 		files = append(files, entry)
 	}
-	sort.Slice(files, func(i, j int) bool {
-		return fmt.Sprint(files[i]["name"]) < fmt.Sprint(files[j]["name"])
-	})
 	var observedAt any
 	if observationRead != nil {
 		observedAt = inFlightObservedAt(*observationRead)
 	}
-	c.JSON(http.StatusOK, gin.H{"in_flight_observed_at": observedAt, "files": files})
+	return files, observedAt, nil
 }
 
 // DownloadAuthFile downloads an auth file.
 func (h *Handler) DownloadAuthFile(c *gin.Context) {
 	ctx, cancel := h.requestContext(c)
 	defer cancel()
-	auth, errAuth := h.findOAuthAuth(ctx, authIdentifierFromRequest(c))
-	if errAuth != nil {
-		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuth)
+	query := oauthFileQuery(c)
+	if query == nil {
 		return
 	}
-	if auth == nil {
-		respondError(c, http.StatusNotFound, "not_found", nil)
+	auths, ok := h.selectOAuthFiles(c, ctx, query, false)
+	if !ok {
 		return
 	}
+	auth := auths[0]
 	data, errMarshal := json.MarshalIndent(auth.Metadata, "", "  ")
 	if errMarshal != nil {
 		respondError(c, http.StatusInternalServerError, "marshal_failed", errMarshal)
@@ -186,47 +227,35 @@ func (h *Handler) UploadAuthFile(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "name": name})
 }
 
-// DeleteAuthFile deletes an auth file.
+// DeleteAuthFile limits legacy bulk requests to public credentials.
 func (h *Handler) DeleteAuthFile(c *gin.Context) {
-	// Validate request inputs before mutating persisted state.
+	query := oauthFileQuery(c)
+	if query == nil {
+		return
+	}
+	rawAll := strings.TrimSpace(query.Get("all"))
+	all := rawAll == "1" || strings.EqualFold(rawAll, "true") || rawAll == "*"
+	if all && query.Get("ownership") == "" {
+		query.Set("ownership", "public")
+	}
 	ctx, cancel := h.requestContext(c)
 	defer cancel()
-	auths, errAuths := h.repo.ListAuths(ctx)
-	if errAuths != nil {
-		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuths)
+	auths, ok := h.selectOAuthFiles(c, ctx, query, all)
+	if !ok {
 		return
 	}
-	if all := strings.TrimSpace(c.Query("all")); all == "1" || strings.EqualFold(all, "true") || all == "*" {
-		deleted := 0
-		for _, auth := range auths {
-			if !isOAuthAuth(auth) {
-				continue
-			}
-			if errDelete := h.repo.SoftDeleteAuth(ctx, auth.ID); errDelete != nil {
-				respondError(c, http.StatusInternalServerError, "write_failed", errDelete)
-				return
-			}
-			deleted++
-		}
-		if errRefresh := h.refreshAuths(ctx); errRefresh != nil {
-			respondError(c, http.StatusInternalServerError, "reload_failed", errRefresh)
+	for _, auth := range auths {
+		if errDelete := h.repo.SoftDeleteAuth(ctx, auth.ID); errDelete != nil {
+			respondError(c, http.StatusInternalServerError, "write_failed", errDelete)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"status": "ok", "deleted": deleted})
-		return
-	}
-
-	auth := findOAuthAuthInList(auths, authIdentifierFromRequest(c))
-	if auth == nil {
-		respondError(c, http.StatusNotFound, "not_found", nil)
-		return
-	}
-	if errDelete := h.deleteOAuthAuth(ctx, auth); errDelete != nil {
-		respondError(c, http.StatusInternalServerError, "write_failed", errDelete)
-		return
 	}
 	if errRefresh := h.refreshAuths(ctx); errRefresh != nil {
 		respondError(c, http.StatusInternalServerError, "reload_failed", errRefresh)
+		return
+	}
+	if all {
+		c.JSON(http.StatusOK, gin.H{"status": "ok", "deleted": len(auths)})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
@@ -256,15 +285,21 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 
 	ctx, cancel := h.requestContext(c)
 	defer cancel()
-	auth, errAuth := h.findOAuthAuth(ctx, authIdentifier{ID: name, Name: name})
-	if errAuth != nil {
-		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuth)
+	query := oauthFileQuery(c)
+	if query == nil {
 		return
 	}
-	if auth == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "auth file not found"})
+	// Status changes have always used the body name, which may itself be an ID.
+	if id, valid := credentialSelectorValue(query, "id", "uuid", "auth_index"); !valid || (id != "" && id != name) {
+		respondError(c, http.StatusBadRequest, "invalid_credential_selector", nil)
 		return
 	}
+	query.Add("name", name)
+	auths, ok := h.selectOAuthFiles(c, ctx, query, false)
+	if !ok {
+		return
+	}
+	auth := auths[0]
 	disabled := *req.Disabled
 	applyAuthDisabledStatus(auth, disabled)
 	if _, errUpsert := h.repo.UpsertAuth(ctx, auth, "update"); errUpsert != nil {
@@ -293,17 +328,35 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		respondError(c, http.StatusBadRequest, "invalid body", errConcurrencyPatch)
 		return
 	}
+	query := oauthFileQuery(c)
+	if query == nil {
+		return
+	}
+	// The legacy JSON index is a credential ID. Only the query index is positional.
+	for _, key := range []string{"id", "uuid", "auth_index", "index", "name", "file", "filename"} {
+		raw, exists := body[key]
+		if !exists {
+			continue
+		}
+		var value any
+		selectorDecoder := json.NewDecoder(bytes.NewReader(raw))
+		selectorDecoder.UseNumber()
+		if errValue := selectorDecoder.Decode(&value); errValue != nil {
+			respondError(c, http.StatusBadRequest, "invalid_credential_selector", nil)
+			return
+		}
+		if key == "index" {
+			key = "id"
+		}
+		query.Add(key, stringFromAny(value))
+	}
 	ctx, cancel := h.requestContext(c)
 	defer cancel()
-	auth, errAuth := h.findOAuthAuth(ctx, authIdentifierFromBodyAndRequest(c, body))
-	if errAuth != nil {
-		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuth)
+	auths, ok := h.selectOAuthFiles(c, ctx, query, false)
+	if !ok {
 		return
 	}
-	if auth == nil {
-		respondError(c, http.StatusNotFound, "not_found", nil)
-		return
-	}
+	auth := auths[0]
 	removeOAuthFieldPatchIdentifierFields(body)
 	removeOAuthFieldPatchConcurrencyFields(body)
 	if auth.OwnerUserID != nil && len(body) > 0 {
@@ -456,109 +509,119 @@ func isOAuthPayloadAuth(auth *coreauth.Auth, fileUUID string) bool {
 	return strings.TrimSpace(auth.ID) == fileUUID
 }
 
-// findOAuthAuth handles a find o auth auth.
-func (h *Handler) findOAuthAuth(ctx context.Context, identifier authIdentifier) (*coreauth.Auth, error) {
-	auths, errAuths := h.repo.ListAuths(ctx)
-	if errAuths != nil {
-		return nil, errAuths
-	}
-	return findOAuthAuthInList(auths, identifier), nil
-}
-
-// deleteOAuthAuth deletes an o auth auth.
-func (h *Handler) deleteOAuthAuth(ctx context.Context, auth *coreauth.Auth) error {
-	if auth == nil {
+// oauthFileQuery rejects malformed filters instead of silently broadening a request.
+func oauthFileQuery(c *gin.Context) url.Values {
+	query, errQuery := url.ParseQuery(c.Request.URL.RawQuery)
+	if errQuery != nil {
+		respondError(c, http.StatusBadRequest, "invalid_credential_filter", nil)
 		return nil
 	}
-	if errDelete := h.repo.SoftDeleteAuth(ctx, auth.ID); errDelete != nil {
-		return errDelete
-	}
-	return nil
-}
-
-type authIdentifier struct {
-	ID    string
-	Name  string
-	Index *int
-}
-
-// authIdentifierFromRequest derives auth identifier from request.
-func authIdentifierFromRequest(c *gin.Context) authIdentifier {
-	identifier := authIdentifier{
-		ID:   firstNonEmptyQuery(c, "id", "uuid", "auth_index"),
-		Name: firstNonEmptyQuery(c, "name", "file", "filename"),
-	}
-	if idxRaw := strings.TrimSpace(c.Query("index")); idxRaw != "" {
-		if idx, errAtoi := strconv.Atoi(idxRaw); errAtoi == nil {
-			identifier.Index = &idx
+	for _, values := range query {
+		if len(values) > 1 {
+			respondError(c, http.StatusBadRequest, "invalid_credential_filter", nil)
+			return nil
 		}
 	}
-	return identifier
+	return query
 }
 
-// authIdentifierFromBodyAndRequest derives auth identifier from body and request.
-func authIdentifierFromBodyAndRequest(c *gin.Context, body map[string]json.RawMessage) authIdentifier {
-	// Decode only Home selectors here. The SDK handles credential values.
-	first := func(keys ...string) string {
-		for _, key := range keys {
-			if raw, ok := body[key]; ok {
-				var value any
-				decoder := json.NewDecoder(bytes.NewReader(raw))
-				decoder.UseNumber()
-				if err := decoder.Decode(&value); err == nil {
-					if id := stringFromAny(value); id != "" {
-						return id
-					}
-				}
+// Aliases and selectors supplied in both the query and body must agree.
+func credentialSelectorValue(query url.Values, keys ...string) (string, bool) {
+	var value string
+	for _, key := range keys {
+		for _, raw := range query[key] {
+			next := strings.TrimSpace(raw)
+			if next == "" {
+				continue
 			}
+			if value != "" && value != next {
+				return "", false
+			}
+			value = next
 		}
-		return ""
 	}
-	identifier := authIdentifierFromRequest(c)
-	if identifier.ID == "" {
-		identifier.ID = first("id", "uuid", "auth_index", "index")
-	}
-	if identifier.Name == "" {
-		identifier.Name = first("name", "file", "filename")
-	}
-	return identifier
+	return value, true
 }
 
-// findOAuthAuthInList handles a find o auth auth in list.
-func findOAuthAuthInList(auths []*coreauth.Auth, identifier authIdentifier) *coreauth.Auth {
-	// Resolve credential context before calling upstream OAuth services.
-	filtered := make([]*coreauth.Auth, 0, len(auths))
-	for _, auth := range auths {
-		if isOAuthAuth(auth) {
-			filtered = append(filtered, auth)
+// selectOAuthFiles applies the list filters before resolving a single target.
+// Only bulk requests may succeed with an empty result.
+func (h *Handler) selectOAuthFiles(c *gin.Context, ctx context.Context, query url.Values, all bool) ([]*coreauth.Auth, bool) {
+	ownership := query.Get("ownership")
+	if ownership != "" && ownership != "public" && ownership != "private" {
+		respondError(c, http.StatusBadRequest, "invalid_credential_filter", nil)
+		return nil, false
+	}
+	id, validID := credentialSelectorValue(query, "id", "uuid", "auth_index")
+	name, validName := credentialSelectorValue(query, "name", "file", "filename")
+	byIndex := query.Has("index")
+	conflictingTarget := (byIndex || all) && (id != "" || name != "")
+	if !validID || !validName || conflictingTarget || (byIndex && all) {
+		respondError(c, http.StatusBadRequest, "invalid_credential_selector", nil)
+		return nil, false
+	}
+	var index int
+	if byIndex {
+		var errIndex error
+		index, errIndex = strconv.Atoi(strings.TrimSpace(query.Get("index")))
+		if errIndex != nil || index < 0 {
+			respondError(c, http.StatusBadRequest, "invalid_credential_selector", nil)
+			return nil, false
 		}
 	}
-	if identifier.Index != nil && *identifier.Index >= 0 && *identifier.Index < len(filtered) {
-		return filtered[*identifier.Index]
+	var ids []string
+	if id != "" {
+		// An explicit ID must never fall back to another credential with the same name.
+		ids = []string{id}
 	}
-	for _, auth := range filtered {
-		if identifier.ID != "" && (auth.ID == identifier.ID || auth.Index == identifier.ID) {
-			return auth
+	auths, errAuths := h.repo.ListAuths(ctx, ids...)
+	if errAuths != nil {
+		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuths)
+		return nil, false
+	}
+	var users map[uint]cluster.UserProxyInfo
+	if proxyID := query.Get("proxy_id"); proxyID != "" {
+		var errUsers error
+		users, errUsers = h.repo.UserProxyInfo(ctx, 0, proxyID)
+		if errUsers != nil {
+			respondError(c, http.StatusInternalServerError, "credential_owner_load_failed", nil)
+			return nil, false
 		}
 	}
-	if identifier.Name != "" {
-		for _, auth := range filtered {
-			if authFileDisplayName(auth) == identifier.Name {
-				return auth
+	auths = matchingOAuthFiles(auths, query, users, byIndex)
+	if all {
+		return auths, true
+	}
+	switch {
+	case byIndex:
+		if index < len(auths) {
+			if auths[index].OwnerUserID != nil && ownership != "private" {
+				respondError(c, http.StatusBadRequest, "private_ownership_required", nil)
+				return nil, false
 			}
+			return auths[index : index+1], true
 		}
-		for _, auth := range filtered {
-			if authFileName(auth) == identifier.Name {
-				return auth
+	case id != "":
+		if len(auths) == 1 {
+			return auths, true
+		}
+	case name != "":
+		var match *coreauth.Auth
+		for _, auth := range auths {
+			if auth.ID != name && authFileDisplayName(auth) != name {
+				continue
 			}
+			if match != nil {
+				respondError(c, http.StatusConflict, "ambiguous_credential_name", nil)
+				return nil, false
+			}
+			match = auth
+		}
+		if match != nil {
+			return []*coreauth.Auth{match}, true
 		}
 	}
-	for _, auth := range filtered {
-		if identifier.Name != "" && authFileName(auth) == identifier.Name {
-			return auth
-		}
-	}
-	return nil
+	respondError(c, http.StatusNotFound, "not_found", nil)
+	return nil, false
 }
 
 // isOAuthAuth reports whether o auth auth.
