@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	billingOverviewTimeCoverIndex  = "idx_billing_charge_overview_time_v1"
+	billingOverviewTimeCoverIndex  = "idx_billing_charge_overview_time_v2"
 	billingOverviewUsageCoverIndex = "idx_usage_billing_complete_v2"
 )
 
@@ -29,9 +29,10 @@ func migrateBillingOverviewIndexes(db *gorm.DB) error {
 			PERFORM set_config('maintenance_work_mem',
 				LEAST(pg_size_bytes(memory_limit) / 1024, 16384)::text || 'kB', true);
 			PERFORM set_config('max_parallel_maintenance_workers', '0', true);
-			CREATE INDEX IF NOT EXISTS idx_billing_charge_overview_time_v1
+			CREATE INDEX IF NOT EXISTS idx_billing_charge_overview_time_v2
 				ON billing_charge (created_at)
-				INCLUDE (usage_id, user_id, amount, input_tokens, output_tokens, cache_tokens);
+				INCLUDE (usage_id, user_id, amount, input_tokens, output_tokens, cache_tokens,
+					billing_scope, key_type, balance_before, balance_after);
 			CREATE INDEX IF NOT EXISTS idx_usage_billing_complete_v2
 				ON usage (id) INCLUDE (accounting_input_tokens, accounting_output_tokens)
 				WHERE token_accounting_version = %d AND token_accounting_quality = '%s';
@@ -47,7 +48,8 @@ func migrateBillingOverviewIndexes(db *gorm.DB) error {
 	var valid bool
 	if errValidate := db.Raw(`WITH expected(index_name, table_name, column_names, predicate) AS (
 		VALUES
-			(?, 'billing_charge', ARRAY['created_at', 'usage_id', 'user_id', 'amount', 'input_tokens', 'output_tokens', 'cache_tokens'], NULL::text),
+			(?, 'billing_charge', ARRAY['created_at', 'usage_id', 'user_id', 'amount', 'input_tokens', 'output_tokens', 'cache_tokens',
+				'billing_scope', 'key_type', 'balance_before', 'balance_after'], NULL::text),
 			(?, 'usage', ARRAY['id', 'accounting_input_tokens', 'accounting_output_tokens'], ?::text)
 	)
 	SELECT bool_and(COALESCE(
@@ -71,6 +73,13 @@ func migrateBillingOverviewIndexes(db *gorm.DB) error {
 	}
 	if !valid {
 		return fmt.Errorf("billing overview indexes are invalid or have an unexpected definition")
+	}
+	// Retire the smaller index only after validating its replacement.
+	const previousTimeIndex = "idx_billing_charge_overview_time_v1"
+	if db.Migrator().HasIndex(&BillingChargeRecord{}, previousTimeIndex) {
+		if errDrop := db.Migrator().DropIndex(&BillingChargeRecord{}, previousTimeIndex); errDrop != nil {
+			return fmt.Errorf("retire previous billing overview index: %w", errDrop)
+		}
 	}
 	return nil
 }

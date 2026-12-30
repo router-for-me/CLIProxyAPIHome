@@ -8,6 +8,10 @@ import (
 	"gorm.io/gorm"
 )
 
+// Keep request counts and usage visible while excluding independent usage
+// from the financial totals, daily trend and spend rankings.
+const billingChargeSumSQL = `COALESCE(SUM(CASE WHEN "billing_charge"."billing_scope" = '` + BillingScopeStandard + `' THEN "billing_charge"."amount" ELSE 0 END), 0)`
+
 func billingOverviewTotalsQuery(db *gorm.DB, query BillingChargeQuery) *gorm.DB {
 	scope := billingChargeQueryScope(db.Model(&BillingChargeRecord{}), query)
 	inputTokens := billingDisplayTokenSQL("input_tokens")
@@ -29,7 +33,10 @@ func billingOverviewTotalsQuery(db *gorm.DB, query BillingChargeQuery) *gorm.DB 
 		scope = scope.Joins(`LEFT JOIN "usage" AS "billing_usage" ON "billing_usage"."id" = "billing_charge"."usage_id"`)
 	}
 	totals := scope.Select(fmt.Sprintf(`
-		COALESCE(SUM("billing_charge"."amount"), 0) AS total_charge_amount,
+		`+billingChargeSumSQL+` AS total_charge_amount,
+		COALESCE(SUM("billing_charge"."amount"), 0) AS total_usage_amount,
+		COALESCE(SUM(CASE WHEN "billing_charge"."key_type" IN ('dedicated','private_pool') THEN "billing_charge"."amount" ELSE 0 END), 0) AS private_usage_amount,
+		COALESCE(SUM("billing_charge"."balance_before" - "billing_charge"."balance_after"), 0) AS debited_amount,
 		COUNT(*) AS request_count,
 		COALESCE(SUM(%s), 0) AS input_tokens,
 		COALESCE(SUM(%s), 0) AS output_tokens,
@@ -44,6 +51,9 @@ func billingOverviewTotalsQuery(db *gorm.DB, query BillingChargeQuery) *gorm.DB 
 	totals = totals.Group(`"billing_charge"."user_id"`)
 	return db.Table("(?) AS grouped_users", totals).Select(`
 		COALESCE(SUM(total_charge_amount), 0) AS total_charge_amount,
+		COALESCE(SUM(total_usage_amount), 0) AS total_usage_amount,
+		COALESCE(SUM(private_usage_amount), 0) AS private_usage_amount,
+		COALESCE(SUM(debited_amount), 0) AS debited_amount,
 		COALESCE(SUM(request_count), 0) AS request_count,
 		COALESCE(SUM(input_tokens), 0) AS input_tokens,
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -66,7 +76,7 @@ func billingTopModelsAndProviders(ctx context.Context, db *gorm.DB, query Billin
 	grouped := billingChargeQueryScope(db.Model(&BillingChargeRecord{}), query).
 		Select(`"billing_charge"."provider" AS provider, "billing_charge"."model" AS model,
 			GROUPING("billing_charge"."model") AS kind,
-			COALESCE(SUM("billing_charge"."amount"), 0) AS amount, COUNT(*) AS request_count`).
+			` + billingChargeSumSQL + ` AS amount, COUNT(*) AS request_count`).
 		Group(`GROUPING SETS (("billing_charge"."provider", "billing_charge"."model"), ("billing_charge"."provider"))`)
 	// GROUPING distinguishes a real NULL model from the provider-only subtotal.
 	ranked := db.Table("(?) AS grouped", grouped).

@@ -637,6 +637,13 @@ func validateDatabaseSnapshotRecord(ctx context.Context, model databaseModel, mo
 		return validateSnapshotAPIKeyDisplayName(record, primaryLabel)
 	}
 	switch typed := record.(type) {
+	case *BillingChargeRecord:
+		if typed.BillingScope != BillingScopeStandard && typed.BillingScope != BillingScopePrivate {
+			return databaseSnapshotFieldError(model.name, primaryLabel, "billing_scope", "invalid billing scope")
+		}
+		if typed.BillingScope == BillingScopePrivate && typed.KeyType != APIKeyDedicated && typed.KeyType != APIKeyPrivatePool {
+			return databaseSnapshotFieldError(model.name, primaryLabel, "key_type", "independent usage requires a private key")
+		}
 	case *ChannelGroupDetailRecord:
 		if strings.TrimSpace(typed.AuthID) == "" {
 			return databaseSnapshotFieldError(model.name, primaryLabel, "auth_id", "must not be blank")
@@ -1299,6 +1306,10 @@ func databaseSnapshotBatchRows(ctx context.Context, modelSchema *schema.Schema, 
 			row[column] = value
 		}
 		if modelSchema.Table == "billing_charge" {
+			if _, hasScope := row["billing_scope"]; !hasScope {
+				row["billing_scope"] = BillingScopeStandard
+				row["key_type"] = ""
+			}
 			if _, hasMultiplier := row["billing_multiplier"]; !hasMultiplier {
 				row["billing_multiplier"] = 1.0
 			}

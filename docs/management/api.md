@@ -983,7 +983,7 @@ Creates a user.
 | `password` | string | no | Non-empty plaintext is stored as a bcrypt hash. Existing valid bcrypt hashes are preserved for migration. Responses do not return password material. They return `password_set`. |
 | `credits` | number | no | User credit balance. Defaults to `0`. When balance checks apply and the user bound to a client API key has `credits <= 0`, RESP `RPOP auth` returns `user_credits_insufficient`. For billing workflows, prefer `/billing/balance-records/recharge` and `/billing/balance-records/deduct` so balance changes have ledger records. |
 | `credits_unlimited` | boolean | no | When `true`, dispatch ignores the total `credits` balance and billing charges do not deduct it. Period limits still apply. Defaults to `false`. |
-| `billing_multiplier` | number or null | no | Non-negative multiplier applied to every charge for the user's API keys (for example `0.8` for a 20% discount, `0` for free). `null` clears it, which means `1`. Invalid values return `400` with code `invalid_limit`. User responses include the stored value. |
+| `billing_multiplier` | number or null | no | Non-negative multiplier applied to standard charges for the user's API keys (for example `0.8` for a 20% discount, `0` for free). `null` clears it, which means `1`. Invalid values return `400` with code `invalid_limit`. User responses include the stored value. |
 | `disabled` | boolean | no | Defaults to `false`. Setting it to `true` invalidates sessions, cancels pending logins and stops dispatch for the user’s keys. |
 | `timezone` | string | no | IANA timezone for calendar windows. Default `Asia/Shanghai`. |
 | `limit_5h_credits` | number/null | no | 5-hour credits limit. `null` clears/disables. `0` blocks immediately. |
@@ -1166,7 +1166,7 @@ An empty request body, omitted `windows`, `windows: []`, or `windows: null` alwa
 
 Validation and identifiable JSON type failures return HTTP `400` with the `field_errors` contract described in the user write sections, using codes `invalid_reset_mode` (field `mode`) and `invalid_reset_windows` (field `windows`). Malformed JSON may omit `field_errors`.
 
-Period limits are enforced at dispatch for every API key owned by the user (`user_credits_insufficient` and `user_period_limit_exceeded`). When `credits_unlimited=true`, the total-balance check is skipped, but enabled period windows are still enforced.
+Period limits apply to standard billing at dispatch (`user_credits_insufficient` and `user_period_limit_exceeded`). When `credits_unlimited=true`, the total-balance check is skipped, but enabled period windows are still enforced.
 
 Home applies a **soft limit** because costs are known only after a request finishes. The last request or several concurrent requests may push `used` past `limit` and block the next dispatch. `first_use` starts on the first billable charge. Dispatch probes leave the window unchanged.
 
@@ -1175,7 +1175,7 @@ Home applies a **soft limit** because costs are known only after a request finis
 ## Client API keys
 
 - `GET /access/api-keys` identifies the scope with `key_type`. Ordinary keys (`public`) use the public pool. Dedicated keys (`dedicated`) select only the linked `auth_id` and are revoked when that credential is deleted. A private pool key (`private_pool`) dynamically selects the private credentials of its `user_id`, with no fallback when empty. Each user can create, read, rotate and revoke one pool key through the [User API](../user/api.md#private-pool-key).
-- Both types of private key have an immutable owner and type. Administrators can rotate their values or set groups with `PATCH /access/api-keys`. Home intersects each key's credential scope with its own channel and model groups. Pinning, retries and session affinity respect that intersection. Existing fixed proxy, billing, concurrency, cooldown and quota rules still apply.
+- Both types of private key have an immutable owner and type. Administrators can rotate their values or set groups with `PATCH /access/api-keys`. Home intersects each key's credential scope with its own channel and model groups. Pinning, retries and session affinity respect that intersection. Fixed proxy, concurrency, cooldown and upstream quota rules still apply. Both private key types use [the private credential billing setting](#get-billingsettings).
 
 API key writes that explicitly reference a soft-deleted channel or model group are rejected atomically with `400 invalid_access_group`. Refresh the group list before retrying. This applies to both management and user API key writes. Disabled groups remain valid bindings and retain their restrictions. Unknown IDs retain their legacy fail-closed behavior.
 
@@ -3698,11 +3698,15 @@ Returns an administrator billing summary.
 | Field | Type | Description |
 | --- | --- | --- |
 | `range` | object | Applied calendar `from`/`to`, exact UTC `from_at`/`to_at_exclusive`, and `timezone`. Exact boundaries are `null` when the corresponding query boundary is omitted. |
-| `total_charge_amount` | number | Total charged amount. |
+| `total_charge_amount` | number | Standard charges, excluding independent private usage. Daily and ranking amounts use this same scope. |
+| `total_usage_amount` | number | Sum of all rated usage, including independent private usage. |
+| `private_usage_amount` | number | Usage of dedicated and private pool keys, including paid requests. |
+| `public_usage_amount` | number | Remaining usage, including historical rows without a key type. |
+| `debited_amount` | number | Credits actually deducted by requests. Excludes manual balance changes. |
 | `total_recharge_amount` | number | Total recharge amount. |
 | `total_deduct_amount` | number | Total manual deduction amount. |
 | `total_balance` | number | Current total user balance. |
-| `request_count` | integer | Number of charged requests. |
+| `request_count` | integer | Number of metered requests, including independent private usage. |
 | `input_tokens` | integer | Total input tokens. |
 | `output_tokens` | integer | Total output tokens. |
 | `cache_tokens` | integer | Total cache tokens. |
@@ -3745,7 +3749,10 @@ For complete v2 usage records, `cache_read_tokens` and `cache_write_tokens` cont
 | Field | Meaning |
 | --- | --- |
 | `billed_cache_read_tokens`, `billed_cache_write_tokens`, `billed_reasoning_tokens` | Cache reads, cache writes and reasoning tokens priced at charge time. These immutable fields contain the original counts for complete v2 records and `null` for legacy records. |
-| `base_amount`, `billing_multiplier`, `amount` | List price after rule multipliers, the user multiplier and the amount charged. Home calculates `amount = round(base_amount * billing_multiplier, 8)`. |
+| `key_type` | `public`, `dedicated`, `private_pool`, or empty for legacy or unattributed requests. |
+| `billing_scope` | `standard` for normal billing and previous records, `private` for independent private usage. Stored at settlement and unaffected by later setting changes or key deletion. |
+| `debited_amount` | Credits deducted from the balance. Zero for independent usage and unlimited accounts. |
+| `base_amount`, `billing_multiplier`, `amount` | List price after rule multipliers, the effective multiplier and the rated usage value. Independent usage has multiplier 1. Home calculates `amount = round(base_amount * billing_multiplier, 8)`. |
 | `auth_index` | Credential that served the request. Sum `base_amount` by credential to measure its output independently of user discounts. |
 | `cost_breakdown` | Includes the request fee (`request`), per-bucket `items` (`tokens`, `price_per_million`, `cost`), `base_total`, `billing_multiplier`, `reasoning_effort_multiplier` and `total`. Home stores amounts, balance changes and balances to eight decimal places. `total` equals `amount`. |
 | `cost_diagnostic` | Empty for normal charges. `unpriced_model` means no enabled price rule matched and the charge was zero. `zero_price` means a matching rule produced a zero charge. The same diagnostic is stored in `price_snapshot.cost_diagnostic`. |
@@ -4024,28 +4031,35 @@ No request body.
 
 ### GET `/billing/settings`
 
+`charge_private_credentials` (boolean) controls both dedicated and private pool keys. Missing settings default to `false`, including on upgrade.
+
+- `false` allows an active owner to use their own credentials with zero balance or exhausted spend limits. Home records usage at list price, without applying user discounts, debiting credits, opening `first_use` windows or consuming the 5h, 1d, 7d and 30d budgets. Unpriced targets are allowed and recorded at zero.
+- `true` applies the same balance, period limits, unpriced model policy and billing multiplier as public keys. Switching back to independent usage leaves earlier charges in their original windows.
+
+Home uses the request timestamp reported by CPA to settle delayed usage across policy changes. Keep node clocks synchronized. Access restrictions, proxy health and credential ownership apply in both modes.
+
 Returns the stored billing settings. `model_source` controls the order of price matching. The default `request` tries the requested or routed model first and then `response_model`. Set it to `response` to reverse the order.
 
 `service_tier_source` defaults to `request` and also accepts `response`. See [service tiers and price snapshots](#service-tiers-and-price-snapshots) for the lookup order.
 
 `report_timezone` accepts a supported IANA time zone and defaults to `UTC`. Management reports use it when the request omits `timezone`. Changing it affects future report boundaries and grouping only. Historical charges, price snapshots and balances stay unchanged.
 
-`allow_unpriced_models` defaults to `true`, including after upgrading from a version that did not enforce the setting. PATCH it to `false` to skip unpriced routes for user-owned API keys, including ACP plugins. Each candidate must have an enabled price rule matching its provider and either the upstream model or the requested alias, regardless of service tier or context band.
+`allow_unpriced_models` defaults to `true`, including after upgrading from a version that did not enforce the setting. PATCH it to `false` to skip unpriced routes for user-owned API keys using standard billing, including ACP plugins. Each candidate must have an enabled price rule matching its provider and either the upstream model or the requested alias, regardless of service tier or context band.
 
 Price matching ignores thinking suffixes on model IDs and aliases. Unpriced routes do not contribute to cooldown or retry timing. Invalid stored billing settings cause an error rather than restoring defaults. If all candidates are unpriced, dispatch returns `model_not_found` (`model <id> has no configured price`).
 
-An enabled rule with all prices set to zero allows explicitly free models. This restriction only applies to user-owned API keys. With `allow_unpriced_models=true`, Home records unpriced requests at $0 with `cost_diagnostic: unpriced_model`. See [charge details](#get-billingcharges).
+An enabled rule with all prices set to zero allows explicitly free models. This restriction applies to user-owned keys with standard billing. With `allow_unpriced_models=true`, Home records unpriced requests at $0 with `cost_diagnostic: unpriced_model`. See [charge details](#get-billingcharges).
 
 ```json
-{ "model_source": "request", "service_tier_source": "request", "report_timezone": "UTC", "allow_unpriced_models": true }
+{ "model_source": "request", "service_tier_source": "request", "report_timezone": "UTC", "allow_unpriced_models": true, "charge_private_credentials": false, "public_model_pricing": false }
 ```
 
 ### PATCH `/billing/settings`
 
-Updates the supplied billing settings. All fields are optional. An invalid `service_tier_source` or unsupported time zone returns `400 invalid_body`.
+Updates the supplied billing settings. All fields are optional. Send `charge_private_credentials: false` to restore independent usage. A concurrent change can return `409 billing_settings_conflict`. Reload settings before retrying. An invalid `service_tier_source` or unsupported time zone returns `400 invalid_body`.
 
 ```json
-{ "model_source": "request", "service_tier_source": "response", "report_timezone": "Asia/Shanghai" }
+{ "charge_private_credentials": true }
 ```
 
 OpenAI defines an omitted `service_tier` as `auto`. `auto` is represented internally by Home and is not a literal Codex backend request value. See the [OpenAI pricing page](https://developers.openai.com/api/docs/pricing) and [Responses Create reference](https://developers.openai.com/api/reference/resources/responses/methods/create).

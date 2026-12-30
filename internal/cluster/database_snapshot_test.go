@@ -299,6 +299,51 @@ func TestDatabaseSnapshotV22PreservesPublicAccess(t *testing.T) {
 	}
 }
 
+func TestDatabaseSnapshotPrivateBillingScope(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	source := openDatabaseSnapshotSQLiteTestDB(t, filepath.Join(dir, "source.db"))
+	seedDatabaseSnapshotTestData(t, source)
+	for _, version := range []int{23, currentDatabaseVersion} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			scope, keyType := BillingScopeStandard, APIKeyType("")
+			if version == currentDatabaseVersion {
+				scope, keyType = BillingScopePrivate, APIKeyDedicated
+				if errUpdate := source.Model(&BillingChargeRecord{}).Where("id = ?", "charge-1").Updates(map[string]any{
+					"billing_scope": scope, "key_type": keyType, "balance_after": 42.5,
+				}).Error; errUpdate != nil {
+					t.Fatal(errUpdate)
+				}
+			}
+			path := filepath.Join(t.TempDir(), "snapshot.zip")
+			if _, errExport := exportDatabaseSnapshotVersion(ctx, source, path, version); errExport != nil {
+				t.Fatal(errExport)
+			}
+			snapshot, errOpen := OpenDatabaseSnapshot(ctx, path)
+			if errOpen != nil {
+				t.Fatal(errOpen)
+			}
+			t.Cleanup(func() {
+				if errClose := snapshot.Close(); errClose != nil {
+					t.Error(errClose)
+				}
+			})
+			target := openDatabaseSnapshotSQLiteRawTestDB(t, filepath.Join(t.TempDir(), "target.db"))
+			if _, errImport := ImportDatabaseSnapshot(ctx, target, snapshot, nil); errImport != nil {
+				t.Fatal(errImport)
+			}
+			var charge BillingChargeRecord
+			if errRead := target.First(&charge, "id = ?", "charge-1").Error; errRead != nil {
+				t.Fatal(errRead)
+			}
+			if charge.BillingScope != scope || charge.KeyType != keyType || charge.Amount != 0.01 {
+				t.Fatalf("imported scope=%q key=%q amount=%v", charge.BillingScope, charge.KeyType, charge.Amount)
+			}
+		})
+	}
+}
+
 func TestLegacyDatabaseSnapshotsDefaultQuotaActivityFields(t *testing.T) {
 	t.Parallel()
 

@@ -152,6 +152,7 @@ func TestBillingSettingsGetAndPatch(t *testing.T) {
 	getCtx.Request = httptest.NewRequest(http.MethodGet, "/billing/settings", nil)
 	handler.GetBillingSettings(getCtx)
 	if getResp.Code != http.StatusOK ||
+		!bytes.Contains(getResp.Body.Bytes(), []byte(`"charge_private_credentials":false`)) ||
 		!bytes.Contains(getResp.Body.Bytes(), []byte(`"model_source":"request"`)) ||
 		!bytes.Contains(getResp.Body.Bytes(), []byte(`"service_tier_source":"request"`)) ||
 		!bytes.Contains(getResp.Body.Bytes(), []byte(`"report_timezone":"UTC"`)) {
@@ -168,6 +169,23 @@ func TestBillingSettingsGetAndPatch(t *testing.T) {
 		!bytes.Contains(patchResp.Body.Bytes(), []byte(`"service_tier_source":"response"`)) ||
 		!bytes.Contains(patchResp.Body.Bytes(), []byte(`"report_timezone":"Asia/Shanghai"`)) {
 		t.Fatalf("PATCH status/body = %d %s", patchResp.Code, patchResp.Body.String())
+	}
+
+	for _, tc := range []struct{ body, want string }{
+		{`{"charge_private_credentials":true}`, `"charge_private_credentials":true`},
+		{`{"public_model_pricing":true}`, `"charge_private_credentials":true`},
+		{`{"charge_private_credentials":false}`, `"charge_private_credentials":false`},
+	} {
+		resp := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(resp)
+		c.Request = httptest.NewRequest(http.MethodPatch, "/billing/settings", bytes.NewBufferString(tc.body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		handler.UpdateBillingSettings(c)
+		if resp.Code != http.StatusOK || !bytes.Contains(resp.Body.Bytes(), []byte(tc.want)) ||
+			!bytes.Contains(resp.Body.Bytes(), []byte(`"report_timezone":"Asia/Shanghai"`)) ||
+			bytes.Contains(resp.Body.Bytes(), []byte("private_billing_changes")) {
+			t.Fatalf("PATCH %s = %d %s", tc.body, resp.Code, resp.Body.String())
+		}
 	}
 
 	invalidResp := httptest.NewRecorder()

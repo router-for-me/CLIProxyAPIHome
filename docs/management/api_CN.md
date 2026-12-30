@@ -975,7 +975,7 @@ Home 在下发的配置中声明 `home-heartbeat-protocol: 1`。支持该协议�
 | `password` | string | 否 | 非空明文会以 bcrypt 哈希存储。已有合法 bcrypt 哈希会原样保留，便于迁移。响应不返回密码材料，只返回 `password_set`。 |
 | `credits` | number | 否 | 用户积分余额，默认为 `0`。启用余额限制时，如果 Key 绑定用户的余额 `<= 0`，RESP `RPOP auth` 返回 `user_credits_insufficient`。建议通过 `/billing/balance-records/recharge` 或 `/billing/balance-records/deduct` 调整余额，便于保留变动记录。 |
 | `credits_unlimited` | boolean | 否 | 为 `true` 时，调度不检查总余额，扣费也不会减少余额。周期限额仍生效。默认为 `false`。 |
-| `billing_multiplier` | number 或 null | 否 | 作用于该用户所有 API Key 扣费的非负倍率（如 `0.8` 表示八折，`0` 表示免费）。`null` 表示清除，即按 `1` 计。非法值返回 `400`，代码为 `invalid_limit`。用户响应包含该值。 |
+| `billing_multiplier` | number 或 null | 否 | 作用于该用户标准计费请求的非负倍率（如 `0.8` 表示八折，`0` 表示免费）。`null` 表示清除，即按 `1` 计。非法值返回 `400`，代码为 `invalid_limit`。用户响应包含该值。 |
 | `disabled` | boolean | 否 | 默认 `false`。更新时设为 `true` 会使现有登录失效、取消进行中的授权并停止该用户的 Key 调度。 |
 | `timezone` | string | 否 | 自然日/周/月使用的 IANA 时区。默认 `Asia/Shanghai`。 |
 | `limit_5h_credits` | number/null | 否 | 5 小时积分限额。`null` 清除/关闭。`0` 立即不可用。 |
@@ -1160,7 +1160,7 @@ JSON 语法错误，或请求体无法解析到足以可靠定位具体字段时
 
 校验失败和可定位的 JSON 类型错误返回 HTTP `400`，携带用户写入章节描述的 `field_errors` 契约，错误码为 `invalid_reset_mode`（字段 `mode`）与 `invalid_reset_windows`（字段 `windows`）。JSON 语法错误可能不包含 `field_errors`。
 
-周期限额在派发时对用户名下所有 API Key 生效（`user_credits_insufficient` 与 `user_period_limit_exceeded`）。当 `credits_unlimited=true` 时跳过总余额检查，但已启用的周期窗口仍会拦截。
+周期限额在派发时对采用标准计费的 Key 生效（`user_credits_insufficient` 与 `user_period_limit_exceeded`）。当 `credits_unlimited=true` 时跳过总余额检查，但已启用的周期窗口仍会拦截。
 
 周期限额在请求完成并记账后更新。最后一笔或并发请求可能使已用量 `used` 超过上限 `limit`，之后的新请求会被拦截。`first_use` 从首笔实际扣费开始计时，调度探测不会启动窗口。
 
@@ -1169,7 +1169,7 @@ JSON 语法错误，或请求体无法解析到足以可靠定位具体字段时
 ## 客户端 API Key
 
 - `GET /access/api-keys` 的 `key_type` 区分三类 Key。普通 Key（`public`）只访问公共池。专属 Key（`dedicated`）只访问 `auth_id` 对应的单个凭证，删除该凭证时同步撤销。私有池 Key（`private_pool`）按 `user_id` 动态选择该用户的私有凭证，空池不回退。每人可通过[用户接口](../user/api_CN.md#私有池-key)主动创建、查看、轮换或撤销一把私有池 Key。
-- 两类私有 Key 均不能转移所有者或改变类型。管理端可通过 `PATCH /access/api-keys` 轮换值或设置分组。调度使用该 Key 自身的渠道组、模型组与凭证范围的交集。指定凭证、重试和会话亲和均遵守这一范围。固定代理、计费、并发、冷却和额度规则继续生效。
+- 两类私有 Key 均不能转移所有者或改变类型。管理端可通过 `PATCH /access/api-keys` 轮换值或设置分组。调度使用该 Key 自身的渠道组、模型组与凭证范围的交集。指定凭证、重试和会话亲和均遵守这一范围。固定代理、并发、冷却和上游额度规则继续生效。两类私有 Key 共用[私有凭证计费开关](#get-billingsettings)。
 
 API Key 写入若显式引用已软删除的凭证范围或模型范围，会原子拒绝并返回 `400 invalid_access_group`。请刷新范围列表后重试。此规则同时适用于管理端和用户端 API Key 写入。禁用但未删除的范围仍可绑定，并保留其限制。未知 ID 保持原有的拒绝放行行为。
 
@@ -3643,11 +3643,15 @@ Home 在同一事务中软删除渠道组及其明细，并从 API Key 和模型
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `range` | object | 实际使用的日历 `from`/`to`、精确 UTC `from_at`/`to_at_exclusive` 和 `timezone`。未传对应查询边界时，精确边界为 `null`。 |
-| `total_charge_amount` | number | 总扣费金额。 |
+| `total_charge_amount` | number | 标准计费金额，排除独立统计的私有用量。每日趋势和排行金额采用相同口径。 |
+| `total_usage_amount` | number | 全部用量金额，包括独立统计的私有用量。 |
+| `private_usage_amount` | number | 专属 Key 和私有池 Key 的用量金额，含开启计费时的用量。 |
+| `public_usage_amount` | number | 其余用量金额，包含未记录 Key 类型的历史数据。 |
+| `debited_amount` | number | 请求实际扣减的余额，不含手工调整。 |
 | `total_recharge_amount` | number | 总充值金额。 |
 | `total_deduct_amount` | number | 总手工扣减金额。 |
 | `total_balance` | number | 当前用户总余额。 |
-| `request_count` | integer | 扣费请求数量。 |
+| `request_count` | integer | 计量请求数量，含独立统计的私有用量。 |
 | `input_tokens` | integer | 输入 Token 总数。 |
 | `output_tokens` | integer | 输出 Token 总数。 |
 | `cache_tokens` | integer | cache Token 总数。 |
@@ -3688,7 +3692,10 @@ Home 在同一事务中软删除渠道组及其明细，并从 API Key 和模型
 | 字段 | 含义 |
 | --- | --- |
 | `billed_cache_read_tokens`、`billed_cache_write_tokens`、`billed_reasoning_tokens` | 扣费时计价的缓存读取、缓存写入和推理 Token 数。完整的 v2 记录保留当时的数值，旧记录为 `null`。 |
-| `base_amount`、`billing_multiplier`、`amount` | 应用价格规则后的原价、用户计费倍率和实扣金额。金额按 `round(base_amount * billing_multiplier, 8)` 计算。 |
+| `key_type` | `public`、`dedicated`、`private_pool`，历史记录或无法归属时为空字符串。 |
+| `billing_scope` | `standard` 表示标准计费或升级前的账单，`private` 表示独立统计。结算时保存，后续切换开关或删除 Key 不会更改。 |
+| `debited_amount` | 实际扣减的余额。独立统计或无限余额时为零。 |
+| `base_amount`、`billing_multiplier`、`amount` | 应用价格规则后的原价、生效倍率和用量金额。独立统计时倍率为 1。金额按 `round(base_amount * billing_multiplier, 8)` 计算。 |
 | `auth_index` | 提供服务的凭证。按凭证汇总 `base_amount` 可排除用户折扣的影响。 |
 | `cost_breakdown` | 包含请求费 `request`、分项 `items`（Token 数 `tokens`、每百万单价 `price_per_million`、费用 `cost`）、`base_total`、`billing_multiplier`、`reasoning_effort_multiplier` 和 `total`。金额、余额及其变动按 8 位小数存储，`total` 等于 `amount`。 |
 | `cost_diagnostic` | 正常时为空。未命中启用的价格规则且按零费用记账时为 `unpriced_model`，命中规则但费用为零时为 `zero_price`。价格快照的 `price_snapshot.cost_diagnostic` 保留相同的值。 |
@@ -3967,28 +3974,35 @@ Home 从用量的 `tokens` 对象或顶层结构化字段读取可选计数 `cac
 
 ### GET `/billing/settings`
 
+`charge_private_credentials`（布尔值）统一控制专属 Key 和私有池 Key。新装或升级时缺少此字段均默认 `false`。
+
+- `false` 时，正常启用的用户在余额为零或公共消费限额用尽后仍可使用自己的凭证。按模型原价统计，忽略用户折扣，不扣余额，不启动 `first_use` 窗口，也不占用 5 小时、1 天、7 天和 30 天的消费限额。未定价模型允许调用，按零金额记录。
+- `true` 时，余额检查、周期限额、未定价模型策略和用户计费倍率与公共 Key 相同。切回独立统计后，已有扣费继续占用原来的消费窗口。
+
+延迟上报的用量按照 CPA 上报的请求时间匹配当时的开关状态。请保持节点时钟同步。两种模式均保留凭证归属、访问权限和代理健康检查。
+
 返回数据库中保存的计费设置。`model_source` 决定匹配价格规则时的模型顺序。默认 `request` 优先使用请求侧模型，未命中时再尝试 `response_model`。`response` 将顺序反过来。
 
 `service_tier_source` 默认为 `request`，也可设为 `response`。两种模式的取值顺序见[服务层级与价格快照](#服务层级与价格快照)。
 
 `report_timezone` 必须是受支持的 IANA 时区，默认为 `UTC`。管理端报表请求省略 `timezone` 时使用该值。修改时区仅影响后续报表的日期边界和分组，历史扣费、价格快照和余额保持不变。
 
-`allow_unpriced_models` 默认为 `true`，从未执行该限制的旧版本升级后也保持允许。通过 PATCH 设为 `false` 后，用户所属 API Key 调度时会跳过未定价的路由（包括 ACP 插件）。每条候选路由须有匹配其供应商和上游模型或请求别名的启用价格规则，不区分服务层级或上下文分段。
+`allow_unpriced_models` 默认为 `true`，从未执行该限制的旧版本升级后也保持允许。通过 PATCH 设为 `false` 后，采用标准计费的用户 API Key 调度时会跳过未定价的路由（包括 ACP 插件）。每条候选路由须有匹配其供应商和上游模型或请求别名的启用价格规则，不区分服务层级或上下文分段。
 
 查价时统一去除模型 ID 和别名的思考后缀。未定价路由不参与冷却时间和重试时机的计算。持久化计费配置损坏时返回错误，不回退到默认值。若所有候选均未定价，调度返回 `model_not_found`（`model <id> has no configured price`）。
 
 价格全为 0 的规则也算已配置，因此显式免费的模型仍可调用。未绑定用户的 API Key 不受此限制。设为 `true` 时可调用未定价模型，扣费按 $0 记录并标记 `cost_diagnostic: unpriced_model`。字段含义见[扣费明细](#get-billingcharges)。
 
 ```json
-{ "model_source": "request", "service_tier_source": "request", "report_timezone": "UTC", "allow_unpriced_models": true }
+{ "model_source": "request", "service_tier_source": "request", "report_timezone": "UTC", "allow_unpriced_models": true, "charge_private_credentials": false, "public_model_pricing": false }
 ```
 
 ### PATCH `/billing/settings`
 
-局部更新计费设置。所有字段都可省略。`service_tier_source` 无效或时区不受支持时返回 `400 invalid_body`。
+局部更新计费设置。所有字段都可省略。传入 `charge_private_credentials: false` 恢复独立统计。并发修改可能返回 `409 billing_settings_conflict`，请重新读取设置后再试。`service_tier_source` 无效或时区不受支持时返回 `400 invalid_body`。
 
 ```json
-{ "model_source": "request", "service_tier_source": "response", "report_timezone": "Asia/Shanghai" }
+{ "charge_private_credentials": true }
 ```
 
 OpenAI 规定未传 `service_tier` 时为 `auto`。`auto` 是 Home 的内部表示，不能作为字面量直接发给 Codex 后端。参见 [OpenAI 定价页](https://developers.openai.com/api/docs/pricing) 和 [Responses Create 参考](https://developers.openai.com/api/reference/resources/responses/methods/create)。

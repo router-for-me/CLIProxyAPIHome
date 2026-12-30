@@ -10,7 +10,7 @@ import (
 // currentDatabaseVersion is shared by the live schema migration gate and the
 // portable snapshot format. Increment it for every required startup migration
 // or snapshot format change, and retain mappings for prior snapshot formats.
-const currentDatabaseVersion = 23
+const currentDatabaseVersion = 24
 
 // databaseModel describes one managed Home database table.
 type databaseModel struct {
@@ -392,6 +392,43 @@ func (databaseSnapshotV14BillingChargeRecord) TableName() string {
 	return "billing_charge"
 }
 
+// Snapshots v15 through v23 predate per-charge key types and billing scopes.
+type databaseSnapshotV23BillingChargeRecord struct {
+	ID                     string    `gorm:"column:id;primaryKey;index:idx_billing_charge_time_order,priority:2,sort:desc"`
+	UsageID                uint      `gorm:"column:usage_id;not null;uniqueIndex"`
+	PayloadHash            string    `gorm:"column:payload_hash;not null;uniqueIndex"`
+	UserID                 *uint     `gorm:"column:user_id;index:idx_billing_charge_user_time,priority:1"`
+	APIKeyID               *uint     `gorm:"column:api_key_id;index"`
+	APIKeyLabel            string    `gorm:"column:api_key_label"`
+	APIKeyMasked           string    `gorm:"column:api_key_masked"`
+	Provider               string    `gorm:"column:provider;index:idx_billing_charge_provider_model_time,priority:1"`
+	Model                  string    `gorm:"column:model;index:idx_billing_charge_provider_model_time,priority:2"`
+	OriginalModel          string    `gorm:"column:original_model"`
+	ActualModel            string    `gorm:"column:actual_model"`
+	RequestID              string    `gorm:"column:request_id;index"`
+	Endpoint               string    `gorm:"column:endpoint;index"`
+	InputTokens            int64     `gorm:"column:input_tokens;not null;default:0"`
+	OutputTokens           int64     `gorm:"column:output_tokens;not null;default:0"`
+	CacheTokens            int64     `gorm:"column:cache_tokens;not null;default:0"`
+	Amount                 float64   `gorm:"column:amount;not null;default:0"`
+	BaseAmount             float64   `gorm:"column:base_amount;not null;default:0"`
+	BillingMultiplier      float64   `gorm:"column:billing_multiplier;not null"`
+	AuthIndex              string    `gorm:"column:auth_index;not null;default:'';index"`
+	BalanceBefore          float64   `gorm:"column:balance_before;not null;default:0"`
+	BalanceAfter           float64   `gorm:"column:balance_after;not null;default:0"`
+	MatchedPriceRule       string    `gorm:"column:matched_price_rule"`
+	CostDiagnostic         string    `gorm:"column:cost_diagnostic;not null;default:'';index"`
+	PriceSnapshot          JSONB     `gorm:"column:price_snapshot;not null"`
+	RequestSummary         string    `gorm:"column:request_summary;type:text"`
+	BilledCacheReadTokens  *int64    `gorm:"column:billed_cache_read_tokens"`
+	BilledCacheWriteTokens *int64    `gorm:"column:billed_cache_write_tokens"`
+	BilledReasoningTokens  *int64    `gorm:"column:billed_reasoning_tokens"`
+	CostBreakdown          JSONB     `gorm:"column:cost_breakdown"`
+	CreatedAt              time.Time `gorm:"column:created_at;not null;index:idx_billing_charge_time_order,priority:1,sort:desc;index:idx_billing_charge_user_time,priority:2,sort:desc;index:idx_billing_charge_provider_model_time,priority:3,sort:desc"`
+}
+
+func (databaseSnapshotV23BillingChargeRecord) TableName() string { return "billing_charge" }
+
 // databaseSnapshotV15QuotaSnapshotRecord freezes quota rows before plan expiry was added.
 type databaseSnapshotV15QuotaSnapshotRecord struct {
 	CredentialID        string     `gorm:"column:credential_id;primaryKey;size:128"`
@@ -711,7 +748,7 @@ func databaseSnapshotV15ModelRegistry() []databaseModel {
 		case "billing_model_price":
 			models[index] = newDatabaseModel[BillingModelPriceRecord]("billing_model_price", []string{"id"}, false, true)
 		case "billing_charge":
-			models[index] = newDatabaseModel[BillingChargeRecord]("billing_charge", []string{"id"}, false, true)
+			models[index] = newDatabaseModel[databaseSnapshotV23BillingChargeRecord]("billing_charge", []string{"id"}, false, true)
 		}
 	}
 	return models
@@ -735,6 +772,17 @@ func databaseSnapshotV17ModelRegistry() []databaseModel {
 }
 
 func currentDatabaseModels() []databaseModel {
+	models := databaseSnapshotV23ModelRegistry()
+	for i := range models {
+		if models[i].name == "billing_charge" {
+			models[i] = newDatabaseModel[BillingChargeRecord]("billing_charge", []string{"id"}, false, true)
+			break
+		}
+	}
+	return models
+}
+
+func databaseSnapshotV23ModelRegistry() []databaseModel {
 	models := databaseSnapshotV22ModelRegistry()
 	for i := range models {
 		switch models[i].name {
@@ -800,6 +848,8 @@ func databaseSnapshotModels(formatVersion int) ([]databaseModel, bool) {
 		return models, true
 	case 20, 21, 22:
 		return databaseSnapshotV22ModelRegistry(), true
+	case 23:
+		return databaseSnapshotV23ModelRegistry(), true
 	case currentDatabaseVersion:
 		return homeDatabaseModels, true
 	default:

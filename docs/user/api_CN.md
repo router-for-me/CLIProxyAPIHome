@@ -854,6 +854,8 @@ Codex 兼容 `http://localhost:1455/auth/callback` 和 `http://127.0.0.1:1455/au
 | `dedicated` | `sk_private_` | OAuth 成功时生成的专属 Key 只使用绑定的单个凭证。 |
 | `private_pool` | `sk_pool_` | 私有池 Key 只使用当前用户的私有凭证。 |
 
+两类私有 Key 默认在零余额或公共消费限额用尽时仍可使用。报表按模型原价展示用量，不扣余额，也不启动或占用公共消费窗口。管理员可以在[计费设置](../management/api_CN.md#get-billingsettings)中为两类私有 Key 统一开启标准计费。公共 Key 的规则保持不变。
+
 前缀方便识别新生成的 Key。已有 Key 和自定义值继续有效，请以接口返回的 `key_type` 为准。新建或更改自定义值时，使用其他类型的保留前缀会返回 `400 invalid_api_key_prefix`。
 
 ### 专属 Key
@@ -876,7 +878,7 @@ Codex 兼容 `http://localhost:1455/auth/callback` 和 `http://127.0.0.1:1455/au
 | `POST /private-pool/key/rotate` | 轮换密钥，保留 Key ID 和分组设置。旧密钥立即失效。 |
 | `DELETE /private-pool/key` | 撤销私有池 Key，返回 `200 {"status":"ok"}`。保留凭证、单凭证专属 Key 和历史用量。 |
 
-未创建或已撤销时，查看、轮换或删除返回 `404 not_found`。可在 OAuth 之前创建私有池 Key。新增凭证自动入池，停用和删除后移出可调度范围。删除最后一个凭证会保留池 Key。调度按请求模型和池 Key 自身的渠道组、模型组筛选，沿用现有的计费、并发、会话亲和与重试规则。某个账号进入冷却、额度耗尽或所用代理不可用时，私有池 Key 可继续使用其他符合条件的账号。无匹配账号时请求失败，不会回退到公共池或其他用户的凭证。
+未创建或已撤销时，查看、轮换或删除返回 `404 not_found`。可在 OAuth 之前创建私有池 Key。新增凭证自动入池，停用和删除后移出可调度范围。删除最后一个凭证会保留池 Key。调度按请求模型和池 Key 自身的渠道组、模型组筛选，沿用现有的并发、会话亲和与重试规则。某个账号进入冷却、额度耗尽或所用代理不可用时，私有池 Key 可继续使用其他符合条件的账号。无匹配账号时请求失败，不会回退到公共池或其他用户的凭证。
 
 ### 普通 Key
 
@@ -1341,6 +1343,10 @@ Authorization: Bearer user.jwt.token
 {
   "overview": {
     "current_balance": 18.75,
+    "total_usage_amount": 1.25,
+    "private_usage_amount": 0,
+    "public_usage_amount": 1.25,
+    "debited_amount": 1.25,
     "today_spend": 1.25,
     "month_spend": 1.25,
     "top_models": [
@@ -1360,9 +1366,13 @@ Authorization: Bearer user.jwt.token
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `current_balance` | number | 当前认证用户余额。 |
-| `today_spend` | number | 当前计费概览查询返回的消费值。 |
-| `month_spend` | number | 当前计费概览查询返回的消费值。 |
-| `top_models[]` | array | 模型消费条目，字段为 `id`、`label`、`amount`、`request_count`。 |
+| `total_usage_amount` | number | 查询范围内的全部用量金额，含独立统计的私有用量。 |
+| `private_usage_amount` | number | 专属 Key 和私有池 Key 的用量金额，含开启计费时的用量。 |
+| `public_usage_amount` | number | 其余用量金额，含未记录 Key 类型的历史数据。 |
+| `debited_amount` | number | 查询范围内请求实际扣减的余额。 |
+| `today_spend` | number | 查询范围内标准计费金额，不含独立统计的私有用量。 |
+| `month_spend` | number | 查询范围内标准计费金额，不含独立统计的私有用量。 |
+| `top_models[]` | array | 按用量金额排行，含独立统计的私有用量。字段为 `id`、`label`、`amount`、`request_count`。 |
 
 ### GET `/billing/charges`
 
@@ -1398,6 +1408,9 @@ Authorization: Bearer user.jwt.token
       "input_tokens": 1000,
       "output_tokens": 500,
       "amount": 1.25,
+      "key_type": "public",
+      "billing_scope": "standard",
+      "debited_amount": 1.25,
       "balance_after": 18.75,
       "request_id": "req_xxx"
     }
@@ -1418,7 +1431,10 @@ Authorization: Bearer user.jwt.token
 | `model` | string | 模型名称。 |
 | `input_tokens` | integer | 输入 tokens。 |
 | `output_tokens` | integer | 输出 tokens。 |
-| `amount` | number | 扣费金额。 |
+| `amount` | number | 用量金额。独立统计按模型原价计算，不受用户折扣影响。 |
+| `key_type` | string | `public`、`dedicated`、`private_pool`，历史记录可为空字符串。 |
+| `billing_scope` | string | `standard` 表示标准计费，`private` 表示独立统计。 |
+| `debited_amount` | number | 此次请求实际扣减的余额，独立统计时为零。 |
 | `balance_after` | number | 当前认证用户扣费后的余额。 |
 | `request_id` | string | 与扣费关联的请求 ID。 |
 

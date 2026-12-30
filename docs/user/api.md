@@ -856,6 +856,8 @@ Send `Authorization: Bearer <API Key>` to CPA. Use the user session token to man
 | `dedicated` | `sk_private_` | OAuth creates a dedicated key for a single credential. |
 | `private_pool` | `sk_pool_` | Only private credentials owned by the signed-in user. |
 
+By default both private key types work at zero balance, even when public spending limits are exhausted. The report shows usage at model list prices without consuming credits or opening a public spending window. An administrator can enable standard charging for both types in [billing settings](../management/api.md#get-billingsettings). Public keys keep their existing rules.
+
 Generated prefixes help identify new keys. Existing keys and custom values keep working. Use the returned `key_type` for classification. Creating or changing a custom value with another type's reserved prefix returns `400 invalid_api_key_prefix`.
 
 ### Dedicated keys
@@ -880,7 +882,7 @@ Each user can opt into one private pool key to use several of their own OAuth ac
 
 Reading, rotating or deleting a missing key returns `404 not_found`. Users may create the key before connecting accounts. New credentials join automatically. Disabled and deleted credentials leave the eligible set. Deleting the last credential retains the pool key.
 
-Home applies the requested model, the pool key's own channel and model groups, and the existing billing, concurrency, session affinity and retry rules. If an account is cooling down or out of quota, Home can select another eligible member. An empty pool fails the request without falling back to public credentials or another user.
+Home applies the requested model, the pool key's own channel and model groups, and the existing concurrency, session affinity and retry rules. If an account is cooling down or out of quota, Home can select another eligible member. An empty pool fails the request without falling back to public credentials or another user.
 
 If one exit becomes unavailable, the pool key can still use eligible credentials on other exits.
 
@@ -1347,6 +1349,10 @@ Authorization: Bearer user.jwt.token
 {
   "overview": {
     "current_balance": 18.75,
+    "total_usage_amount": 1.25,
+    "private_usage_amount": 0,
+    "public_usage_amount": 1.25,
+    "debited_amount": 1.25,
     "today_spend": 1.25,
     "month_spend": 1.25,
     "top_models": [
@@ -1366,9 +1372,13 @@ Authorization: Bearer user.jwt.token
 | Field | Type | Description |
 | --- | --- | --- |
 | `current_balance` | number | Current authenticated user balance. |
-| `today_spend` | number | Spend value returned by the current billing overview query. |
-| `month_spend` | number | Spend value returned by the current billing overview query. |
-| `top_models[]` | array | Model spend entries with `id`, `label`, `amount`, and `request_count`. |
+| `total_usage_amount` | number | Rated usage in the selected range, including independent private requests. |
+| `private_usage_amount` | number | Usage of dedicated and private pool keys, including paid requests. |
+| `public_usage_amount` | number | Other usage, including historical records without key type information. |
+| `debited_amount` | number | Credits actually deducted by requests in this range. |
+| `today_spend` | number | Standard charges in the requested range, excluding independent usage. |
+| `month_spend` | number | Standard charges in the requested range, excluding independent usage. |
+| `top_models[]` | array | Models ranked by usage including independent private requests, with `id`, `label`, `amount`, and `request_count`. |
 
 ### GET `/billing/charges`
 
@@ -1404,6 +1414,9 @@ Authorization: Bearer user.jwt.token
       "input_tokens": 1000,
       "output_tokens": 500,
       "amount": 1.25,
+      "key_type": "public",
+      "billing_scope": "standard",
+      "debited_amount": 1.25,
       "balance_after": 18.75,
       "request_id": "req_xxx"
     }
@@ -1424,7 +1437,10 @@ Authorization: Bearer user.jwt.token
 | `model` | string | Model name. |
 | `input_tokens` | integer | Input tokens. |
 | `output_tokens` | integer | Output tokens. |
-| `amount` | number | Charged amount. |
+| `amount` | number | Usage value at the effective price. Independent usage uses list prices even if the user has a discount. |
+| `key_type` | string | `public`, `dedicated`, `private_pool` or empty for historical records. |
+| `billing_scope` | string | `standard` for regular billing or `private` for independent usage. |
+| `debited_amount` | number | Credits deducted by the request. Zero for independent usage. |
 | `balance_after` | number | Authenticated user's balance after the charge. |
 | `request_id` | string | Request ID associated with the charge. |
 

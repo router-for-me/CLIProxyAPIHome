@@ -410,7 +410,7 @@ func usageEpochColumn(id string) string {
 	}
 }
 
-// SumUserChargeAmountSince sums billing_charge.amount for a user since the given timestamp.
+// SumUserChargeAmountSince sums standard charges since the given timestamp.
 func (r *Repository) SumUserChargeAmountSince(ctx context.Context, userID uint, since time.Time) (float64, error) {
 	db, errDB := r.database()
 	if errDB != nil {
@@ -480,8 +480,9 @@ SELECT
 	COALESCE(SUM(CASE WHEN "billing_charge"."created_at" >= ? THEN "billing_charge"."amount" ELSE 0 END), 0) AS sum_30d
 FROM "billing_charge"
 WHERE "billing_charge"."user_id" = ?
+	AND "billing_charge"."billing_scope" = ?
 	AND "billing_charge"."created_at" >= ?
-`, s5h, s1d, s7d, s30d, userID, minSince).Scan(&row).Error
+`, s5h, s1d, s7d, s30d, userID, BillingScopeStandard, minSince).Scan(&row).Error
 	if errScan != nil {
 		return nil, errScan
 	}
@@ -828,6 +829,8 @@ func normalizeResetWindows(windows []string) ([]string, error) {
 	return out, nil
 }
 
+var errUserCreditsInsufficient = fmt.Errorf("%s: %s", homeerrors.TypeUserCreditsInsufficient, homeerrors.MessageUserCreditsInsufficient)
+
 // ensureAPIKeyUserBillingAllowed enforces credits and period limits for a user-owned API key.
 // first_use windows open on the first billable charge, not on dispatch probes.
 func ensureAPIKeyUserBillingAllowed(ctx context.Context, db *gorm.DB, record *APIKeyRecord) error {
@@ -852,9 +855,18 @@ func ensureAPIKeyUserBillingAllowed(ctx context.Context, db *gorm.DB, record *AP
 	if user.Disabled {
 		return gorm.ErrRecordNotFound
 	}
+	if record.IsPrivate() {
+		settings, errSettings := dispatchBillingSettings(ctx, db, true)
+		if errSettings != nil {
+			return errSettings
+		}
+		if !settings.ChargePrivateCredentials {
+			return nil
+		}
+	}
 	defaultUserPeriodLimitFields(&user)
 	if !user.CreditsUnlimited && user.Credits <= 0 {
-		return fmt.Errorf("%s: %s", homeerrors.TypeUserCreditsInsufficient, homeerrors.MessageUserCreditsInsufficient)
+		return errUserCreditsInsufficient
 	}
 	if !userPeriodLimitsEnabled(&user) {
 		return nil

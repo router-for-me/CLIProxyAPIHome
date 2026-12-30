@@ -143,6 +143,48 @@ func TestUserBillingOverviewUsesAuthenticatedUserOnly(t *testing.T) {
 	}
 }
 
+func TestUserBillingSeparatesPrivateUsageAndDebits(t *testing.T) {
+	t.Parallel()
+	handler, closeRepo := newUserBillingTestHandler(t)
+	defer closeRepo()
+	owner, _ := seedUserBillingCharges(t, handler)
+	ctx := t.Context()
+	key := "sk_pool_billing_test"
+	if _, errCreate := handler.repo.CreateAPIKeyForUser(ctx, owner.ID, cluster.APIKeyUserUpdate{PrivatePool: true, APIKey: &key}); errCreate != nil {
+		t.Fatal(errCreate)
+	}
+	payload := `{"timestamp":"2026-06-10T02:00:00Z","provider":"openai","model":"gpt-4.1-mini","api_key":"sk_pool_billing_test","request_id":"req-private","tokens":{"input_tokens":30,"total_tokens":30}}`
+	if _, errUsage := handler.repo.AppendUsage(ctx, payload, "192.0.2.1"); errUsage != nil {
+		t.Fatal(errUsage)
+	}
+	if errDelete := handler.repo.DeleteUserPrivatePoolKey(ctx, owner.ID); errDelete != nil {
+		t.Fatal(errDelete)
+	}
+	token := createUserBillingBearerToken(t, handler, owner.ID)
+	for _, path := range []string{"/billing/overview", "/billing/charges"} {
+		resp := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(resp)
+		c.Request = httptest.NewRequest(http.MethodGet, path, nil)
+		c.Request.Header.Set("Authorization", "Bearer "+token)
+		if path == "/billing/overview" {
+			handler.CurrentUserBillingOverview(c)
+			got := decodeUserBillingOverview(t, resp).Overview
+			if got.CurrentBalance != 99 || got.TotalUsageAmount != 2 || got.PrivateUsageAmount != 1 || got.PublicUsageAmount != 1 ||
+				got.DebitedAmount != 1 || got.TodaySpend != 1 || len(got.TopModels) != 1 || got.TopModels[0].Amount != 2 {
+				t.Fatalf("mixed overview = %+v", got)
+			}
+		} else {
+			handler.ListCurrentUserBillingCharges(c)
+			got := decodeUserBillingChargeList(t, resp)
+			if len(got.Items) != 2 || got.Items[0].KeyType != "private_pool" || got.Items[0].BillingScope != "private" ||
+				got.Items[0].Amount != 1 || got.Items[0].DebitedAmount != 0 || got.Items[0].BalanceAfter != 99 ||
+				got.Items[1].KeyType != "public" || got.Items[1].BillingScope != "standard" || got.Items[1].DebitedAmount != 1 {
+				t.Fatal("usage and debits did not survive key deletion")
+			}
+		}
+	}
+}
+
 func TestUserBillingRoutesRegistered(t *testing.T) {
 	t.Parallel()
 
@@ -373,6 +415,9 @@ type userBillingChargeListPayload struct {
 }
 
 type userBillingChargePayload struct {
+	KeyType       string          `json:"key_type"`
+	BillingScope  string          `json:"billing_scope"`
+	DebitedAmount float64         `json:"debited_amount"`
 	RequestID     string          `json:"request_id"`
 	APIKey        json.RawMessage `json:"api_key"`
 	APIKeyMasked  json.RawMessage `json:"api_key_masked"`
@@ -397,6 +442,13 @@ type userBillingChargePayload struct {
 
 type userBillingOverviewPayload struct {
 	Overview struct {
+		TotalUsageAmount   float64 `json:"total_usage_amount"`
+		PrivateUsageAmount float64 `json:"private_usage_amount"`
+		PublicUsageAmount  float64 `json:"public_usage_amount"`
+		DebitedAmount      float64 `json:"debited_amount"`
+		TopModels          []struct {
+			Amount float64 `json:"amount"`
+		} `json:"top_models"`
 		CurrentBalance float64 `json:"current_balance"`
 		TodaySpend     float64 `json:"today_spend"`
 		MonthSpend     float64 `json:"month_spend"`
