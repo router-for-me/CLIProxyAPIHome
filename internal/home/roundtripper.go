@@ -53,10 +53,10 @@ func (p *defaultRoundTripperProvider) RoundTripperFor(auth *coreauth.Auth) http.
 	return transport
 }
 
-// Public Claude grants use the SDK's own TLS transport. Private grants
-// require the same explicit SOCKS5 transport as every other provider.
+// Unassigned public Claude grants use the SDK's own TLS transport.
+// All pool assignments require an explicit SOCKS5 transport.
 func (p *defaultRoundTripperProvider) GrantRoundTripperFor(a *coreauth.Auth) http.RoundTripper {
-	if a != nil && a.OwnerUserID == nil && strings.EqualFold(a.Provider, "claude") {
+	if a != nil && !a.RequiresPoolProxy() && strings.EqualFold(a.Provider, "claude") {
 		return nil
 	}
 	return p.RoundTripperFor(a)

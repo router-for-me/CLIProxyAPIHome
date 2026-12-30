@@ -117,9 +117,13 @@ func Register(group *gin.RouterGroup, handler *Handler) {
 	private.PATCH("/credentials/:id", handler.changeCredential)
 	private.DELETE("/credentials/:id", handler.changeCredential)
 	private.POST("/credentials/:id/quota", handler.collectCredentialQuota)
-	private.GET("/credentials/:id/key", handler.credentialKey)
-	private.POST("/credentials/:id/key/rotate", handler.credentialKey)
+	private.GET("/credentials/:id/key", handler.readPrivateKey)
+	private.POST("/credentials/:id/key/rotate", handler.rotatePrivateKey)
 	private.POST("/credentials/:id/reauthorize", handler.startOAuth)
+	private.GET("/private-pool/key", handler.readPrivateKey)
+	private.POST("/private-pool/key", handler.createPrivatePoolKey)
+	private.POST("/private-pool/key/rotate", handler.rotatePrivateKey)
+	private.DELETE("/private-pool/key", handler.deletePrivatePoolKey)
 	private.POST("/oauth/start", handler.startOAuth)
 	private.POST("/oauth/callback", handler.completeOAuth)
 	private.GET("/oauth/status", handler.oauthStatus)
@@ -504,7 +508,7 @@ func (h *Handler) CreateAPIKey(c *gin.Context) {
 	}
 	key := body.apiKeyValue()
 	if key == "" {
-		generated, errGenerate := generateAPIKey()
+		generated, errGenerate := generateAPIKey(cluster.APIKeyPublic)
 		if errGenerate != nil {
 			respondError(c, http.StatusInternalServerError, "api_key_generate_failed", errGenerate)
 			return
@@ -850,7 +854,7 @@ func (h *Handler) userResponseWithPasskeys(record *cluster.UserRecord) gin.H {
 func apiKeyRecordsResponse(c *gin.Context, records []cluster.APIKeyRecord) ([]gin.H, bool) {
 	items := make([]gin.H, 0, len(records))
 	for i := range records {
-		if records[i].AuthID != nil {
+		if records[i].IsPrivate() {
 			continue
 		}
 		item, ok := apiKeyRecordResponse(c, &records[i])
@@ -878,6 +882,7 @@ func apiKeyRecordResponse(c *gin.Context, record *cluster.APIKeyRecord) (gin.H, 
 	}
 	return gin.H{
 		"id":           record.ID,
+		"key_type":     entry.KeyType,
 		"api-key":      entry.APIKey,
 		"api_key":      entry.APIKey,
 		"channels":     channels,
@@ -972,6 +977,10 @@ func respondUserError(c *gin.Context, code string, err error) {
 }
 
 func respondAPIKeyWriteError(c *gin.Context, code string, err error) {
+	if errors.Is(err, cluster.ErrAPIKeyPrefix) {
+		respondError(c, http.StatusBadRequest, "invalid_api_key_prefix", err)
+		return
+	}
 	if errors.Is(err, cluster.ErrPrivateCredential) {
 		respondError(c, http.StatusConflict, "dedicated_api_key", err)
 		return
@@ -1081,12 +1090,16 @@ func apiKeyIDFromRequest(c *gin.Context, body apiKeyRequest) (uint, bool) {
 	return 0, true
 }
 
-func generateAPIKey() (string, error) {
+func generateAPIKey(kind cluster.APIKeyType) (string, error) {
+	prefix := kind.Prefix()
+	if prefix == "" {
+		return "", fmt.Errorf("unknown API key type")
+	}
 	token, errToken := randomToken(randomTokenBytes)
 	if errToken != nil {
 		return "", errToken
 	}
-	return "cpah_" + token, nil
+	return prefix + token, nil
 }
 
 func bearerToken(c *gin.Context) string {

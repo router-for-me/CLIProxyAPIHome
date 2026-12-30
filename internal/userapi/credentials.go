@@ -29,6 +29,8 @@ func credentialError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		respondError(c, http.StatusNotFound, "not_found", nil)
+	case errors.Is(err, cluster.ErrAPIKeyExists):
+		respondError(c, http.StatusConflict, "api_key_exists", nil)
 	case errors.Is(err, cluster.ErrAccountConflict):
 		respondError(c, http.StatusConflict, "account_conflict", nil)
 	case errors.Is(err, cluster.ErrUserOAuthLimit):
@@ -68,7 +70,7 @@ func credentialResponse(item cluster.UserCredential) gin.H {
 	}
 	return gin.H{"id": a.ID, "name": firstNonEmpty(email, username, userName, item.AccountID, a.Provider), "provider": a.Provider, "account_id": item.AccountID,
 		"status": a.Status, "disabled": a.Disabled, "service_available": item.ServiceAvailable, "created_at": a.CreatedAt,
-		"last_refreshed_at": refreshed, "api_key_id": item.Key.ID, "masked_key": masked, "quota": quotaResponse(item.Quota)}
+		"last_refreshed_at": refreshed, "api_key_id": item.Key.ID, "key_type": cluster.APIKeyDedicated, "masked_key": masked, "quota": quotaResponse(item.Quota)}
 }
 
 func (h *Handler) readCredentials(c *gin.Context) {
@@ -151,26 +153,63 @@ func (h *Handler) refreshCredential(ctx context.Context, id string) {
 	}
 }
 
-func (h *Handler) credentialKey(c *gin.Context) {
+func respondPrivateKey(c *gin.Context, key *cluster.APIKeyRecord, err error) {
+	if err != nil {
+		credentialError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"id": key.ID, "key_type": key.KeyType(), "api_key": key.APIKey})
+}
+
+func (h *Handler) readPrivateKey(c *gin.Context) {
 	ctx, cancel := requestContext(c)
 	defer cancel()
 	owner := c.GetUint(credentialOwner)
-	id := c.Param("id")
-	var key *cluster.APIKeyRecord
-	var errKey error
-	if c.Request.Method == http.MethodPost {
-		next, errGenerate := generateAPIKey()
-		if errGenerate != nil {
-			credentialError(c, errGenerate)
-			return
-		}
-		key, errKey = h.repo.UpdateAPIKeyForUser(ctx, owner, 0, "", cluster.APIKeyUserUpdate{CredentialID: id, APIKey: &next})
-	} else {
-		key, errKey = h.repo.UserCredentialKey(ctx, owner, id)
-	}
-	if errKey != nil {
-		credentialError(c, errKey)
+	if id := c.Param("id"); id != "" {
+		key, errRead := h.repo.UserCredentialKey(ctx, owner, id)
+		respondPrivateKey(c, key, errRead)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"id": key.ID, "api_key": key.APIKey})
+	key, errRead := h.repo.UserPrivatePoolKey(ctx, owner)
+	respondPrivateKey(c, key, errRead)
+}
+
+func (h *Handler) createPrivatePoolKey(c *gin.Context) {
+	next, errGenerate := generateAPIKey(cluster.APIKeyPrivatePool)
+	if errGenerate != nil {
+		credentialError(c, errGenerate)
+		return
+	}
+	ctx, cancel := requestContext(c)
+	defer cancel()
+	key, errCreate := h.repo.CreateAPIKeyForUser(ctx, c.GetUint(credentialOwner), cluster.APIKeyUserUpdate{PrivatePool: true, APIKey: &next})
+	respondPrivateKey(c, key, errCreate)
+}
+
+func (h *Handler) rotatePrivateKey(c *gin.Context) {
+	id := c.Param("id")
+	kind := cluster.APIKeyDedicated
+	if id == "" {
+		kind = cluster.APIKeyPrivatePool
+	}
+	next, errGenerate := generateAPIKey(kind)
+	if errGenerate != nil {
+		credentialError(c, errGenerate)
+		return
+	}
+	ctx, cancel := requestContext(c)
+	defer cancel()
+	update := cluster.APIKeyUserUpdate{CredentialID: id, PrivatePool: kind == cluster.APIKeyPrivatePool, APIKey: &next}
+	key, errRotate := h.repo.UpdateAPIKeyForUser(ctx, c.GetUint(credentialOwner), 0, "", update)
+	respondPrivateKey(c, key, errRotate)
+}
+
+func (h *Handler) deletePrivatePoolKey(c *gin.Context) {
+	ctx, cancel := requestContext(c)
+	defer cancel()
+	if errDelete := h.repo.DeleteUserPrivatePoolKey(ctx, c.GetUint(credentialOwner)); errDelete != nil {
+		credentialError(c, errDelete)
+		return
+	}
+	respondOK(c)
 }

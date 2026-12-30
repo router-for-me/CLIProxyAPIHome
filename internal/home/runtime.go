@@ -1191,6 +1191,14 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 			if errVerify := verifier.VerifyPrivateDispatch(ctx, concurrencyCtx.callerAPIKey, auth); errVerify != nil {
 				return nil, errVerify
 			}
+		} else if guard, ok := r.clusterAdapter.(interface {
+			VerifyPublicDispatch(context.Context, *coreauth.Auth) error
+		}); ok {
+			if errVerify := guard.VerifyPublicDispatch(ctx, auth); errVerify != nil {
+				return nil, errVerify
+			}
+		} else if auth.PoolProxyID != "" {
+			return nil, &coreauth.Error{Code: "auth_unavailable", Message: "Credential unavailable", HTTPStatus: http.StatusServiceUnavailable}
 		}
 		upstreamModel := strings.TrimSpace(decision.UpstreamModel)
 		if upstreamModel == "" {

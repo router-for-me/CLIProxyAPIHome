@@ -32,9 +32,9 @@ func (r *Repository) BeginUserOAuth(ctx context.Context, userID uint, provider, 
 		if errUser := tx.Select("id").Where("id = ? AND disabled = ?", userID, false).Take(&owner).Error; errUser != nil {
 			return errUser
 		}
+		var target AuthRecord
 		if authID != "" {
-			var target AuthRecord
-			if errTarget := tx.Select("provider").Where("uuid = ? AND user_id = ?", authID, userID).Take(&target).Error; errTarget != nil {
+			if errTarget := tx.Select("provider", "proxy_id").Where("uuid = ? AND user_id = ?", authID, userID).Take(&target).Error; errTarget != nil {
 				return errTarget
 			}
 			if provider != "" && provider != target.Provider {
@@ -58,41 +58,28 @@ func (r *Repository) BeginUserOAuth(ctx context.Context, userID uint, provider, 
 		}
 		session = created
 		session.UserID, session.AuthID, session.Status = &userID, authID, "starting"
-		var b UserProxyBinding
-		if errBinding := tx.Where("user_id = ?", userID).Limit(1).Find(&b).Error; errBinding != nil {
-			return errBinding
-		}
-		if b.UserID == 0 || (b.Status == ProxyReserved && (b.ReservedUntil == nil || !b.ReservedUntil.After(now))) {
-			// A lost binding cannot silently redirect existing credentials to a new exit.
-			var count int64
-			if errCount := tx.Model(&AuthRecord{}).Where("user_id = ?", userID).Count(&count).Error; errCount != nil {
-				return errCount
+		var p *ProxyPoolRecord
+		var errPick error
+		if authID != "" {
+			p, errPick = availableProxy(tx, target.ProxyID)
+		} else {
+			var hint UserProxyBinding
+			if errHint := tx.Where("user_id = ?", userID).Limit(1).Find(&hint).Error; errHint != nil {
+				return errHint
 			}
-			if count > 0 {
+			if hint.Status == ProxyUnbound {
 				return ErrProxyUnavailable
 			}
-			p, errPick := selectUserProxy(tx, now, "")
-			if errPick != nil {
-				return errPick
+			requested := ""
+			if active == 0 && hint.Status == ProxyBound {
+				requested = hint.ProxyID
 			}
-			b.UserID, b.ProxyID, b.Status = userID, p.ID, ProxyReserved
-			raw = p.ProxyURL
-		} else {
-			p, errGet := userProxy(tx, userID, ProxyReserved, now)
-			if errGet != nil {
-				return errGet
-			}
-			raw = p.ProxyURL
+			p, errPick = selectCredentialProxy(tx, now, requested, 1)
 		}
-		if b.Status == ProxyReserved {
-			if b.ReservedUntil == nil || b.ReservedUntil.Before(session.ExpiresAt) {
-				b.ReservedUntil = &session.ExpiresAt
-			}
-			if errSave := tx.Save(&b).Error; errSave != nil {
-				return errSave
-			}
+		if errPick != nil {
+			return errPick
 		}
-		session.ProxyID = b.ProxyID
+		session.ProxyID, raw = p.ID, p.ProxyURL
 		return tx.Create(session).Error
 	})
 	if errTx != nil {
@@ -123,9 +110,6 @@ func (r *Repository) PrepareUserOAuth(ctx context.Context, userID uint, state st
 		}
 		if result.RowsAffected != 1 {
 			return ErrOAuthSessionNotPending
-		}
-		if len(deadline) > 0 {
-			return updateUserReservation(tx, userID, now)
 		}
 		return nil
 	})
@@ -159,12 +143,20 @@ func userLogin(tx *gorm.DB, userID uint, state, status string, now time.Time) (*
 	if s.Status != status {
 		return nil, nil, ErrOAuthSessionNotPending
 	}
-	p, errProxy := userProxy(tx, userID, ProxyReserved, now)
+	owner := tx.Model(&UserRecord{}).Where("id = ? AND disabled = ?", userID, false)
+	if s.AuthID != "" {
+		owner = owner.Where("EXISTS (?)", tx.Model(&AuthRecord{}).Select("1").Where("uuid = ? AND user_id = ? AND proxy_id = ?", s.AuthID, userID, s.ProxyID))
+	}
+	var count int64
+	if errOwner := owner.Count(&count).Error; errOwner != nil {
+		return nil, nil, errOwner
+	}
+	if count != 1 {
+		return nil, nil, ErrProxyUnavailable
+	}
+	p, errProxy := availableProxy(tx, s.ProxyID)
 	if errProxy != nil {
 		return nil, nil, errProxy
-	}
-	if p.ID != s.ProxyID {
-		return nil, nil, ErrProxyUnavailable
 	}
 	return &s, p, nil
 }
@@ -208,28 +200,8 @@ func (r *Repository) FinishUserOAuth(ctx context.Context, userID uint, state str
 			status = "cancelled"
 		}
 		result := tx.Model(&OAuthSessionRecord{}).Where("state = ? AND user_id = ? AND status IN ?", state, userID, activeUserLogins).Updates(map[string]any{"status": status, "data": nil})
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return nil
-		}
-		return updateUserReservation(tx, userID, now)
+		return result.Error
 	})
-}
-
-func updateUserReservation(tx *gorm.DB, userID uint, now time.Time) error {
-	// The longest live session determines the reservation expiry.
-	var last OAuthSessionRecord
-	if errLast := tx.Select("expires_at").Where("user_id = ? AND status IN ? AND expires_at > ?", userID, activeUserLogins, now).
-		Order("expires_at DESC").Limit(1).Find(&last).Error; errLast != nil {
-		return errLast
-	}
-	query := tx.Where("user_id = ? AND status = ?", userID, ProxyReserved)
-	if last.ExpiresAt.IsZero() {
-		return query.Delete(&UserProxyBinding{}).Error
-	}
-	return query.Model(&UserProxyBinding{}).Update("reserved_until", last.ExpiresAt).Error
 }
 
 func cancelUserLogins(tx *gorm.DB, userID uint, now time.Time) error {
@@ -237,7 +209,7 @@ func cancelUserLogins(tx *gorm.DB, userID uint, now time.Time) error {
 		Updates(map[string]any{"status": "cancelled", "data": nil, "updated_at": now}).Error; errUpdate != nil {
 		return errUpdate
 	}
-	return tx.Where("user_id = ? AND status = ?", userID, ProxyReserved).Delete(&UserProxyBinding{}).Error
+	return nil
 }
 
 func cancelProxyLogins(tx *gorm.DB, proxyIDs []string, now time.Time) error {
@@ -245,7 +217,7 @@ func cancelProxyLogins(tx *gorm.DB, proxyIDs []string, now time.Time) error {
 		Updates(map[string]any{"status": "cancelled", "data": nil, "updated_at": now}).Error; errUpdate != nil {
 		return errUpdate
 	}
-	return tx.Where("proxy_id IN ? AND status = ?", proxyIDs, ProxyReserved).Delete(&UserProxyBinding{}).Error
+	return nil
 }
 
 func (r *Repository) PurgeUserOAuth(ctx context.Context, _ time.Time, limit int) (int64, error) {
@@ -257,9 +229,7 @@ func (r *Repository) PurgeUserOAuth(ctx context.Context, _ time.Time, limit int)
 			return result.Error
 		}
 		count = result.RowsAffected
-		active := tx.Model(&OAuthSessionRecord{}).Select("1").
-			Where("user_id = user_proxy_binding.user_id AND proxy_id = user_proxy_binding.proxy_id AND status IN ? AND expires_at > ?", activeUserLogins, now)
-		return tx.Where("status = ? AND (reserved_until IS NULL OR reserved_until <= ? OR NOT EXISTS (?))", ProxyReserved, now, active).Delete(&UserProxyBinding{}).Error
+		return nil
 	})
 	return count, errTx
 }
@@ -408,19 +378,16 @@ func (r *Repository) CompleteUserOAuth(ctx context.Context, userID uint, state s
 		if errCheck := checkAccountIdentity(tx, auth, s.AuthID != "", now); errCheck != nil {
 			return errCheck
 		}
-		bound := tx.Model(&UserProxyBinding{}).Where("user_id = ? AND proxy_id = ?", userID, p.ID).Updates(map[string]any{"status": ProxyBound, "reserved_until": nil})
-		if bound.Error != nil {
-			return bound.Error
-		}
-		if bound.RowsAffected != 1 {
-			return ErrProxyUnavailable
+		auth.PoolProxyID = p.ID
+		if errHint := tx.Where("user_id = ? AND status = ?", userID, ProxyBound).Delete(&UserProxyBinding{}).Error; errHint != nil {
+			return errHint
 		}
 		if _, errSave := NewRepository(tx).UpsertAuth(ctx, auth, "upsert"); errSave != nil {
 			return errSave
 		}
 		if s.AuthID == "" {
 			entry := APIKeyRecord{AuthID: &auth.ID, UserID: &userID, APIKey: key, Channels: emptyAPIKeyChannelsJSON(), ModelGroups: emptyAPIKeyModelGroupsJSON()}
-			if errKey := tx.Create(&entry).Error; errKey != nil {
+			if errKey := insertAPIKey(tx, &entry); errKey != nil {
 				return errKey
 			}
 			if errEvent := appendEvent(tx, "config", "upsert", configAPIKeysRootKey, now.UnixNano()); errEvent != nil {

@@ -81,6 +81,16 @@ func finishPrivateLogin(t *testing.T, r *Repository, user uint, id string) strin
 	return proxy
 }
 
+func privateTestPoolKey(t *testing.T, r *Repository, user uint) *APIKeyRecord {
+	t.Helper()
+	secret := fmt.Sprintf("sk_pool_fixture_%d", user)
+	key, errCreate := r.CreateAPIKeyForUser(t.Context(), user, APIKeyUserUpdate{PrivatePool: true, APIKey: &secret})
+	if errCreate != nil || key.KeyType() != APIKeyPrivatePool || key.AuthID != nil {
+		t.Fatalf("create private pool: %v", errCreate)
+	}
+	return key
+}
+
 func checkOccupancy(t *testing.T, r *Repository, id string, bound, reserved, creds int) {
 	t.Helper()
 	counts, errCount := r.ProxyOccupancy(t.Context())
@@ -105,14 +115,14 @@ func TestPrivateOAuthHundredUsers(t *testing.T) {
 			t.Fatalf("import %v: %v", result, errImport)
 		}
 		var first uint
-		var address string
+
 		for i := range 100 {
 			name := fmt.Sprintf("owner-%03d", i)
 			owner := privateTestUser(t, r, name)
-			proxy := finishPrivateLogin(t, r, owner, name)
+			finishPrivateLogin(t, r, owner, name)
 			if i == 0 {
 				first = owner
-				address = proxy
+
 			}
 		}
 		counts, errCount := r.ProxyOccupancy(ctx)
@@ -124,9 +134,7 @@ func TestPrivateOAuthHundredUsers(t *testing.T) {
 				t.Fatalf("unbalanced: %+v", o)
 			}
 		}
-		if got := finishPrivateLogin(t, r, first, "extra"); got != address {
-			t.Fatal("new credential switched proxy")
-		}
+		finishPrivateLogin(t, r, first, "extra")
 		var keys []APIKeyRecord
 		if errKeys := r.db.Where("auth_id IS NOT NULL").Find(&keys).Error; errKeys != nil || len(keys) != 101 {
 			t.Fatalf("keys=%d: %v", len(keys), errKeys)
@@ -138,10 +146,14 @@ func TestPrivateOAuthHundredUsers(t *testing.T) {
 			}
 		}
 		info, errInfo := r.UserProxyInfo(ctx, 0, "")
-		if errInfo != nil || len(info) != 100 || info[first].CredentialCount != 2 || info[first].Status != ProxyBound {
+		if errInfo != nil || len(info) != 100 || info[first].CredentialCount != 2 || len(info[first].Assignments) != 2 {
 			t.Fatalf("invalid assignment summary: %v", errInfo)
 		}
-		checkOccupancy(t, r, info[first].ProxyID, 10, 0, 11)
+		extra, _, errExtra := r.GetAuth(ctx, "extra")
+		if errExtra != nil {
+			t.Fatal(errExtra)
+		}
+		checkOccupancy(t, r, extra.PoolProxyID, 11, 0, 11)
 	})
 }
 
@@ -196,11 +208,18 @@ func TestPrivateOAuthConcurrentReservation(t *testing.T) {
 			t.Fatalf("won=%d, capacity=1", len(winners))
 		}
 		winner := winners[0]
+		if _, _, errFull := r.BeginUserOAuth(ctx, winner.owner, "codex", "same-owner-full", ""); !errors.Is(errFull, ErrProxyCapacity) {
+			t.Fatalf("second credential reused a reservation: %v", errFull)
+		}
+		capacity := maxActiveUserLogins + 1
+		if _, errRaise := r.PatchProxyPoolItem(ctx, p.ID, ProxyPoolPatch{MaxUsers: &capacity}); errRaise != nil {
+			t.Fatal(errRaise)
+		}
 		more := race(winner.owner)
 		if len(more) != maxActiveUserLogins-1 {
-			t.Fatalf("shared reservations=%d", len(more))
+			t.Fatalf("independent reservations=%d", len(more))
 		}
-		checkOccupancy(t, r, p.ID, 0, 1, 0)
+		checkOccupancy(t, r, p.ID, 0, maxActiveUserLogins, 0)
 		if errPrepare := r.PrepareUserOAuth(ctx, winner.owner, winner.state, map[string]any{"code_verifier": "value"}); errPrepare != nil {
 			t.Fatal(errPrepare)
 		}
@@ -238,23 +257,24 @@ func TestPrivateOAuthConcurrentReservation(t *testing.T) {
 		}
 		checkOccupancy(t, r, p.ID, 1, 0, 1)
 		if result := finishPrivateLogin(t, r, winner.owner, "second"); result != p.ProxyURL {
-			t.Fatal("bound user changed exit when full")
+			t.Fatal("unexpected exit for new credential")
 		}
-		checkOccupancy(t, r, p.ID, 1, 0, 2)
+		checkOccupancy(t, r, p.ID, 2, 0, 2)
 	})
 }
 
 func TestPrivateOAuthProviderDeadlines(t *testing.T) {
 	testCredentialStores(t, func(t *testing.T, r *Repository) {
 		ctx := t.Context()
-		p := privateTestProxy(t, r, 1, 1, 0)
+		p := privateTestProxy(t, r, 1, 2, 0)
 		owner := privateTestUser(t, r, "owner")
 		reservedUntil := func(want time.Time) {
 			t.Helper()
-			var binding UserProxyBinding
-			if errRead := r.db.Where("user_id = ?", owner).Take(&binding).Error; errRead != nil {
+			info, errRead := r.UserProxyInfo(ctx, owner, "")
+			if errRead != nil {
 				t.Fatal(errRead)
 			}
+			binding := info[owner]
 			if binding.ProxyID != p.ID || binding.Status != ProxyReserved || binding.ReservedUntil == nil || !binding.ReservedUntil.Equal(want) {
 				t.Fatalf("reservation deadline = %v, want %v", binding.ReservedUntil, want)
 			}
@@ -282,6 +302,7 @@ func TestPrivateOAuthProviderDeadlines(t *testing.T) {
 			t.Fatal(errPrepare)
 		}
 		reservedUntil(longDeadline)
+		checkOccupancy(t, r, p.ID, 0, 2, 0)
 		if errCancel := r.FinishUserOAuth(ctx, owner, long.State, true); errCancel != nil {
 			t.Fatal(errCancel)
 		}
@@ -331,9 +352,7 @@ func TestPrivateOAuthExpiryAndLoad(t *testing.T) {
 		if errExpire := r.db.Model(&OAuthSessionRecord{}).Where("user_id IS NOT NULL").Update("expires_at", now).Error; errExpire != nil {
 			t.Fatal(errExpire)
 		}
-		if errExpire := r.db.Model(&UserProxyBinding{}).Where("status = ?", ProxyReserved).Update("reserved_until", now).Error; errExpire != nil {
-			t.Fatal(errExpire)
-		}
+		checkOccupancy(t, r, a.ID, 0, 0, 0)
 		if n, errPurge := NewRepository(r.db).PurgeUserOAuth(ctx, now, 20); errPurge != nil || n != 6 {
 			t.Fatalf("purge=%d: %v", n, errPurge)
 		}
@@ -346,7 +365,8 @@ func TestPrivateOAuthExpiryAndLoad(t *testing.T) {
 		if errFinish := r.FinishUserOAuth(ctx, owner, "x", false); errFinish != nil {
 			t.Fatal(errFinish)
 		}
-		checkOccupancy(t, r, b.ID, 0, 1, 0)
+		checkOccupancy(t, r, a.ID, 0, 1, 0)
+		checkOccupancy(t, r, b.ID, 0, 0, 0)
 		if errCancel := r.FinishUserOAuth(ctx, owner, "y", true); errCancel != nil {
 			t.Fatal(errCancel)
 		}
@@ -388,7 +408,7 @@ func TestPrivateKeyIsolationAndReauthorization(t *testing.T) {
 		finishPrivateLogin(t, r, first, "alpha")
 		finishPrivateLogin(t, r, first, "beta")
 		finishPrivateLogin(t, r, second, "gamma")
-		checkOccupancy(t, r, p.ID, 2, 0, 3)
+		checkOccupancy(t, r, p.ID, 3, 0, 3)
 		for _, id := range []string{"alpha", "beta", "gamma"} {
 			assertPrivateScope(t, ctx, r, "key-"+id, id)
 		}
@@ -480,7 +500,7 @@ func TestPrivateKeyIsolationAndReauthorization(t *testing.T) {
 				t.Fatal(errDelete)
 			}
 		}
-		checkOccupancy(t, r, p.ID, 2, 0, 1)
+		checkOccupancy(t, r, p.ID, 1, 0, 1)
 		for _, key := range []string{next, "key-beta"} {
 			if valid, errValid := r.ValidateAPIKey(ctx, key); valid || errValid != nil {
 				t.Fatalf("deleted key valid: %v", errValid)
@@ -489,7 +509,7 @@ func TestPrivateKeyIsolationAndReauthorization(t *testing.T) {
 		if errOwner := r.DeleteUser(ctx, second); errOwner != nil {
 			t.Fatal(errOwner)
 		}
-		checkOccupancy(t, r, p.ID, 1, 0, 0)
+		checkOccupancy(t, r, p.ID, 0, 0, 0)
 		assertPrivateScope(t, ctx, r, "legacy", "public")
 		if valid, errValid := r.ValidateAPIKey(ctx, "key-gamma"); valid || errValid != nil {
 			t.Fatalf("deleted user key valid: %v", errValid)
@@ -500,7 +520,7 @@ func TestPrivateKeyIsolationAndReauthorization(t *testing.T) {
 func TestPrivateProviderOwnership(t *testing.T) {
 	testCredentialStores(t, func(t *testing.T, r *Repository) {
 		ctx := t.Context()
-		p := privateTestProxy(t, r, 1, 5, 0)
+		p := privateTestProxy(t, r, 1, 16, 0)
 		owner, other := privateTestUser(t, r, "owner"), privateTestUser(t, r, "other")
 		for _, tc := range []struct{ provider, field string }{
 			{"codex", "account_id"}, {"claude", "account_uuid"}, {"antigravity", "antigravity_account_binding"},
@@ -607,6 +627,9 @@ func TestPrivateLegacyCodexAccounts(t *testing.T) {
 			claimPrivateLogin(t, r, owner, account, "")
 			if errLogin := r.CompleteUserOAuth(ctx, owner, account, privateTestAuth("other", account), "unused"); !errors.Is(errLogin, ErrAccountConflict) {
 				t.Fatalf("duplicate public account via %s: %v", field, errLogin)
+			}
+			if errFinish := r.FinishUserOAuth(ctx, owner, account, false); errFinish != nil {
+				t.Fatal(errFinish)
 			}
 			legacy.Metadata[field] = "Owned"
 			if _, errImport := r.UpsertAuth(ctx, legacy, "upsert"); !errors.Is(errImport, ErrAccountConflict) {
@@ -798,6 +821,7 @@ func TestPrivateProxyMigrationAndHealth(t *testing.T) {
 		owner := privateTestUser(t, r, "owner")
 		a := privateTestProxy(t, r, 1, 1, 1)
 		finishPrivateLogin(t, r, owner, "alpha")
+		pool := privateTestPoolKey(t, r, owner)
 		original, _, errGet := r.GetAuth(ctx, "alpha")
 		if errGet != nil {
 			t.Fatal(errGet)
@@ -809,9 +833,9 @@ func TestPrivateProxyMigrationAndHealth(t *testing.T) {
 		if errVerify := other.VerifyPrivateDispatch(ctx, "unrelated", original); errVerify == nil {
 			t.Fatal("unrelated key accepted")
 		}
-		b := privateTestProxy(t, r, 2, 1, 99)
-		if raw := finishPrivateLogin(t, r, owner, "beta"); raw != a.ProxyURL {
-			t.Fatal("new proxy changed an assignment")
+		b := privateTestProxy(t, r, 2, 2, 99)
+		if raw := finishPrivateLogin(t, r, owner, "beta"); raw != b.ProxyURL {
+			t.Fatal("second credential did not use the other available exit")
 		}
 		zero := 0
 		if _, errPatch := r.PatchProxyPoolItem(ctx, a.ID, ProxyPoolPatch{MaxUsers: &zero}); errPatch != nil {
@@ -823,7 +847,7 @@ func TestPrivateProxyMigrationAndHealth(t *testing.T) {
 			t.Fatal(errBind)
 		}
 		checkOccupancy(t, r, a.ID, 0, 0, 0)
-		checkOccupancy(t, r, b.ID, 1, 0, 2)
+		checkOccupancy(t, r, b.ID, 2, 0, 2)
 		if errRebind := r.SetUserProxy(ctx, owner, a.ID); !errors.Is(errRebind, ErrProxyCapacity) {
 			t.Fatalf("bound to full proxy: %v", errRebind)
 		}
@@ -832,6 +856,9 @@ func TestPrivateProxyMigrationAndHealth(t *testing.T) {
 		}
 		if errOld := other.VerifyPrivateDispatch(ctx, "key-alpha", original); errOld == nil {
 			t.Fatal("stale adapter dispatched old proxy")
+		}
+		if errOld := other.VerifyPrivateDispatch(ctx, pool.APIKey, original); errOld == nil {
+			t.Fatal("pool dispatched through the previous exit")
 		}
 		if errCallback := r.CompleteUserOAuth(ctx, owner, "in-flight", privateTestAuth("third", "third"), "third"); !errors.Is(errCallback, ErrOAuthSessionNotPending) {
 			t.Fatalf("migration did not cancel callback: %v", errCallback)
@@ -860,25 +887,30 @@ func TestPrivateProxyMigrationAndHealth(t *testing.T) {
 				t.Fatal(errMark)
 			}
 			if i == 1 {
-				if _, _, errStart := r.BeginUserOAuth(ctx, owner, "codex", "fault", ""); !errors.Is(errStart, ErrProxyUnavailable) {
+				if _, _, errStart := r.BeginUserOAuth(ctx, owner, "codex", "fault", "alpha"); !errors.Is(errStart, ErrProxyUnavailable) {
 					t.Fatalf("faulty proxy assigned: %v", errStart)
 				}
-				if _, _, errScope := r.AllowedDispatchIDsForAPIKeyModel(ctx, "key-alpha", "gpt-5"); !errors.Is(errScope, ErrProxyUnavailable) {
-					t.Fatalf("faulty dispatch: %v", errScope)
+				for _, key := range []string{"key-alpha", pool.APIKey} {
+					if _, _, errScope := r.AllowedDispatchIDsForAPIKeyModel(ctx, key, "gpt-5"); !errors.Is(errScope, ErrProxyUnavailable) {
+						t.Fatalf("faulty dispatch: %v", errScope)
+					}
 				}
 				checkExit(raw)
 			} else {
 				assertPrivateScope(t, ctx, r, "key-alpha", "alpha")
+				assertPrivateScope(t, ctx, r, pool.APIKey, "alpha", "beta")
 			}
 		}
 		disabled := true
 		if _, errDisable := r.UpdateUser(ctx, owner, UserUpdate{Disabled: &disabled}); errDisable != nil {
 			t.Fatal(errDisable)
 		}
-		if valid, errValid := r.ValidateAPIKey(ctx, "key-alpha"); valid || errValid != nil {
-			t.Fatalf("disabled key valid: %v", errValid)
+		for _, key := range []string{"key-alpha", pool.APIKey} {
+			if valid, errValid := r.ValidateAPIKey(ctx, key); valid || errValid != nil {
+				t.Fatalf("disabled key valid: %v", errValid)
+			}
 		}
-		checkOccupancy(t, r, b.ID, 1, 0, 2)
+		checkOccupancy(t, r, b.ID, 2, 0, 2)
 		disabled = false
 		if _, errEnable := r.UpdateUser(ctx, owner, UserUpdate{Disabled: &disabled}); errEnable != nil {
 			t.Fatal(errEnable)
@@ -888,8 +920,10 @@ func TestPrivateProxyMigrationAndHealth(t *testing.T) {
 		}
 		checkOccupancy(t, r, b.ID, 0, 0, 0)
 		checkExit("")
-		if _, _, errScope := r.AllowedDispatchIDsForAPIKeyModel(ctx, "key-alpha", "gpt-5"); !errors.Is(errScope, ErrProxyUnavailable) {
-			t.Fatalf("unbound dispatch: %v", errScope)
+		for _, key := range []string{"key-alpha", pool.APIKey} {
+			if _, _, errScope := r.AllowedDispatchIDsForAPIKeyModel(ctx, key, "gpt-5"); !errors.Is(errScope, ErrProxyUnavailable) {
+				t.Fatalf("unbound dispatch: %v", errScope)
+			}
 		}
 		if _, _, errStart := r.BeginUserOAuth(ctx, owner, "codex", "lost", ""); !errors.Is(errStart, ErrProxyUnavailable) {
 			t.Fatalf("silently reassigned: %v", errStart)
@@ -898,6 +932,7 @@ func TestPrivateProxyMigrationAndHealth(t *testing.T) {
 			t.Fatal(errBind)
 		}
 		assertPrivateScope(t, ctx, r, "key-alpha", "alpha")
+		assertPrivateScope(t, ctx, r, pool.APIKey, "alpha", "beta")
 	})
 }
 
@@ -989,9 +1024,18 @@ func TestPrivateDatabaseSnapshotAndRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
 	db := openDatabaseSnapshotSQLiteTestDB(t, path)
 	r := NewRepository(db)
-	p := privateTestProxy(t, r, 1, 2, 0)
+	p := privateTestProxy(t, r, 1, 3, 0)
 	owner, waiting := privateTestUser(t, r, "owner"), privateTestUser(t, r, "waiting")
 	finishPrivateLogin(t, r, owner, "alpha")
+	pool := privateTestPoolKey(t, r, owner)
+	public := privateTestAuth("public", "shared")
+	setCredentialProxy(public, "direct")
+	if _, errSave := r.UpsertAuth(ctx, public, "upsert"); errSave != nil {
+		t.Fatal(errSave)
+	}
+	if errAssign := r.SetCredentialProxy(ctx, public.ID, p.ID); errAssign != nil {
+		t.Fatal(errAssign)
+	}
 	setExchangePolicy(t, r, "alpha", 3, map[string]int64{"gpt-5": 2})
 	if _, _, errStart := r.BeginUserOAuth(ctx, waiting, "codex", "waiting", ""); errStart != nil {
 		t.Fatal(errStart)
@@ -1006,7 +1050,8 @@ func TestPrivateDatabaseSnapshotAndRestart(t *testing.T) {
 	reopened := openDatabaseSnapshotSQLiteTestDB(t, path)
 	r = NewRepository(reopened)
 	assertPrivateScope(t, ctx, r, "key-alpha", "alpha")
-	checkOccupancy(t, r, p.ID, 1, 1, 1)
+	assertPrivateScope(t, ctx, r, pool.APIKey, "alpha")
+	checkOccupancy(t, r, p.ID, 2, 1, 2)
 	file := filepath.Join(t.TempDir(), "backup.zip")
 	if _, errExport := ExportDatabaseSnapshot(ctx, reopened, DatabaseSnapshotExportOptions{Path: file}); errExport != nil {
 		t.Fatal(errExport)
@@ -1025,17 +1070,30 @@ func TestPrivateDatabaseSnapshotAndRestart(t *testing.T) {
 		t.Fatal(errImport)
 	}
 	copyRepo := NewRepository(restored)
-	checkOccupancy(t, copyRepo, p.ID, 1, 0, 1)
+	checkOccupancy(t, copyRepo, p.ID, 2, 0, 2)
 	assertPrivateScope(t, ctx, copyRepo, "key-alpha", "alpha")
+	assertPrivateScope(t, ctx, copyRepo, pool.APIKey, "alpha")
 	assertExchangePolicy(t, copyRepo, "alpha", 3, map[string]int64{"gpt-5": 2})
 	rows, errGet := copyRepo.UserCredentials(ctx, owner, "alpha")
 	if errGet != nil || rows[0].Auth.ProxyURL != p.ProxyURL || rows[0].Key.APIKey != "key-alpha" {
 		t.Fatal("lost private binding after restore")
 	}
 	exported, errExport := listAuthsForExportTx(ctx, restored)
-	if errExport != nil || len(exported) != 0 {
-		t.Fatalf("private auth in plain file export: %v", errExport)
+	if errExport != nil || len(exported) != 1 || exported[0].ID != public.ID || exported[0].ProxyURL != "direct" {
+		t.Fatalf("plain export did not preserve the public source only: %v", errExport)
 	}
+	assigned, _, errAssigned := copyRepo.GetAuth(ctx, public.ID)
+	if errAssigned != nil || assigned.PoolProxyID != p.ID || assigned.ProxyURL != p.ProxyURL {
+		t.Fatalf("lost public assignment after restore: %v", errAssigned)
+	}
+	if errRelease := copyRepo.SetCredentialProxy(ctx, public.ID, ""); errRelease != nil {
+		t.Fatal(errRelease)
+	}
+	direct, _, errDirect := copyRepo.GetAuth(ctx, public.ID)
+	if errDirect != nil || direct.ProxyURL != "direct" || direct.PoolProxyID != "" {
+		t.Fatalf("lost public fallback after restore: %v", errDirect)
+	}
+	checkOccupancy(t, copyRepo, p.ID, 1, 0, 1)
 	config, errConfig := copyRepo.LoadConfigSnapshot(ctx)
 	if errConfig != nil || config["api-keys"] != nil {
 		t.Fatalf("private API key in config: %v", errConfig)
@@ -1081,9 +1139,16 @@ func TestPrivateProxyBatchAndCleanup(t *testing.T) {
 		if _, errCleanup := r.PurgeUserOAuth(ctx, time.Time{}, 5); errCleanup != nil {
 			t.Fatal(errCleanup)
 		}
-		var bindings []UserProxyBinding
-		if errFind := r.db.Order("user_id").Find(&bindings).Error; errFind != nil || len(bindings) != 2 || bindings[1].UserID != owners[1] {
-			t.Fatalf("active reservations lost or orphan survived cleanup: %v", errFind)
+		counts, errCounts := r.ProxyOccupancy(ctx)
+		if errCounts != nil {
+			t.Fatal(errCounts)
+		}
+		reserved := 0
+		for _, o := range counts {
+			reserved += o.ReservedUsers
+		}
+		if reserved != 2 {
+			t.Fatalf("active reservations = %d, want 2", reserved)
 		}
 		enabled := false
 		if _, errDisable := r.PatchProxyPoolItems(ctx, ids, ProxyPoolPatch{Enabled: &enabled}); errDisable != nil {
@@ -1233,6 +1298,7 @@ func TestPrivateChannelAndModelIntersections(t *testing.T) {
 		owner := privateTestUser(t, r, "owner")
 		finishPrivateLogin(t, r, owner, "alpha")
 		finishPrivateLogin(t, r, owner, "beta")
+		pool := privateTestPoolKey(t, r, owner)
 		if _, errCreate := r.CreateAPIKey(ctx, APIKeyEntryUpdate{APIKey: "legacy", UserID: &owner}); errCreate != nil {
 			t.Fatal(errCreate)
 		}
@@ -1278,6 +1344,10 @@ func TestPrivateChannelAndModelIntersections(t *testing.T) {
 		}{
 			{"public mixed", "legacy", []uint{mixed}, nil, []string{"public"}},
 			{"private mixed", "key-alpha", []uint{mixed}, nil, []string{"alpha"}},
+			{"pool mixed", pool.APIKey, []uint{mixed}, nil, []string{"alpha", "beta"}},
+			{"pool model scope", pool.APIKey, []uint{mixed}, blocked, []string{"beta"}},
+			{"pool empty", pool.APIKey, []uint{empty}, nil, nil},
+			{"pool model only", pool.APIKey, nil, blocked, []string{"beta"}},
 			{"private without member", "key-alpha", []uint{excluded}, nil, nil},
 			{"public empty", "legacy", []uint{empty}, nil, nil},
 			{"private empty", "key-alpha", []uint{empty}, nil, nil},
@@ -1321,6 +1391,7 @@ func TestPrivateChannelAndModelIntersections(t *testing.T) {
 		}
 		assertPrivateScope(t, ctx, r, "key-alpha")
 		assertPrivateScope(t, ctx, r, "key-beta")
+		assertPrivateScope(t, ctx, r, pool.APIKey)
 		assertPrivateScope(t, ctx, r, "legacy", "public")
 		if errDelete := r.DeleteModelGroup(ctx, models.ID); errDelete != nil {
 			t.Fatal(errDelete)
@@ -1328,7 +1399,7 @@ func TestPrivateChannelAndModelIntersections(t *testing.T) {
 		if _, errReplace := r.ReplaceAPIKeyEntries(ctx, []APIKeyEntryUpdate{{APIKey: "legacy"}}); errReplace != nil {
 			t.Fatal(errReplace)
 		}
-		for _, key := range []string{"key-alpha", "key-beta"} {
+		for _, key := range []string{"key-alpha", "key-beta", pool.APIKey} {
 			assertPrivateScope(t, ctx, r, key)
 			ids, models, errScope := r.AllowedDispatchIDsForAPIKeyModel(ctx, key, "previously-forbidden")
 			if errScope != nil || ids == nil || len(ids) > 0 || models == nil || len(models) > 0 {
@@ -1340,6 +1411,7 @@ func TestPrivateChannelAndModelIntersections(t *testing.T) {
 		}
 		assertPrivateScope(t, ctx, r, "key-alpha", "alpha")
 		assertPrivateScope(t, ctx, r, "key-beta", "beta")
+		assertPrivateScope(t, ctx, r, pool.APIKey, "alpha", "beta")
 		assertPrivateScope(t, ctx, r, "legacy", "public")
 		if _, errReplace := r.ReplaceAPIKeyEntries(ctx, []APIKeyEntryUpdate{{APIKey: "key-alpha", UserIDSet: true}}); !errors.Is(errReplace, ErrPrivateCredential) {
 			t.Fatalf("cleared dedicated owner via replace: %v", errReplace)

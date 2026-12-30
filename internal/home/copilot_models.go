@@ -379,9 +379,9 @@ func (r *Runtime) discoverCopilotModels(ctx context.Context, id string) {
 	}
 	token := extractAccessToken(full)
 	client := &http.Client{Transport: r.coreManager.AuthRoundTripper(full)}
-	if full.OwnerUserID != nil {
+	if full.RequiresPoolProxy() {
 		if client.Transport == nil {
-			r.recordCopilotLookupFailure(ctx, id, probe, "proxy", errors.New("private proxy transport unavailable"))
+			r.recordCopilotLookupFailure(ctx, id, probe, "proxy", errors.New("credential proxy transport unavailable"))
 			return
 		}
 		client.CheckRedirect = proxyutil.SameOriginRedirectPolicy(nil)

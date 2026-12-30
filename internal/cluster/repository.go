@@ -119,6 +119,8 @@ func AuthToRecord(auth *coreauth.Auth) (*AuthRecord, error) {
 	record := &AuthRecord{
 		UUID:                 auth.ID,
 		UserID:               auth.OwnerUserID,
+		ProxyID:              auth.PoolProxyID,
+		OriginalProxyURL:     auth.OriginalProxyURL,
 		AuthJSON:             JSONB(rawJSON),
 		Version:              1,
 		QuotaIdentityVersion: 1,
@@ -210,6 +212,8 @@ func RecordToAuth(record *AuthRecord) (*coreauth.Auth, error) {
 		auth.Attributes, auth.ProxyURL = view.Attributes, view.ProxyURL
 	}
 	auth.OwnerUserID = record.UserID
+	auth.PoolProxyID = record.ProxyID
+	auth.OriginalProxyURL = record.OriginalProxyURL
 	if record.PrivateIdentity != nil && (auth.Provider == "kimi" || auth.Provider == "kimi-ai") {
 		auth.PrivateGrantIdentity = *record.PrivateIdentity
 	}
@@ -256,11 +260,13 @@ func (r *Repository) upsertAuthWithResult(ctx context.Context, auth *coreauth.Au
 	out := record
 	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Serialize public imports with self-service login on every node.
-		if record.UserID == nil && auth.StateVersion == 0 && auth.AuthKind() != coreauth.AuthKindAPIKey {
+		publicWrite := record.UserID == nil && auth.StateVersion == 0
+		_, checkCapacity, errCapacity := beginPublicProxyEdit(ctx, tx, publicWrite)
+		if errCapacity != nil {
+			return errCapacity
+		}
+		if publicWrite && auth.AuthKind() != coreauth.AuthKindAPIKey {
 			if identity := privateIdentity(auth); identity != "" {
-				if errLock := lockAPIKeyMutationTransaction(tx); errLock != nil {
-					return errLock
-				}
 				if errConflict := checkCredentialConflict(tx, auth, identity); errConflict != nil {
 					return errConflict
 				}
@@ -298,7 +304,7 @@ func (r *Repository) upsertAuthWithResult(ctx context.Context, auth *coreauth.Au
 				if errDecode != nil {
 					return errDecode
 				}
-				if auth.ProxyURL != current.ProxyURL || preserveDisabled {
+				if auth.ProxyURL != current.ProxyURL || auth.PoolProxyID != existing.ProxyID || preserveDisabled {
 					return ErrPrivateCredential
 				}
 			}
@@ -370,11 +376,34 @@ func (r *Repository) upsertAuthWithResult(ctx context.Context, auth *coreauth.Au
 				}
 				record = preservedRecord
 			}
+			if !existing.DeletedAt.Valid && existing.UserID == nil && existing.ProxyID != "" {
+				// Provider/config reconciliation must not silently remove an assignment.
+				current, errCurrent := RecordToAuth(&existing)
+				if errCurrent != nil {
+					return errCurrent
+				}
+				record.ProxyID, record.OriginalProxyURL = existing.ProxyID, existing.OriginalProxyURL
+				if auth.StateVersion == 0 && auth.PoolProxyID == "" {
+					record.OriginalProxyURL = auth.ProxyURL
+				}
+				next, errNext := RecordToAuth(record)
+				if errNext != nil {
+					return errNext
+				}
+				if next.ProxyURL != current.ProxyURL {
+					setCredentialProxy(next, current.ProxyURL)
+					encoded, errEncode := json.Marshal(next)
+					if errEncode != nil {
+						return errEncode
+					}
+					record.AuthJSON = JSONB(encoded)
+				}
+			}
 			sameJSON, errJSONEqual := semanticJSONEqual([]byte(existing.AuthJSON), []byte(record.AuthJSON))
 			if errJSONEqual != nil {
 				return errJSONEqual
 			}
-			if !existing.DeletedAt.Valid && sameJSON {
+			if !existing.DeletedAt.Valid && sameJSON && record.OriginalProxyURL == existing.OriginalProxyURL {
 				result = UpsertResultUnchanged
 				out = &existing
 				return nil
@@ -407,6 +436,9 @@ func (r *Repository) upsertAuthWithResult(ctx context.Context, auth *coreauth.Au
 				result = UpsertResultUpdated
 			}
 			out = record
+		}
+		if errCheck := checkCapacity(); errCheck != nil {
+			return errCheck
 		}
 		return appendEvent(tx, "auth", op, record.UUID, record.Version)
 	})
@@ -542,12 +574,12 @@ func (r *Repository) mutateAuthState(ctx context.Context, uuid string, op string
 		auth.ID = uuid
 		auth.Index = uuid
 
-		if op == "refresh-claim" && existing.UserID != nil {
-			p, errProxy := userProxy(txDB, *existing.UserID, ProxyBound, time.Time{})
-			if errProxy != nil || p.ProxyURL != auth.ProxyURL {
-				return ErrProxyUnavailable
+		if op == "refresh-claim" && (existing.UserID != nil || existing.ProxyID != "") {
+			if errProxy := NewRepository(txDB).CheckPrivateProxy(ctx, auth); errProxy != nil {
+				return errProxy
 			}
 		}
+		previousProxy := auth.ProxyURL
 		mutation := mutate(auth)
 		switch mutation {
 		case coreauth.StateMutationUnchanged:
@@ -565,6 +597,10 @@ func (r *Repository) mutateAuthState(ctx context.Context, uuid string, op string
 		record, errRecord := AuthToRecord(auth)
 		if errRecord != nil {
 			return errRecord
+		}
+		record.OriginalProxyURL = existing.OriginalProxyURL
+		if existing.ProxyID != record.ProxyID || (existing.ProxyID != "" && auth.ProxyURL != previousProxy) {
+			return ErrProxyUnavailable
 		}
 		if !sameOptionalUint(existing.UserID, record.UserID) || !sameOptionalString(existing.PrivateIdentity, record.PrivateIdentity) {
 			return ErrPrivateCredential
@@ -1086,7 +1122,7 @@ func replaceAPIKeysTxWithStats(ctx context.Context, tx *gorm.DB, keys []string) 
 	for _, key := range keys {
 		keep[key] = struct{}{}
 		if record := existingByKey[key]; record != nil {
-			if record.AuthID != nil && record.DeletedAt.Valid {
+			if record.IsPrivate() && record.DeletedAt.Valid {
 				return APIKeyUpsertStats{}, ErrPrivateCredential
 			}
 			if record.DeletedAt.Valid {
@@ -1102,7 +1138,7 @@ func replaceAPIKeysTxWithStats(ctx context.Context, tx *gorm.DB, keys []string) 
 			}
 			continue
 		}
-		if errCreate := tx.WithContext(contextOrBackground(ctx)).Create(&APIKeyRecord{APIKey: key, Channels: emptyAPIKeyChannelsJSON(), ModelGroups: emptyAPIKeyModelGroupsJSON()}).Error; errCreate != nil {
+		if errCreate := insertAPIKey(tx.WithContext(contextOrBackground(ctx)), &APIKeyRecord{APIKey: key, Channels: emptyAPIKeyChannelsJSON(), ModelGroups: emptyAPIKeyModelGroupsJSON()}); errCreate != nil {
 			return APIKeyUpsertStats{}, errCreate
 		}
 		stats.Created++
@@ -1113,7 +1149,7 @@ func replaceAPIKeysTxWithStats(ctx context.Context, tx *gorm.DB, keys []string) 
 		if key == "" {
 			continue
 		}
-		if _, ok := keep[key]; ok || record.AuthID != nil {
+		if _, ok := keep[key]; ok || record.IsPrivate() {
 			continue
 		}
 		if record.DeletedAt.Valid {
@@ -1143,13 +1179,13 @@ func upsertAPIKeysTxWithStats(ctx context.Context, tx *gorm.DB, keys []string) (
 		errFirst := tx.WithContext(contextOrBackground(ctx)).Unscoped().Where("api_key = ?", key).First(&record).Error
 		switch {
 		case errors.Is(errFirst, gorm.ErrRecordNotFound):
-			if errCreate := tx.WithContext(contextOrBackground(ctx)).Create(&APIKeyRecord{APIKey: key, Channels: emptyAPIKeyChannelsJSON(), ModelGroups: emptyAPIKeyModelGroupsJSON()}).Error; errCreate != nil {
+			if errCreate := insertAPIKey(tx.WithContext(contextOrBackground(ctx)), &APIKeyRecord{APIKey: key, Channels: emptyAPIKeyChannelsJSON(), ModelGroups: emptyAPIKeyModelGroupsJSON()}); errCreate != nil {
 				return APIKeyUpsertStats{}, errCreate
 			}
 			stats.Created++
 		case errFirst != nil:
 			return APIKeyUpsertStats{}, errFirst
-		case record.AuthID != nil && record.DeletedAt.Valid:
+		case record.IsPrivate() && record.DeletedAt.Valid:
 			return APIKeyUpsertStats{}, ErrPrivateCredential
 		case record.DeletedAt.Valid:
 			if errRestore := tx.WithContext(contextOrBackground(ctx)).Unscoped().
@@ -1252,6 +1288,10 @@ func (r *Repository) UpsertConfigValueWithResult(ctx context.Context, key string
 				}
 			}
 		}
+		_, checkCapacity, errCapacity := beginPublicProxyEdit(ctx, tx, key == "requests" || key == "proxy-url")
+		if errCapacity != nil {
+			return errCapacity
+		}
 		record := ConfigRecord{}
 		errFirst := tx.Where("key = ?", key).First(&record).Error
 		switch {
@@ -1278,6 +1318,9 @@ func (r *Repository) UpsertConfigValueWithResult(ctx context.Context, key string
 				return errSave
 			}
 			result = UpsertResultUpdated
+		}
+		if errCheck := checkCapacity(); errCheck != nil {
+			return errCheck
 		}
 		return appendEvent(tx, "config", "upsert", key, record.Version)
 	})
@@ -1368,7 +1411,11 @@ func (r *Repository) replaceConfigSnapshotWithLockedActivationGateTx(ctx context
 	} else if _, errEnsure := ensureLifecycleConfigTx(tx, nodeHeartbeatTimeout); errEnsure != nil {
 		return errEnsure
 	}
-	if errReconcile := r.reconcileConfigSnapshotProviderAuthsTx(ctx, tx, values, submitted); errReconcile != nil {
+	batchCtx, checkCapacity, errCapacity := beginPublicProxyEdit(ctx, tx, true)
+	if errCapacity != nil {
+		return errCapacity
+	}
+	if errReconcile := r.reconcileConfigSnapshotProviderAuthsTx(batchCtx, tx, values, submitted); errReconcile != nil {
 		return mapCredentialConcurrencyOrphan(errReconcile)
 	}
 	if errImportPolicies := r.importCredentialConcurrencyPoliciesWithLockedActivationGateTx(ctx, tx, gate, values); errImportPolicies != nil {
@@ -1378,7 +1425,10 @@ func (r *Repository) replaceConfigSnapshotWithLockedActivationGateTx(ctx context
 	if errPrepare != nil {
 		return errPrepare
 	}
-	return replaceConfigSnapshotTx(ctx, tx, apiKeys, clean)
+	if errReplace := replaceConfigSnapshotTx(ctx, tx, apiKeys, clean); errReplace != nil {
+		return errReplace
+	}
+	return checkCapacity()
 }
 
 func prepareConfigSnapshotReplace(values map[string]any) ([]string, map[string]json.RawMessage, error) {
@@ -1482,7 +1532,7 @@ func (r *Repository) LoadConfigSnapshot(ctx context.Context) (map[string]json.Ra
 	}
 
 	var apiKeyRecords []APIKeyRecord
-	if errFind := db.WithContext(contextOrBackground(ctx)).Where("auth_id IS NULL").Order("id").Find(&apiKeyRecords).Error; errFind != nil {
+	if errFind := db.WithContext(contextOrBackground(ctx)).Where("auth_id IS NULL AND NOT private_pool").Order("id").Find(&apiKeyRecords).Error; errFind != nil {
 		return nil, errFind
 	}
 	if len(apiKeyRecords) > 0 {

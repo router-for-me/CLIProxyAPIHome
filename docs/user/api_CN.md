@@ -173,6 +173,10 @@ User API handler 通常同时返回机器可读 `error` 和可读 `message`：
 | `POST` | `/credentials/:id/reauthorize` |
 | `GET` | `/credentials/:id/key` |
 | `POST` | `/credentials/:id/key/rotate` |
+| `POST` | `/private-pool/key` |
+| `GET` | `/private-pool/key` |
+| `POST` | `/private-pool/key/rotate` |
+| `DELETE` | `/private-pool/key` |
 | `GET` | `/me` |
 | `PATCH` | `/password` |
 | `POST` | `/password` |
@@ -713,7 +717,7 @@ Authorization: Bearer user.jwt.token
 
 **重新授权**使用 `POST /credentials/:id/reauthorize` 和 `{}`。Home 沿用原供应商，要求账号身份一致。重新授权保留凭证 ID、所有者、启停状态、Key 和代理，清理已失效的认证错误，并保留仍有效的额度和执行冷却。Meta 使用上游返回的邮箱识别账号。Kimi 的两个入口均缺少稳定账号 ID，Home 只能识别同一份授权，无法对独立授权按账号去重。正常刷新不影响绑定。如果需要重新登录 Kimi，请添加新凭证并使用新的专属 Key，原凭证不会被不同的授权覆盖。
 
-首次授权会为用户预占一个可用的 SOCKS5 代理。同一用户的并发会话共享一个名额。第一个成功的会话在同一事务中确认绑定、创建凭证和生成专属 Key。失败、取消或过期时，最后一个有效会话结束才会释放预占。删除全部凭证仍保留正式绑定。只有管理员可以更换或解除绑定。用户浏览器访问授权页面的网络由用户控制。
+每次添加账号时，Home 都会为该凭证单独预占一个 SOCKS5 代理名额。同一用户的多个账号可能使用不同的代理。授权成功时一起保存凭证、代理绑定和自动生成的专属 Key。失败、取消或过期释放本次预占。重新授权沿用该凭证的代理，即使代理已满也无需额外名额。停用凭证保留名额，删除凭证释放名额。只有管理员可以更换或解除代理绑定。浏览器打开供应商授权页面时使用用户自己的网络。
 
 ### 管理私有凭证
 
@@ -724,7 +728,7 @@ Authorization: Bearer user.jwt.token
   "id":"b35c8a12-8f6c-484b-90b8-4ecfa08500be","name":"owner@example.org",
   "provider":"codex","account_id":"account-1","status":"active","disabled":false,
   "service_available":true,"created_at":"2026-12-28T10:07:00Z","last_refreshed_at":null,
-  "api_key_id":24,"masked_key":"••••abcd",
+  "api_key_id":24,"key_type":"dedicated","masked_key":"••••abcd",
   "quota":{"status":"ok","freshness":"fresh","observed_at":"2026-12-28T10:09:00Z",
     "reset_at":"2026-12-28T15:00:00Z",
     "windows":[{"id":"primary","remaining_ratio":0.75,"window_seconds":18000,"reset_at":"2026-12-28T15:00:00Z"}]}
@@ -736,7 +740,7 @@ Authorization: Bearer user.jwt.token
 | `PATCH /credentials/:id`，提交 `{"disabled":true}` 或 `{"disabled":false}` | 启停凭证，返回 `200 {"status":"ok"}`。 |
 | `GET /credentials/:id` | 详情中的 `quota` 为已保存的额度快照，包含各窗口的剩余量或比例及重置时间。 |
 | `POST /credentials/:id/quota` | 请求新一轮采集。`202 {"accepted":1}` 表示已排队，零表示没有新增任务。采集完成后重新调用 `GET /credentials/:id` 查看快照。 |
-| `GET /credentials/:id/key` | 返回 `{"id":24,"api_key":"cpah_example"}`。请勿在前端持久化明文。 |
+| `GET /credentials/:id/key` | 返回 `{"id":24,"key_type":"dedicated","api_key":"sk_private_example"}`。请勿在前端持久化明文。 |
 | `POST /credentials/:id/key/rotate` | 返回相同格式和 Key ID，使用新密钥。旧密钥立即失去调度权限，下次请求前需更新客户端。 |
 | `DELETE /credentials/:id` | 撤销 Key，删除凭证及额度快照，返回 `200 {"status":"ok"}`。 |
 
@@ -744,9 +748,30 @@ Authorization: Bearer user.jwt.token
 
 每位用户最多可同时进行 4 个未过期的 OAuth 会话（含重新授权），超限返回 `429 oauth_session_limit`。每个 Home 进程最多同时处理 64 个设备登录，满载时返回 `503 device_login_capacity_exhausted`，不影响浏览器登录。
 
-`400 unsupported_provider` 表示供应商不受支持或尚未配置，`502 oauth_start_failed` 表示无法发起授权。`409 account_conflict` 表示账号已绑定或重新授权身份不符。`400 invalid_callback` 表示回调地址或状态值有误。拒绝授权返回 `400 oauth_denied`。换取令牌失败可能返回 `502 oauth_exchange_failed`，会话终止后需重新发起授权。`503 account_capacity_exhausted` 表示新用户可用容量不足。`503 account_service_unavailable` 表示原服务暂不可用。用户响应不包含代理配置、上游令牌、PKCE 验证值或原始凭证文件。
+`400 unsupported_provider` 表示供应商不受支持或尚未配置，`502 oauth_start_failed` 表示无法发起授权。`409 account_conflict` 表示账号已绑定或重新授权身份不符。`400 invalid_callback` 表示回调地址或状态值有误。拒绝授权返回 `400 oauth_denied`。换取令牌失败可能返回 `502 oauth_exchange_failed`，会话终止后需重新发起授权。`503 account_capacity_exhausted` 表示添加新凭证所需的代理容量不足。`503 account_service_unavailable` 表示原服务暂不可用。用户响应不包含代理配置、上游令牌、PKCE 验证值或原始凭证文件。
 
 部署、升级和 CPA 网络出口限制见[管理端文档](../management/api_CN.md#私有凭证与固定代理)。
+
+### 私有池 Key
+
+每个用户可按需创建一把私有池 Key，使用同一把 Key 调用自己授权的多个账号。用户登录令牌用于管理下列接口。请求无需正文，Home 从登录状态确定所有者。向 CPA 发起模型请求时，使用 `Authorization: Bearer <API Key>`。请妥善保管，持有私有池 Key 的客户端可以使用池中所有符合条件的账号。
+
+| `key_type` | 自动生成的前缀 | 调度范围 |
+| --- | --- | --- |
+| `public` | `sk_public_` | 普通 Key 只使用公共凭证池。 |
+| `dedicated` | `sk_private_` | OAuth 成功时生成的专属 Key 只使用绑定的单个凭证。 |
+| `private_pool` | `sk_pool_` | 私有池 Key 只使用当前用户的私有凭证。 |
+
+| 操作 | 结果 |
+| --- | --- |
+| `POST /private-pool/key` | 创建并返回 `200 {"id":25,"key_type":"private_pool","api_key":"sk_pool_example"}`。已存在时返回 `409 api_key_exists`。 |
+| `GET /private-pool/key` | 查看当前 Key，返回格式同创建。 |
+| `POST /private-pool/key/rotate` | 轮换密钥，保留 Key ID 和分组设置。旧密钥立即失效。 |
+| `DELETE /private-pool/key` | 撤销私有池 Key，返回 `200 {"status":"ok"}`。保留凭证、单凭证专属 Key 和历史用量。 |
+
+未创建或已撤销时，查看、轮换或删除返回 `404 not_found`。可在 OAuth 之前创建私有池 Key。新增凭证自动入池，停用和删除后移出可调度范围。删除最后一个凭证会保留池 Key。调度按请求模型和池 Key 自身的渠道组、模型组筛选，沿用现有的计费、并发、会话亲和与重试规则。某个账号进入冷却、额度耗尽或所用代理不可用时，私有池 Key 可继续使用其他符合条件的账号。无匹配账号时请求失败，不会回退到公共池或其他用户的凭证。
+
+前缀方便识别新生成的 Key。已有 Key 和自定义值继续有效，请以接口返回的 `key_type` 为准。新建或更改自定义值时，使用其他类型的保留前缀会返回 `400 invalid_api_key_prefix`。
 
 ## 模型目录
 
@@ -948,7 +973,7 @@ Authorization: Bearer user.jwt.token
 | --- | --- | --- |
 | `restricted` | boolean | 没有 Key，或每个 Key 都有凭证、渠道或模型限制时为 `true`。无分组限制的普通 Key 仍只允许使用公共凭证。 |
 | `api_key_count` | number | 用户持有的 API key 数量。 |
-| `reason` | string | `unrestricted`、`model_groups`、`credentials`（含专属 Key 和渠道限制）或 `no_api_keys`。 |
+| `reason` | string | `unrestricted`、`model_groups`、`credentials`（含专属 Key、私有池 Key 和渠道限制）或 `no_api_keys`。 |
 
 列表合并当前用户各个 Key 在应用凭证与分组限制后可访问的模型。未配置分组的普通 Key 也不能访问私有凭证。没有 Key 时可访问列表为空。公共目录及共享可用性样本排除私有账号。
 
@@ -1124,7 +1149,7 @@ API key routes 只操作绑定到当前认证 `user.id` 的 API key。
 
 ### GET `/api-keys`
 
-列出当前认证用户拥有的普通 API key。专属 Key 在 `/credentials` 下管理。
+列出当前认证用户拥有的普通 API key。专属 Key 在 `/credentials` 下管理，私有池 Key 在 `/private-pool/key` 下管理。
 
 请求头：
 
@@ -1139,6 +1164,7 @@ Authorization: Bearer user.jwt.token
   "api_keys": [
     {
       "id": 1,
+      "key_type": "public",
       "api-key": "client-key",
       "api_key": "client-key",
       "channels": [1],
@@ -1150,6 +1176,7 @@ Authorization: Bearer user.jwt.token
   "items": [
     {
       "id": 1,
+      "key_type": "public",
       "api-key": "client-key",
       "api_key": "client-key",
       "channels": [1],
@@ -1163,7 +1190,7 @@ Authorization: Bearer user.jwt.token
 
 ### POST `/api-keys`
 
-创建归属于当前认证用户的 API key。如果省略 `api_key`，Home 会自动生成一个。
+为当前用户创建普通 Key。省略 `api_key` 时，Home 自动生成以 `sk_public_` 开头的 Key。
 
 请求头：
 
@@ -1195,6 +1222,7 @@ Authorization: Bearer user.jwt.token
 {
   "api_key": {
     "id": 1,
+    "key_type": "public",
     "api-key": "client-key",
     "api_key": "client-key",
     "channels": [1],

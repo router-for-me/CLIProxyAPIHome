@@ -13,27 +13,59 @@ import (
 // Restrict the previously resolved channel/model intersection. A non-nil empty
 // slice must survive every step: a nil allowlist means unrestricted access.
 func (r *Repository) credentialAccess(ctx context.Context, db *gorm.DB, key *APIKeyRecord, allowed []string, usage bool) ([]string, error) {
-	if key.AuthID != nil {
-		if key.ChannelsRemoved || key.ModelGroupsRemoved || key.UserID == nil || *key.UserID == 0 || strings.TrimSpace(*key.AuthID) == "" {
+	if key.IsPrivate() {
+		if key.ChannelsRemoved || key.ModelGroupsRemoved || key.UserID == nil || *key.UserID == 0 || (allowed != nil && len(allowed) == 0) {
 			return []string{}, nil
 		}
-		scoped := intersectAllowedAuthIDs(allowed, []string{*key.AuthID})
-		if len(scoped) == 0 {
-			return scoped, nil
+		var ids []string
+		if key.AuthID != nil {
+			if key.PrivatePool || strings.TrimSpace(*key.AuthID) == "" {
+				return []string{}, nil
+			}
+			ids = []string{*key.AuthID}
+		} else {
+			// Resolve membership on every request. The scheduler handles model
+			// support, cooldowns, quotas and retries within this set.
+			query := db.WithContext(ctx).Model(&AuthRecord{}).Where("user_id = ?", *key.UserID)
+			if !usage {
+				query = query.Where("disabled = ? AND status <> ?", false, coreauth.StatusDisabled)
+			}
+			if errIDs := query.Order("uuid").Pluck("uuid", &ids).Error; errIDs != nil {
+				return nil, errIDs
+			}
 		}
-		if !usage {
-			if _, errProxy := privateKeyProxy(db.WithContext(ctx), key.APIKey, *key.UserID, *key.AuthID); errProxy != nil {
-				return nil, errProxy
+		scoped := intersectAllowedAuthIDs(allowed, ids)
+		if !usage && len(scoped) > 0 {
+			// Each credential has an independent exit. A failed proxy must not
+			// hide healthy members of the same private pool.
+			var live []string
+			query := privateKeyProxies(db.WithContext(ctx), key.APIKey, *key.UserID).
+				Where("proxy_pool.enabled = ? AND proxy_pool.health_status IN ?", true, []string{ProxyPoolTestResultUntested, ProxyPoolTestResultPassed})
+			if errLive := query.Order("a.uuid").Pluck("a.uuid", &live).Error; errLive != nil {
+				return nil, errLive
+			}
+			scoped = intersectAllowedAuthIDs(scoped, live)
+			if len(scoped) == 0 {
+				return nil, ErrProxyUnavailable
 			}
 		}
 		return scoped, nil
 	}
-	if !key.hasPrivateAuth || (allowed != nil && len(allowed) == 0) {
+	if (!key.hasPrivateAuth && !key.hasPublicProxy) || (allowed != nil && len(allowed) == 0) {
 		return allowed, nil
 	}
-	// Materialize the public set only in installations with private credentials.
-	// Deleted private rows still fence stale projections on other nodes.
-	ids, errIDs := r.publicCredentialIDs(db.WithContext(ctx))
+	var ids []string
+	var errIDs error
+	if key.hasPublicProxy && !usage {
+		// Recheck health on each request, independently of the catalog cache.
+		ids = []string{}
+		errIDs = db.WithContext(ctx).Model(&AuthRecord{}).
+			Where("user_id IS NULL AND (proxy_id = '' OR proxy_id IN (?))",
+				db.Model(&ProxyPoolRecord{}).Select("id").Where("enabled = ? AND health_status IN ?", true, []string{ProxyPoolTestResultUntested, ProxyPoolTestResultPassed})).
+			Order("uuid").Pluck("uuid", &ids).Error
+	} else {
+		ids, errIDs = r.publicCredentialIDs(db.WithContext(ctx))
+	}
 	if errIDs != nil {
 		return nil, errIDs
 	}
@@ -46,13 +78,18 @@ func (r *Repository) credentialAccess(ctx context.Context, db *gorm.DB, key *API
 	}), nil
 }
 
+func privateKeyProxies(db *gorm.DB, key string, userID uint) *gorm.DB {
+	return db.Model(&ProxyPoolRecord{}).
+		Joins("JOIN auth a ON a.proxy_id = proxy_pool.id AND a.deleted_at IS NULL AND a.disabled = ? AND a.status <> ?", false, coreauth.StatusDisabled).
+		Joins(`JOIN "user" u ON u.id=a.user_id AND u.deleted_at IS NULL AND u.disabled = ?`, false).
+		Joins(`JOIN api_key k ON k.user_id = a.user_id AND k.deleted_at IS NULL
+			AND ((NOT k.private_pool AND k.auth_id = a.uuid) OR (k.private_pool AND k.auth_id IS NULL))`).
+		Where("k.api_key = ? AND k.user_id = ?", key, userID)
+}
+
 func privateKeyProxy(db *gorm.DB, key string, userID uint, authID string) (*ProxyPoolRecord, error) {
 	var p ProxyPoolRecord
-	errFind := db.Joins("JOIN user_proxy_binding b ON b.proxy_id = proxy_pool.id AND b.status = ?", ProxyBound).
-		Joins(`JOIN "user" u ON u.id = b.user_id AND u.deleted_at IS NULL AND u.disabled = ?`, false).
-		Joins("JOIN auth a ON a.user_id = b.user_id AND a.deleted_at IS NULL AND a.disabled = ? AND a.status <> ?", false, coreauth.StatusDisabled).
-		Joins("JOIN api_key k ON k.user_id = b.user_id AND k.auth_id = a.uuid AND k.deleted_at IS NULL").
-		Where("k.api_key = ? AND k.user_id = ? AND a.uuid = ?", key, userID, authID).Take(&p).Error
+	errFind := privateKeyProxies(db, key, userID).Where("a.uuid = ?", authID).Take(&p).Error
 	if errFind != nil && !errors.Is(errFind, gorm.ErrRecordNotFound) {
 		return nil, errFind
 	}
@@ -62,6 +99,36 @@ func privateKeyProxy(db *gorm.DB, key string, userID uint, authID string) (*Prox
 	return &p, nil
 }
 
+// VerifyPublicDispatch rejects an old unassigned cache entry while an initial
+// administrator assignment is propagating to another Home. An installation
+// without managed public credentials needs no additional dispatch query.
+func (a *RuntimeAdapter) VerifyPublicDispatch(ctx context.Context, auth *coreauth.Auth) error {
+	if !a.Enabled() || auth == nil || auth.OwnerUserID != nil {
+		return ErrProxyUnavailable
+	}
+	if auth.PoolProxyID != "" {
+		return a.repo.CheckPrivateProxy(ctx, auth)
+	}
+	ctx = contextOrBackground(ctx)
+	if cache, _ := ctx.Value(apiKeyRequestCacheContextKey{}).(*apiKeyRequestCache); cache != nil {
+		cache.mu.Lock()
+		unmanaged := cache.repo == a.repo && !cache.record.hasPublicProxy && !cache.record.IsPrivate()
+		cache.mu.Unlock()
+		if unmanaged {
+			return nil
+		}
+	}
+	// Runtime-only providers may have no database row. A persisted override,
+	// private owner or tombstone conflicts with an unassigned public snapshot.
+	var conflicts int64
+	if errCheck := a.repo.db.WithContext(ctx).Unscoped().Model(&AuthRecord{}).
+		Where("uuid = ? AND (user_id IS NOT NULL OR proxy_id <> '' OR deleted_at IS NOT NULL)", auth.ID).
+		Count(&conflicts).Error; errCheck != nil || conflicts != 0 {
+		return ErrProxyUnavailable
+	}
+	return nil
+}
+
 // VerifyPrivateDispatch is the last check before preparing the existing RESP
 // payload. It reads the live binding independently of the request's key cache.
 func (a *RuntimeAdapter) VerifyPrivateDispatch(ctx context.Context, key string, auth *coreauth.Auth) error {
@@ -69,7 +136,7 @@ func (a *RuntimeAdapter) VerifyPrivateDispatch(ctx context.Context, key string, 
 		return ErrProxyUnavailable
 	}
 	p, errProxy := privateKeyProxy(a.repo.db.WithContext(ctx), key, *auth.OwnerUserID, auth.ID)
-	if errProxy != nil || p.ProxyURL != auth.ProxyURL {
+	if errProxy != nil || p.ID != auth.PoolProxyID || p.ProxyURL != auth.ProxyURL {
 		return ErrProxyUnavailable
 	}
 	return nil

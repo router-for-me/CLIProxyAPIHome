@@ -629,6 +629,8 @@ func applyAPIKeyEntryUpdate(update *cluster.APIKeyAdminUpdate, entry cluster.API
 
 func respondAPIKeyMutationError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, cluster.ErrAPIKeyPrefix):
+		respondError(c, http.StatusBadRequest, "invalid_api_key_prefix", err)
 	case errors.Is(err, cluster.ErrPrivateCredential):
 		respondError(c, http.StatusConflict, "dedicated_api_key", err)
 	case errors.Is(err, cluster.ErrDeletedAccessGroup):
@@ -673,6 +675,7 @@ func apiKeyEntryToMap(entry cluster.APIKeyEntry) gin.H {
 	item := gin.H{
 		"id":           entry.ID,
 		"api_key_id":   entry.ID,
+		"key_type":     entry.KeyType,
 		"auth_id":      entry.AuthID,
 		"api-key":      strings.TrimSpace(entry.APIKey),
 		"api_key":      strings.TrimSpace(entry.APIKey),
@@ -682,7 +685,7 @@ func apiKeyEntryToMap(entry cluster.APIKeyEntry) gin.H {
 		"channels":     append([]uint{}, entry.Channels...),
 		"model_groups": append([]uint{}, entry.ModelGroups...),
 	}
-	if entry.AuthID != nil {
+	if entry.KeyType != cluster.APIKeyPublic {
 		item["channels_removed"] = entry.ChannelsRemoved
 		item["model_groups_removed"] = entry.ModelGroupsRemoved
 	}

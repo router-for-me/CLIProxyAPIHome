@@ -962,7 +962,7 @@ func normalizedQuotaProvider(provider string) string {
 }
 
 func quotaHTTPClient(auth *coreauth.Auth, globalProxyURL string, timeout time.Duration) (*http.Client, error) {
-	if auth != nil && auth.OwnerUserID != nil && !proxyutil.ValidSOCKS5(auth.ProxyURL) {
+	if auth.RequiresPoolProxy() && !proxyutil.ValidSOCKS5(auth.ProxyURL) {
 		return nil, cluster.ErrProxyUnavailable
 	}
 	client := &http.Client{Timeout: timeout}

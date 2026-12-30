@@ -186,17 +186,31 @@ func (r *Repository) PatchProxyPoolItems(ctx context.Context, ids []string, patc
 			if capacity > 0 && !proxyutil.ValidSOCKS5(raw) {
 				return ErrInvalidSOCKS5
 			}
-			var userIDs []uint
+			var assigned []AuthRecord
 			if raw != record.ProxyURL {
-				if errBound := tx.Model(&UserProxyBinding{}).Where("proxy_id = ? AND status = ?", record.ID, ProxyBound).Order("user_id").Pluck("user_id", &userIDs).Error; errBound != nil {
-					return errBound
+				var errRead error
+				assigned, errRead = lockedProxyCredentials(tx, "proxy_id = ?", record.ID)
+				if errRead != nil {
+					return errRead
 				}
-				if len(userIDs) > 0 && !proxyutil.ValidSOCKS5(raw) {
-					return ErrInvalidSOCKS5
+				if len(assigned) > 0 {
+					if !proxyutil.ValidSOCKS5(raw) {
+						return ErrInvalidSOCKS5
+					}
+					// Moving assigned credentials to an address already used by
+					// public routes must respect the same shared capacity.
+					usage, errUsage := configuredProxyUsage(tx)
+					if errUsage != nil {
+						return errUsage
+					}
+					incoming := usage[proxyFingerprint(raw)]
+					if incoming > usage[proxyFingerprint(record.ProxyURL)] && len(assigned)+incoming > capacity {
+						return ErrProxyCapacity
+					}
 				}
 				cancel = true
 			}
-			if (capacity > 0 || len(userIDs) > 0) && (raw != record.ProxyURL || record.MaxUsers == 0) {
+			if (capacity > 0 || len(assigned) > 0) && (raw != record.ProxyURL || record.MaxUsers == 0) {
 				// Scan the existing pool once, even when opting a whole legacy batch in.
 				if counts == nil {
 					var errCount error
@@ -211,8 +225,8 @@ func (r *Repository) PatchProxyPoolItems(ctx context.Context, ids []string, patc
 				}
 			}
 			if raw != record.ProxyURL {
-				for _, userID := range userIDs {
-					if errSync := syncUserProxy(tx, userID, raw); errSync != nil {
+				for j := range assigned {
+					if errSync := storeCredentialProxy(tx, &assigned[j], record.ID, raw, now); errSync != nil {
 						return errSync
 					}
 				}
@@ -239,12 +253,26 @@ func (r *Repository) PatchProxyPoolItems(ctx context.Context, ids []string, patc
 func (r *Repository) DeleteProxyPoolItem(ctx context.Context, id string) error {
 	id = strings.TrimSpace(id)
 	return r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
-		var count int64
-		if errCount := tx.Model(&UserProxyBinding{}).Where("proxy_id = ? AND (status = ? OR reserved_until > ?)", id, ProxyBound, now).Count(&count).Error; errCount != nil {
+		var record ProxyPoolRecord
+		if errRead := tx.Where("id = ?", id).Take(&record).Error; errRead != nil {
+			return errRead
+		}
+		proxies := []ProxyPoolRecord{record}
+		if record.MaxUsers == 0 {
+			// An inactive legacy duplicate might have no users of its own.
+			if errList := tx.Find(&proxies).Error; errList != nil {
+				return errList
+			}
+		}
+		counts, errCount := proxyOccupancy(tx, now, proxies)
+		if errCount != nil {
 			return errCount
 		}
-		if count > 0 {
+		if counts[id].Used() > 0 {
 			return ErrProxyInUse
+		}
+		if errHint := tx.Where("proxy_id = ?", id).Delete(&UserProxyBinding{}).Error; errHint != nil {
+			return errHint
 		}
 		result := tx.Where("id = ?", id).Delete(&ProxyPoolRecord{})
 		if result.Error != nil {

@@ -1326,10 +1326,6 @@ func databaseSnapshotBatchRows(ctx context.Context, modelSchema *schema.Schema, 
 }
 
 func restoreDatabaseSnapshotRecord(record any, now time.Time) bool {
-	if binding, ok := record.(*UserProxyBinding); ok {
-		// OAuth sessions are transient and are never resumed from a portable backup.
-		return binding.Status != ProxyReserved
-	}
 	kvRecord, okKV := record.(*KVRecord)
 	if !okKV {
 		return true
@@ -1366,8 +1362,13 @@ func validateImportedDatabaseSnapshotRelationships(tx *gorm.DB) error {
 		query string
 	}{
 		{name: "plugin_store_auth.key_version", query: `SELECT COUNT(*) FROM "plugin_store_auth" AS child WHERE NOT EXISTS (SELECT 1 FROM "plugin_store_auth_key" AS parent WHERE parent."key_version" = child."key_version")`},
+		{name: "auth.proxy_id", query: `SELECT COUNT(*) FROM auth a WHERE a.deleted_at IS NULL AND a.proxy_id<>'' AND NOT EXISTS
+			(SELECT 1 FROM proxy_pool p WHERE p.id=a.proxy_id AND p.deleted_at IS NULL AND p.proxy_url = (a.auth_json ->> 'proxy_url'))`},
 		{name: "auth.user_id", query: `SELECT COUNT(*) FROM auth a WHERE a.user_id IS NOT NULL AND
             (a.private_identity IS NULL OR NOT EXISTS (SELECT 1 FROM "user" u WHERE u.id=a.user_id AND (a.deleted_at IS NOT NULL OR u.deleted_at IS NULL)))`},
+		{name: "api_key.private_pool", query: `SELECT COUNT(*) FROM api_key k WHERE k.private_pool AND
+            (k.auth_id IS NOT NULL OR k.user_id IS NULL OR NOT EXISTS
+            (SELECT 1 FROM "user" u WHERE u.id=k.user_id AND (k.deleted_at IS NOT NULL OR u.deleted_at IS NULL)))`},
 		{name: "api_key.auth_id", query: `SELECT COUNT(*) FROM api_key k WHERE k.auth_id IS NOT NULL AND NOT EXISTS
             (SELECT 1 FROM auth a WHERE a.uuid=k.auth_id AND a.user_id=k.user_id AND (k.deleted_at IS NOT NULL OR a.deleted_at IS NULL))`},
 		{name: "auth.dedicated_key", query: `SELECT COUNT(*) FROM auth a WHERE a.user_id IS NOT NULL AND a.deleted_at IS NULL AND NOT EXISTS

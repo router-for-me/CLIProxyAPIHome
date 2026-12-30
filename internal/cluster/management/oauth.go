@@ -3,6 +3,7 @@ package management
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -29,7 +30,7 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 
 // matchingOAuthFiles filters the repository result in place. Only lists and
 // positional lookups need the display order.
-func matchingOAuthFiles(auths []*coreauth.Auth, query url.Values, users map[uint]cluster.UserProxyInfo, orderByName bool) []*coreauth.Auth {
+func matchingOAuthFiles(auths []*coreauth.Auth, query url.Values, proxies map[string]cluster.CredentialProxyInfo, orderByName bool) []*coreauth.Auth {
 	ownership, userID, proxyID := query.Get("ownership"), query.Get("user_id"), query.Get("proxy_id")
 	provider, status := query.Get("provider"), query.Get("status")
 	files := auths[:0]
@@ -43,8 +44,11 @@ func matchingOAuthFiles(auths []*coreauth.Auth, query url.Values, users map[uint
 		if status != "" && status != string(auth.Status) {
 			continue
 		}
+		if proxyID != "" && proxyID != proxies[auth.ID].EffectiveProxyID {
+			continue
+		}
 		if auth.OwnerUserID == nil {
-			if (ownership != "" && ownership != "public") || userID != "" || proxyID != "" {
+			if (ownership != "" && ownership != "public") || userID != "" {
 				continue
 			}
 		} else {
@@ -52,9 +56,6 @@ func matchingOAuthFiles(auths []*coreauth.Auth, query url.Values, users map[uint
 				continue
 			}
 			if userID != "" && userID != strconv.FormatUint(uint64(*auth.OwnerUserID), 10) {
-				continue
-			}
-			if proxyID != "" && proxyID != users[*auth.OwnerUserID].ProxyID {
 				continue
 			}
 		}
@@ -93,6 +94,15 @@ func (h *Handler) listAuthFiles(c *gin.Context, quotaPluginIDs map[string]string
 func (h *Handler) authFileEntries(ctx context.Context, auths []*coreauth.Auth, query url.Values, quotaPluginIDs map[string]string, includeOwnership bool) ([]gin.H, any, error) {
 	var users map[uint]cluster.UserProxyInfo
 	var keys map[string]uint
+	var proxies map[string]cluster.CredentialProxyInfo
+	if includeOwnership {
+		var errProxies error
+		proxies, errProxies = h.repo.CredentialProxies(ctx, auths)
+		if errProxies != nil {
+			return nil, nil, errProxies
+		}
+	}
+	auths = matchingOAuthFiles(auths, query, proxies, true)
 	if includeOwnership && slices.ContainsFunc(auths, func(a *coreauth.Auth) bool {
 		return a != nil && a.OwnerUserID != nil
 	}) {
@@ -101,7 +111,7 @@ func (h *Handler) authFileEntries(ctx context.Context, auths []*coreauth.Auth, q
 			owner = *auths[0].OwnerUserID
 		}
 		var errRead error
-		users, errRead = h.repo.UserProxyInfo(ctx, owner, query.Get("proxy_id"))
+		users, errRead = h.repo.UserProxyInfo(ctx, owner, "")
 		if errRead == nil {
 			keys, errRead = h.repo.DedicatedKeyIDs(ctx)
 		}
@@ -125,21 +135,24 @@ func (h *Handler) authFileEntries(ctx context.Context, auths []*coreauth.Auth, q
 		state := states[index]
 		statesByCredential[state.CredentialID] = state
 	}
-	auths = matchingOAuthFiles(auths, query, users, true)
 	files := make([]gin.H, 0, len(auths))
 	for _, auth := range auths {
 		entry := authFileEntry(auth)
 		if includeOwnership {
-			entry["ownership"] = "public"
-			if auth.OwnerUserID != nil {
-				entry["ownership"] = "private"
-				info := users[*auth.OwnerUserID]
-				entry["user_id"] = *auth.OwnerUserID
-				entry["username"] = info.Username
-				entry["proxy_id"] = info.ProxyID
-				entry["proxy_name"] = info.ProxyName
-				entry["api_key_id"] = keys[auth.ID]
+			proxy := proxies[auth.ID]
+			entry["ownership"] = proxy.Ownership
+			entry["effective_proxy_id"] = proxy.EffectiveProxyID
+			if proxy.EffectiveProxyID != "" || auth.OwnerUserID != nil {
+				entry["proxy_name"] = proxy.ProxyName
+			}
+			if auth.RequiresPoolProxy() {
+				entry["proxy_id"] = proxy.ProxyID
 				delete(entry, "proxy_url")
+			}
+			if auth.OwnerUserID != nil {
+				entry["user_id"] = *auth.OwnerUserID
+				entry["username"] = users[*auth.OwnerUserID].Username
+				entry["api_key_id"] = keys[auth.ID]
 			}
 		}
 		if pluginID := quotaPluginIDs[strings.ToLower(strings.TrimSpace(auth.Provider))]; pluginID != "" && auth.OwnerUserID == nil {
@@ -178,7 +191,7 @@ func (h *Handler) DownloadAuthFile(c *gin.Context) {
 		return
 	}
 	auth := auths[0]
-	data, errMarshal := json.MarshalIndent(auth.Metadata, "", "  ")
+	data, errMarshal := json.MarshalIndent(cluster.ConfiguredCredential(auth).Metadata, "", "  ")
 	if errMarshal != nil {
 		respondError(c, http.StatusInternalServerError, "marshal_failed", errMarshal)
 		return
@@ -187,6 +200,14 @@ func (h *Handler) DownloadAuthFile(c *gin.Context) {
 	c.Header("Content-Type", "application/json; charset=utf-8")
 	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", authFileName(auth)))
 	_, _ = c.Writer.Write(data)
+}
+
+func respondUploadError(c *gin.Context, err error) {
+	if errors.Is(err, cluster.ErrProxyCapacity) {
+		respondError(c, http.StatusConflict, "proxy_unavailable", nil)
+		return
+	}
+	respondError(c, http.StatusBadRequest, "upload_failed", err)
 }
 
 // UploadAuthFile handles upload auth file.
@@ -206,7 +227,7 @@ func (h *Handler) UploadAuthFile(c *gin.Context) {
 		for _, header := range headers {
 			name, errStore := h.storeUploadedOAuth(c, header)
 			if errStore != nil {
-				respondError(c, http.StatusBadRequest, "upload_failed", errStore)
+				respondUploadError(c, errStore)
 				return
 			}
 			uploaded = append(uploaded, name)
@@ -221,7 +242,7 @@ func (h *Handler) UploadAuthFile(c *gin.Context) {
 	}
 	name, errStore := h.storeOAuthPayload(c, body, "")
 	if errStore != nil {
-		respondError(c, http.StatusBadRequest, "upload_failed", errStore)
+		respondUploadError(c, errStore)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "name": name})
@@ -361,6 +382,12 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	removeOAuthFieldPatchConcurrencyFields(body)
 	if auth.OwnerUserID != nil && len(body) > 0 {
 		respondError(c, http.StatusConflict, "private_credential", nil)
+		return
+	}
+	_, proxyURLSet := body["proxy_url"]
+	_, legacyProxyURLSet := body["proxy-url"]
+	if auth.PoolProxyID != "" && (proxyURLSet || legacyProxyURLSet) {
+		respondError(c, http.StatusConflict, "credential_proxy_assigned", nil)
 		return
 	}
 	changed, errPatch := applyOAuthFieldPatch(auth, body)
@@ -578,16 +605,16 @@ func (h *Handler) selectOAuthFiles(c *gin.Context, ctx context.Context, query ur
 		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuths)
 		return nil, false
 	}
-	var users map[uint]cluster.UserProxyInfo
-	if proxyID := query.Get("proxy_id"); proxyID != "" {
-		var errUsers error
-		users, errUsers = h.repo.UserProxyInfo(ctx, 0, proxyID)
-		if errUsers != nil {
+	var proxies map[string]cluster.CredentialProxyInfo
+	if query.Get("proxy_id") != "" {
+		var errProxies error
+		proxies, errProxies = h.repo.CredentialProxies(ctx, auths)
+		if errProxies != nil {
 			respondError(c, http.StatusInternalServerError, "credential_owner_load_failed", nil)
 			return nil, false
 		}
 	}
-	auths = matchingOAuthFiles(auths, query, users, byIndex)
+	auths = matchingOAuthFiles(auths, query, proxies, byIndex)
 	if all {
 		return auths, true
 	}

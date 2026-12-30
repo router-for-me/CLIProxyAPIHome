@@ -143,7 +143,7 @@ func TestUserOAuthProvidersViaSOCKS(t *testing.T) {
 	}
 	h.runtime.SetClusterAdapter(cluster.NewRuntimeAdapter(h.repo, "provider-test"))
 	proxy := "socks5://exit-user:exit-secret@" + server.Listener.Addr().String()
-	if _, errProxy := h.repo.CreateProxyPoolItem(ctx, cluster.ProxyPoolUpdate{Name: "login", ProxyURL: proxy, MaxUsers: 1}); errProxy != nil {
+	if _, errProxy := h.repo.CreateProxyPoolItem(ctx, cluster.ProxyPoolUpdate{Name: "login", ProxyURL: proxy, MaxUsers: 12}); errProxy != nil {
 		t.Fatal(errProxy)
 	}
 	name, unlimited := "owner", true
@@ -241,6 +241,8 @@ func TestUserOAuthProvidersViaSOCKS(t *testing.T) {
 	if counts, errCount := h.repo.ProxyOccupancy(ctx); errCount != nil || len(counts) != 0 {
 		t.Fatalf("cancelled or failed device login held a proxy slot: %v", errCount)
 	}
+	pool := privateEndpoint(t, router, "POST", "private-pool/key", nil, bearer, 200)["api_key"].(string)
+	var members []string
 	for _, tc := range []struct{ provider, flow, account string }{
 		{"claude", "browser", "claude-id"}, {"xai", "browser", "xai-id"}, {"devin", "browser", "devin-id"},
 		{"google-ultra", "browser", "google-ultra-id"}, {"antigravity", "browser", ""},
@@ -307,8 +309,13 @@ func TestUserOAuthProvidersViaSOCKS(t *testing.T) {
 			}
 			key := privateEndpoint(t, router, "GET", path+"/key", nil, bearer, 200)["api_key"].(string)
 			allowed, errAllowed := h.repo.AllowedAuthIDsForAPIKey(ctx, key)
-			if errAllowed != nil || !slices.Equal(allowed, []string{id}) {
+			if errAllowed != nil || !slices.Equal(allowed, []string{id}) || !strings.HasPrefix(key, "sk_private_") {
 				t.Fatalf("credential scope: %v", errAllowed)
+			}
+			members = append(members, id)
+			slices.Sort(members)
+			if got, errPool := h.repo.AllowedAuthIDsForAPIKey(ctx, pool); errPool != nil || !slices.Equal(got, members) {
+				t.Fatalf("pool membership after %s login: %v", tc.provider, errPool)
 			}
 			// Copilot and Antigravity obtain their catalogs asynchronously.
 			if tc.provider != "copilot" && tc.provider != "antigravity" {
@@ -319,6 +326,10 @@ func TestUserOAuthProvidersViaSOCKS(t *testing.T) {
 				dispatch, errDispatch := h.runtime.DispatchForAPIKey(ctx, models[0].ID, nil, key)
 				if errDispatch != nil || dispatch.AuthID != id || dispatch.Auth.ProxyURL != proxy {
 					t.Fatalf("private model dispatch: %v", errDispatch)
+				}
+				selected, errPool := h.runtime.DispatchForAPIKey(ctx, models[0].ID, nil, pool)
+				if errPool != nil || !slices.Contains(members, selected.AuthID) || selected.Auth.ProxyURL != proxy {
+					t.Fatalf("pool dispatch for %s: %v", tc.provider, errPool)
 				}
 			}
 			if tc.provider == "claude" {

@@ -1645,7 +1645,7 @@ func (r *Runtime) probeAntigravityModelCatalog(ctx context.Context, auth *coreau
 	if antigravityCatalogKnownDenied(auth, cfg, aicodeMode) {
 		return antigravityModelCapabilityHints{}, antigravityProbeStatusAuthError, true
 	}
-	if auth != nil && auth.OwnerUserID != nil && (r == nil || auth.ProxyURL != proxyURL || r.coreManager.CheckPrivateProxy(ctx, auth) != nil) {
+	if auth.RequiresPoolProxy() && (r == nil || auth.ProxyURL != proxyURL || r.coreManager.CheckPrivateProxy(ctx, auth) != nil) {
 		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError, false
 	}
 	aicodeTargetURL, _ := resolveAntigravityAICodeProbeBaseURL(auth.AntigravityCredential())

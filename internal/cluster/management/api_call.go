@@ -81,7 +81,7 @@ func (h *Handler) APICall(c *gin.Context) {
 	}
 
 	var transport http.RoundTripper
-	if auth != nil && auth.OwnerUserID != nil {
+	if auth.RequiresPoolProxy() {
 		if errProxy := h.repo.CheckPrivateProxy(ctx, auth); errProxy != nil {
 			respondError(c, http.StatusServiceUnavailable, "credential_unavailable", nil)
 			return

@@ -2,7 +2,7 @@ package cluster
 
 import (
 	"context"
-	"errors"
+	"slices"
 	"time"
 
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
@@ -78,9 +78,15 @@ func (r *Repository) UserCredentials(ctx context.Context, userID uint, id string
 	for _, key := range keys {
 		keyByID[*key.AuthID] = key
 	}
-	p, errProxy := userProxy(db, userID, ProxyBound, time.Time{})
-	if errProxy != nil && !errors.Is(errProxy, ErrProxyUnavailable) {
-		return nil, errProxy
+	var proxies []ProxyPoolRecord
+	if errProxies := db.Where("id IN (?)", db.Model(&AuthRecord{}).Select("proxy_id").Where("uuid IN ?", ids)).Find(&proxies).Error; errProxies != nil {
+		return nil, errProxies
+	}
+	available := make(map[string]string)
+	for i := range proxies {
+		if proxies[i].Available() {
+			available[proxies[i].ID] = proxies[i].ProxyURL
+		}
 	}
 	items := make([]UserCredential, 0, len(records))
 	now := time.Now().UTC()
@@ -97,9 +103,20 @@ func (r *Repository) UserCredentials(ctx context.Context, userID uint, id string
 			accountID = ""
 		}
 		items = append(items, UserCredential{Auth: a, Key: key, Quota: quota, AccountID: accountID,
-			ServiceAvailable: p != nil && p.ProxyURL == a.ProxyURL && key.ID != 0 && a.CredentialAvailable(now)})
+			ServiceAvailable: a.ProxyURL != "" && available[records[i].ProxyID] == a.ProxyURL && key.ID != 0 && a.CredentialAvailable(now)})
 	}
 	return items, nil
+}
+
+func (r *Repository) UserPrivatePoolKey(ctx context.Context, userID uint) (*APIKeyRecord, error) {
+	db, errDB := r.database()
+	if errDB != nil {
+		return nil, errDB
+	}
+	var key APIKeyRecord
+	errRead := db.WithContext(contextOrBackground(ctx)).
+		Where("user_id = ? AND private_pool AND auth_id IS NULL", userID).Take(&key).Error
+	return &key, errRead
 }
 
 func (r *Repository) UserCredentialKey(ctx context.Context, userID uint, id string) (*APIKeyRecord, error) {
@@ -108,9 +125,9 @@ func (r *Repository) UserCredentialKey(ctx context.Context, userID uint, id stri
 		return nil, errDB
 	}
 	var key APIKeyRecord
-	errRead := db.WithContext(contextOrBackground(ctx)).Select("api_key.id, api_key.api_key").
+	errRead := db.WithContext(contextOrBackground(ctx)).Select("api_key.id, api_key.api_key, api_key.auth_id").
 		Joins("JOIN auth ON auth.uuid = api_key.auth_id AND auth.user_id = api_key.user_id AND auth.deleted_at IS NULL").
-		Where("api_key.user_id = ? AND api_key.auth_id = ?", userID, id).Take(&key).Error
+		Where("api_key.user_id = ? AND api_key.auth_id = ? AND NOT api_key.private_pool", userID, id).Take(&key).Error
 	return &key, errRead
 }
 
@@ -136,17 +153,28 @@ func (r *Repository) ChangeUserCredential(ctx context.Context, userID uint, id s
 	})
 }
 
-// UserProxyInfo is only returned through authenticated v8 management APIs.
+// ProxyAssignment represents one credential or new authorization in the management API.
+type ProxyAssignment struct {
+	CredentialID  string     `json:"credential_id,omitempty"`
+	ProxyID       string     `json:"proxy_id"`
+	ProxyName     string     `json:"proxy_name"`
+	Status        string     `json:"status"`
+	HealthStatus  string     `json:"health_status"`
+	Enabled       bool       `json:"enabled"`
+	ReservedUntil *time.Time `json:"reserved_until,omitempty"`
+}
+
 type UserProxyInfo struct {
-	UserID          uint       `json:"user_id"`
-	Username        string     `json:"username"`
-	ProxyID         string     `json:"proxy_id"`
-	ProxyName       string     `json:"proxy_name"`
-	Status          string     `json:"status"`
-	HealthStatus    string     `json:"health_status"`
-	Enabled         bool       `json:"enabled"`
-	CredentialCount int        `json:"credential_count"`
-	ReservedUntil   *time.Time `json:"reserved_until,omitempty"`
+	Assignments     []ProxyAssignment `json:"assignments" gorm:"-"`
+	UserID          uint              `json:"user_id"`
+	Username        string            `json:"username"`
+	ProxyID         string            `json:"proxy_id"`
+	ProxyName       string            `json:"proxy_name"`
+	Status          string            `json:"status"`
+	HealthStatus    string            `json:"health_status"`
+	Enabled         bool              `json:"enabled"`
+	CredentialCount int               `json:"credential_count"`
+	ReservedUntil   *time.Time        `json:"reserved_until,omitempty"`
 }
 
 func (r *Repository) UserProxyInfo(ctx context.Context, userID uint, proxyID string) (map[uint]UserProxyInfo, error) {
@@ -159,30 +187,76 @@ func (r *Repository) UserProxyInfo(ctx context.Context, userID uint, proxyID str
 		return nil, errNow
 	}
 	db = db.WithContext(contextOrBackground(ctx))
-	counts := db.Model(&AuthRecord{}).Select("user_id, COUNT(*) AS total").Where("user_id IS NOT NULL").Group("user_id")
+	owners := db.Table(`"user" AS u`).Select("u.id AS user_id, u.username, b.proxy_id, b.status, p.name AS proxy_name, p.health_status, p.enabled").
+		Joins("LEFT JOIN user_proxy_binding b ON b.user_id=u.id").
+		Joins("LEFT JOIN proxy_pool p ON p.id=b.proxy_id AND p.deleted_at IS NULL").Where("u.deleted_at IS NULL")
 	if userID != 0 {
-		counts = counts.Where("user_id = ?", userID)
-	}
-	query := db.Table(`"user" AS u`).
-		Select(`u.id AS user_id, u.username, b.proxy_id, p.name AS proxy_name, b.status, b.reserved_until,
-            p.health_status, p.enabled, COALESCE(a.total,0) AS credential_count`).
-		Joins("LEFT JOIN user_proxy_binding b ON b.user_id = u.id AND (b.status <> ? OR b.reserved_until > ?)", ProxyReserved, now).
-		Joins("LEFT JOIN proxy_pool p ON p.id = b.proxy_id AND p.deleted_at IS NULL").
-		Joins("LEFT JOIN (?) a ON a.user_id = u.id", counts).
-		Where("u.deleted_at IS NULL")
-	if userID != 0 {
-		query = query.Where("u.id = ?", userID)
-	}
-	if proxyID != "" {
-		query = query.Where("b.proxy_id = ?", proxyID)
+		owners = owners.Where("u.id = ?", userID)
 	}
 	var rows []UserProxyInfo
-	if errRead := query.Scan(&rows).Error; errRead != nil {
+	if errRead := owners.Scan(&rows).Error; errRead != nil {
 		return nil, errRead
 	}
 	result := make(map[uint]UserProxyInfo, len(rows))
 	for _, row := range rows {
+		row.Assignments = []ProxyAssignment{}
+		if row.Status == ProxyBound {
+			row.Status = "preferred"
+		}
 		result[row.UserID] = row
+	}
+	// Keep a single binding summary for old clients only when it is unambiguous.
+	credentials := db.Model(&AuthRecord{}).Select("user_id, uuid AS credential_id, proxy_id, NULL AS reserved_until").Where("user_id IS NOT NULL")
+	reservations := db.Model(&OAuthSessionRecord{}).Select("user_id, '' AS credential_id, proxy_id, expires_at AS reserved_until").
+		Where("user_id IS NOT NULL AND auth_id = '' AND status IN ? AND expires_at > ?", activeUserLogins, now)
+	if userID != 0 {
+		credentials = credentials.Where("user_id = ?", userID)
+		reservations = reservations.Where("user_id = ?", userID)
+	}
+	var bindings []struct {
+		UserID          uint
+		ProxyAssignment `gorm:"embedded"`
+	}
+	query := db.Table("(? UNION ALL ?) AS b", credentials, reservations).
+		Select("b.*, p.name AS proxy_name, p.health_status, p.enabled").
+		Joins("LEFT JOIN proxy_pool p ON p.id=b.proxy_id AND p.deleted_at IS NULL").
+		Order("b.user_id, b.credential_id, b.proxy_id, b.reserved_until")
+	if errBindings := query.Scan(&bindings).Error; errBindings != nil {
+		return nil, errBindings
+	}
+	for _, b := range bindings {
+		info, ok := result[b.UserID]
+		if !ok {
+			continue
+		}
+		item := b.ProxyAssignment
+		if item.CredentialID == "" {
+			item.Status = ProxyReserved
+		} else {
+			info.CredentialCount++
+			item.Status = ProxyBound
+			if item.ProxyID == "" {
+				item.Status = ProxyUnbound
+			}
+		}
+		if len(info.Assignments) == 0 {
+			info.ProxyID, info.ProxyName, info.Status = item.ProxyID, item.ProxyName, item.Status
+			info.HealthStatus, info.Enabled, info.ReservedUntil = item.HealthStatus, item.Enabled, item.ReservedUntil
+		} else if info.ProxyID != item.ProxyID || info.Status != item.Status {
+			info.Status = "mixed"
+			info.ProxyID, info.ProxyName, info.HealthStatus, info.Enabled, info.ReservedUntil = "", "", "", false, nil
+		} else if item.ReservedUntil != nil && (info.ReservedUntil == nil || info.ReservedUntil.Before(*item.ReservedUntil)) {
+			info.ReservedUntil = item.ReservedUntil
+		}
+		info.Assignments = append(info.Assignments, item)
+		result[b.UserID] = info
+	}
+	if proxyID != "" {
+		for id, info := range result {
+			if info.ProxyID != proxyID && !slices.ContainsFunc(info.Assignments, func(b ProxyAssignment) bool { return b.ProxyID == proxyID }) {
+				delete(result, id)
+			}
+		}
 	}
 	return result, nil
 }

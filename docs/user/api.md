@@ -173,6 +173,10 @@ The table below is extracted from the User API route group registered by `intern
 | `POST` | `/credentials/:id/reauthorize` |
 | `GET` | `/credentials/:id/key` |
 | `POST` | `/credentials/:id/key/rotate` |
+| `POST` | `/private-pool/key` |
+| `GET` | `/private-pool/key` |
+| `POST` | `/private-pool/key/rotate` |
+| `DELETE` | `/private-pool/key` |
 | `GET` | `/me` |
 | `PATCH` | `/password` |
 | `POST` | `/password` |
@@ -713,7 +717,7 @@ On success, reveal the dedicated key using the credential ID. Send the key to CP
 
 **Renewal** uses `POST /credentials/:id/reauthorize` with `{}`. Home selects the original provider and requires a matching identity. Renewal preserves the credential ID, owner, enabled state, key and exit. It clears obsolete authentication errors while preserving independent quota and execution cooldowns. Meta identifies the account by the email returned by the provider. Neither Kimi flow supplies a stable account ID. Home can detect reuse of the same grant but cannot match independent grants to an account. Normal token refresh preserves the binding. To sign in to Kimi again, add a new credential and use its new dedicated key. A different grant cannot overwrite the original credential.
 
-The first login reserves one available SOCKS5 exit for the user. Concurrent sessions share the reservation. The first success binds it permanently and atomically creates the credential and its key. Failure, cancellation or expiry releases a reservation after the last active login ends. Deleting all accounts leaves a confirmed binding in place. Only an administrator can change or release it. The provider sign-in page uses the browser's own network.
+Each new account login reserves one SOCKS5 slot. Accounts belonging to the same user can use different exits. Success commits the credential, its binding and its automatically generated dedicated key together. Failure, cancellation or expiry releases that reservation. Renewal reuses the original slot even on a full proxy. Disabling a credential keeps its slot. Deleting it frees the slot. Only an administrator can move or release a binding. The sign-in page uses the browser’s own network.
 
 ### Manage a private credential
 
@@ -724,7 +728,7 @@ The first login reserves one available SOCKS5 exit for the user. Concurrent sess
   "id":"b35c8a12-8f6c-484b-90b8-4ecfa08500be","name":"owner@example.org",
   "provider":"codex","account_id":"account-1","status":"active","disabled":false,
   "service_available":true,"created_at":"2026-12-28T10:07:00Z","last_refreshed_at":null,
-  "api_key_id":24,"masked_key":"••••abcd",
+  "api_key_id":24,"key_type":"dedicated","masked_key":"••••abcd",
   "quota":{"status":"ok","freshness":"fresh","observed_at":"2026-12-28T10:09:00Z",
     "reset_at":"2026-12-28T15:00:00Z",
     "windows":[{"id":"primary","remaining_ratio":0.75,"window_seconds":18000,"reset_at":"2026-12-28T15:00:00Z"}]}
@@ -736,7 +740,7 @@ The first login reserves one available SOCKS5 exit for the user. Concurrent sess
 | `PATCH /credentials/:id` with `{"disabled":true}` or `{"disabled":false}` | Changes the enabled state. Returns `200` and `{"status":"ok"}`. |
 | `GET /credentials/:id` | Includes the stored `quota` object with the remaining amount or ratio and reset time for each window. |
 | `POST /credentials/:id/quota` | Queues a fresh observation. `202 {"accepted":1}` means queued. Zero means no additional job was queued. Read `GET /credentials/:id` again after collection. |
-| `GET /credentials/:id/key` | Returns `{"id":24,"api_key":"cpah_example"}`. Do not persist the revealed key in a UI cache. |
+| `GET /credentials/:id/key` | Returns `{"id":24,"key_type":"dedicated","api_key":"sk_private_example"}`. Do not persist the revealed key in a UI cache. |
 | `POST /credentials/:id/key/rotate` | Returns the same shape and key ID with a new secret. The previous secret immediately loses dispatch access. Update clients before their next call. |
 | `DELETE /credentials/:id` | Revokes its key and deletes the credential and quota snapshot. Returns `200 {"status":"ok"}`. |
 
@@ -744,9 +748,30 @@ Dedicated keys are separate from the editable `/api-keys` list. A dedicated key 
 
 Each user may have up to 4 unexpired OAuth sessions in progress, including renewals. Excess requests return `429 oauth_session_limit`. Each Home process accepts up to 64 simultaneous device logins. When full, it returns `503 device_login_capacity_exhausted`; browser logins are unaffected.
 
-`400 unsupported_provider` indicates an unknown or unconfigured provider. `502 oauth_start_failed` means Home could not start the login. `409 account_conflict` means the account is already linked or the renewal identity differs. `400 invalid_callback` means the state or redirect is invalid. A denial returns `400 oauth_denied`. An unsuccessful exchange can return `502 oauth_exchange_failed`. Start another login after a terminal error. `503 account_capacity_exhausted` requires more capacity for new users. `503 account_service_unavailable` requires restoration of the existing service. User responses contain no proxy configuration, OAuth tokens, PKCE verifier or credential file.
+`400 unsupported_provider` indicates an unknown or unconfigured provider. `502 oauth_start_failed` means Home could not start the login. `409 account_conflict` means the account is already linked or the renewal identity differs. `400 invalid_callback` means the state or redirect is invalid. A denial returns `400 oauth_denied`. An unsuccessful exchange can return `502 oauth_exchange_failed`. Start another login after a terminal error. `503 account_capacity_exhausted` requires more capacity for a new credential. `503 account_service_unavailable` requires restoration of the existing service. User responses contain no proxy configuration, OAuth tokens, PKCE verifier or credential file.
 
 For deployment, migration and CPA egress limitations, see the [management guide](../management/api.md#private-credentials-and-fixed-proxies).
+
+### Private pool key
+
+Each user can opt into one private pool key to use several of their own OAuth accounts. The following operations require the User API session token and no request body. Home derives the owner from the session. Send `Authorization: Bearer <API key>` to CPA for model requests. Keep the key secret. Any client holding it can use the eligible accounts in the pool.
+
+| `key_type` | Generated prefix | Dispatch scope |
+| --- | --- | --- |
+| `public` | `sk_public_` | Ordinary keys use the public pool only. |
+| `dedicated` | `sk_private_` | OAuth creates a dedicated key for a single credential. |
+| `private_pool` | `sk_pool_` | Only private credentials owned by the signed-in user. |
+
+| Operation | Result |
+| --- | --- |
+| `POST /private-pool/key` | Creates the key and returns `200 {"id":25,"key_type":"private_pool","api_key":"sk_pool_example"}`. An existing key returns `409 api_key_exists`. |
+| `GET /private-pool/key` | Reveals the current key in the same format. |
+| `POST /private-pool/key/rotate` | Replaces the secret while retaining the ID and group settings. The old secret immediately loses access. |
+| `DELETE /private-pool/key` | Revokes the pool key and returns `200 {"status":"ok"}`. Credentials, dedicated keys and usage history remain intact. |
+
+Reading, rotating or deleting a missing key returns `404 not_found`. Users may create the key before connecting accounts. New credentials join automatically. Disabled and deleted credentials leave the eligible set. Deleting the last credential retains the pool key. Home applies the requested model, the pool key's own channel and model groups, and the existing billing, concurrency, session affinity and retry rules. If an account is cooling down or out of quota, Home can select another eligible member. An empty pool fails the request without falling back to public credentials or another user. If one exit becomes unavailable, the pool key can still use eligible credentials on other exits.
+
+Generated prefixes help identify new keys. Existing keys and custom values keep working. Use the returned `key_type` for classification. Creating or changing a custom value with another type's reserved prefix returns `400 invalid_api_key_prefix`.
 
 ## Model Catalog
 
@@ -948,7 +973,7 @@ Example response:
 | --- | --- | --- |
 | `restricted` | boolean | `true` if the user has no keys or every key has credential, channel, or model restrictions. An unrestricted ordinary key still covers public credentials only. |
 | `api_key_count` | number | How many API keys the user holds. |
-| `reason` | string | `unrestricted`, `model_groups`, `credentials` (including dedicated keys and channel restrictions), or `no_api_keys`. |
+| `reason` | string | `unrestricted`, `model_groups`, `credentials` (including dedicated keys, private pools and channel restrictions), or `no_api_keys`. |
 
 The list combines the models allowed by each owned key after applying its credential and group restrictions. An ordinary key with no group restrictions still excludes private credentials. A user without a key sees no accessible models. The public catalog and shared availability samples exclude private accounts.
 
@@ -1124,7 +1149,7 @@ API key routes operate only on API keys bound to the authenticated `user.id`.
 
 ### GET `/api-keys`
 
-Lists ordinary API keys owned by the authenticated user. Dedicated keys are managed under `/credentials`.
+Lists ordinary API keys owned by the authenticated user. Manage dedicated keys under `/credentials` and the private pool key under `/private-pool/key`.
 
 Headers:
 
@@ -1139,6 +1164,7 @@ Example response:
   "api_keys": [
     {
       "id": 1,
+      "key_type": "public",
       "api-key": "client-key",
       "api_key": "client-key",
       "channels": [1],
@@ -1150,6 +1176,7 @@ Example response:
   "items": [
     {
       "id": 1,
+      "key_type": "public",
       "api-key": "client-key",
       "api_key": "client-key",
       "channels": [1],
@@ -1163,7 +1190,7 @@ Example response:
 
 ### POST `/api-keys`
 
-Creates an API key owned by the authenticated user. If `api_key` is omitted, Home generates one.
+Creates an ordinary key for the authenticated user. Omitting `api_key` generates a key with the `sk_public_` prefix.
 
 Headers:
 
@@ -1195,6 +1222,7 @@ Example response:
 {
   "api_key": {
     "id": 1,
+    "key_type": "public",
     "api-key": "client-key",
     "api_key": "client-key",
     "channels": [1],

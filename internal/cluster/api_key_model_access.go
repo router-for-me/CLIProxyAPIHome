@@ -72,7 +72,7 @@ func (r *Repository) UserModelAccess(ctx context.Context, userID uint) (UserMode
 	var publicIDs []string
 	var loaded bool
 	for i := range records {
-		if records[i].AuthID == nil && !loaded {
+		if !records[i].IsPrivate() && !loaded {
 			var errIDs error
 			publicIDs, errIDs = r.PublicCatalogIDs(ctx)
 			if errIDs != nil {
@@ -114,7 +114,7 @@ func (r *Repository) modelAccessForRecord(ctx context.Context, db *gorm.DB, reco
 	modelChannels := make(map[string][]uint)
 	allChannelIDs := append([]uint(nil), baseChannelIDs...)
 	for modelKey, details := range detailsByModel {
-		channelIDs, channelsRestricted, errChannels := modelChannelGroupIDsFromDetails(details, modelKey, record.AuthID != nil)
+		channelIDs, channelsRestricted, errChannels := modelChannelGroupIDsFromDetails(details, modelKey, record.IsPrivate())
 		if errChannels != nil {
 			return nil, false, errChannels
 		}
@@ -161,7 +161,7 @@ func (r *Repository) modelAccessForRecord(ctx context.Context, db *gorm.DB, reco
 		modelAuthIDs[modelKey] = authIDsForChannels(channelIDs)
 	}
 	scoped, errScope := r.credentialAccess(ctx, db, record, authIDs, false)
-	if record.AuthID == nil && publicIDs != nil {
+	if !record.IsPrivate() && publicIDs != nil {
 		scoped = intersectAllowedAuthIDs(scoped, publicIDs)
 	}
 	if errors.Is(errScope, ErrProxyUnavailable) {
@@ -170,6 +170,6 @@ func (r *Repository) modelAccessForRecord(ctx context.Context, db *gorm.DB, reco
 		return nil, false, errScope
 	}
 	policy := coreauth.NewModelAccess(scoped, modelIDs, modelAuthIDs)
-	policy.AllowLocalExecutors = record.AuthID == nil && authIDs == nil
+	policy.AllowLocalExecutors = !record.IsPrivate() && authIDs == nil
 	return policy, restricted, nil
 }

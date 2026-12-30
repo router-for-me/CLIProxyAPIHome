@@ -22,6 +22,7 @@ import (
 	"github.com/gin-gonic/gin"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/quota"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
@@ -230,11 +231,89 @@ func TestCollectCredentialQuotaLookupErrors(t *testing.T) {
 	}
 }
 
+func TestPrivatePoolKeyLifecycle(t *testing.T) {
+	ctx := t.Context()
+	h, router, db := newUserEmailTestHandler(t, nil)
+	if _, errInit := h.repo.EnsureLifecycleConfig(ctx, 20*time.Second); errInit != nil {
+		t.Fatal(errInit)
+	}
+	h.runtime.SetClusterAdapter(cluster.NewRuntimeAdapter(h.repo, "worker"))
+	peer := gin.New()
+	Register(peer.Group("/user"), NewHandler(cluster.NewRepository(db), h.runtime))
+	login := func(name string) string {
+		t.Helper()
+		user, errUser := h.repo.CreateUser(ctx, cluster.UserUpdate{Username: &name})
+		if errUser != nil {
+			t.Fatal(errUser)
+		}
+		return createUserTestBearerToken(t, h, user.ID, user.SessionVersion)
+	}
+	alice, bob := login("pool-alice"), login("pool-bob")
+	const path = "private-pool/key"
+	for _, method := range []string{"GET", "POST", "DELETE"} {
+		privateEndpoint(t, router, method, path, nil, "", 401)
+	}
+	privateEndpoint(t, router, "POST", path+"/rotate", nil, "", 401)
+	privateEndpoint(t, router, "GET", path, nil, alice, 404)
+	privateEndpoint(t, router, "POST", path+"/rotate", nil, alice, 404)
+	public := privateEndpoint(t, router, "POST", "api-keys", nil, alice, 200)["api_key"].(map[string]any)
+	if public["key_type"] != "public" || !strings.HasPrefix(public["api_key"].(string), "sk_public_") {
+		t.Fatal("unexpected generated public key")
+	}
+	for _, reserved := range []string{"sk_pool_custom", "sk_private_custom"} {
+		if res := privateEndpoint(t, router, "POST", "api-keys", gin.H{"api_key": reserved}, alice, 400); res["error"] != "invalid_api_key_prefix" {
+			t.Fatal("expected a key prefix error")
+		}
+		privateEndpoint(t, router, "PATCH", "api-keys", gin.H{"id": public["id"], "new_api_key": reserved}, alice, 400)
+	}
+	pool := privateEndpoint(t, router, "POST", path, nil, alice, 200)
+	key := pool["api_key"].(string)
+	if pool["key_type"] != "private_pool" || !strings.HasPrefix(key, "sk_pool_") {
+		t.Fatal("unexpected generated pool key")
+	}
+	privateEndpoint(t, peer, "POST", path, nil, alice, 409)
+	privateEndpoint(t, peer, "GET", path, nil, bob, 404)
+	privateEndpoint(t, peer, "POST", path+"/rotate", nil, bob, 404)
+	privateEndpoint(t, peer, "DELETE", path, nil, bob, 404)
+	if got := privateEndpoint(t, peer, "GET", path, nil, alice, 200); got["api_key"] != key || got["id"] != pool["id"] {
+		t.Fatal("pool creation was not stable across Home nodes")
+	}
+	ordinary := privateEndpoint(t, router, "GET", "api-keys", nil, alice, 200)["items"].([]any)
+	if len(ordinary) != 1 || ordinary[0].(map[string]any)["id"] != public["id"] {
+		t.Fatal("pool key entered the public key list")
+	}
+	privateEndpoint(t, router, "PATCH", "api-keys", gin.H{"id": pool["id"], "channels": []uint{}}, alice, 404)
+	privateEndpoint(t, router, "DELETE", "api-keys", gin.H{"id": pool["id"]}, alice, 409)
+	other := privateEndpoint(t, peer, "POST", path, nil, bob, 200)
+	rotated := privateEndpoint(t, peer, "POST", path+"/rotate", nil, alice, 200)
+	next := rotated["api_key"].(string)
+	if next == key || rotated["id"] != pool["id"] || !strings.HasPrefix(next, "sk_pool_") {
+		t.Fatal("rotation must only replace the secret")
+	}
+	if ok, errKey := h.repo.ValidateAPIKey(ctx, key); ok || errKey != nil {
+		t.Fatal("retired key remained active")
+	}
+	privateEndpoint(t, router, "DELETE", path, nil, alice, 200)
+	privateEndpoint(t, peer, "GET", path, nil, alice, 404)
+	recreated := privateEndpoint(t, peer, "POST", path, nil, alice, 200)
+	if recreated["api_key"] == next || recreated["api_key"] == key || recreated["id"] == pool["id"] {
+		t.Fatal("recreated pool reused a retired key")
+	}
+	if ok, errKey := h.repo.ValidateAPIKey(ctx, next); ok || errKey != nil {
+		t.Fatal("revoked key remained active")
+	}
+	if got := privateEndpoint(t, router, "GET", path, nil, bob, 200); got["api_key"] != other["api_key"] {
+		t.Fatal("changed another user's pool")
+	}
+}
+
 // This test is serial because it installs trust for httptest's certificate.
 // Each login uses its own actual SOCKS5 dialer and the production SDK endpoint.
 func TestUserCredentialCodexViaSOCKS(t *testing.T) {
 	ctx := t.Context()
-	h, router, db := newUserEmailTestHandler(t, nil)
+	h, router, db := newUserEmailTestHandler(t, func(cfg *config.Config) {
+		cfg.RequestRetry = 1
+	})
 	if _, errInit := h.repo.EnsureLifecycleConfig(ctx, 20*time.Second); errInit != nil {
 		t.Fatal(errInit)
 	}
@@ -258,7 +337,11 @@ func TestUserCredentialCodexViaSOCKS(t *testing.T) {
 		t.Cleanup(server.Close)
 		roots.AddCert(server.Certificate())
 		a.proxy = "socks5://exit-user:exit-secret@" + server.Listener.Addr().String()
-		if _, errProxy := h.repo.CreateProxyPoolItem(ctx, cluster.ProxyPoolUpdate{Name: name, ProxyURL: a.proxy, MaxUsers: 1}); errProxy != nil {
+		capacity := 1
+		if i == 0 {
+			capacity = 2
+		} // Alice adds a second credential later.
+		if _, errProxy := h.repo.CreateProxyPoolItem(ctx, cluster.ProxyPoolUpdate{Name: name, ProxyURL: a.proxy, MaxUsers: capacity}); errProxy != nil {
 			t.Fatal(errProxy)
 		}
 		unlimited := true
@@ -348,7 +431,7 @@ func TestUserCredentialCodexViaSOCKS(t *testing.T) {
 		}
 		key := privateEndpoint(t, router, "GET", path+"/key", nil, a.bearer, 200)
 		a.key = key["api_key"].(string)
-		if !strings.HasPrefix(a.key, "cpah_") {
+		if !strings.HasPrefix(a.key, "sk_private_") || key["key_type"] != "dedicated" {
 			t.Fatal("invalid generated key")
 		}
 		auth, _, errGet := h.repo.GetAuth(ctx, a.credential)
@@ -406,7 +489,7 @@ func TestUserCredentialCodexViaSOCKS(t *testing.T) {
 		t.Fatal("re-enabled credential is missing from the catalog")
 	}
 	rotated := privateEndpoint(t, router, "POST", path+"/key/rotate", nil, first.bearer, 200)
-	if rotated["api_key"] == first.key {
+	if rotated["api_key"] == first.key || !strings.HasPrefix(rotated["api_key"].(string), "sk_private_") {
 		t.Fatal("rotation did not replace the key")
 	}
 	start := privateEndpoint(t, router, "POST", path+"/reauthorize", nil, first.bearer, 200)
@@ -418,6 +501,7 @@ func TestUserCredentialCodexViaSOCKS(t *testing.T) {
 	}
 	// Both accounts are eligible for the same model, user and affinity header.
 	// A cooldown on the first key must never send it to the second account.
+	pool := privateEndpoint(t, router, "POST", "private-pool/key", nil, first.bearer, 200)["api_key"].(string)
 	second := privateEndpoint(t, router, "POST", "oauth/start", gin.H{"provider": "codex"}, first.bearer, 200)
 	secondURL, _ := url.Parse(second["url"].(string))
 	first.upstream.challenge.Store(secondURL.Query().Get("code_challenge"))
@@ -426,6 +510,22 @@ func TestUserCredentialCodexViaSOCKS(t *testing.T) {
 	siblingKey := privateEndpoint(t, router, "GET", "credentials/"+sibling+"/key", nil, first.bearer, 200)["api_key"].(string)
 	model := registry.GetGlobalRegistry().GetModelsForClient(first.credential)[0].ID
 	headers := http.Header{"X-Session-Id": {"shared-session"}}
+	for _, target := range []string{first.credential, sibling} {
+		dispatch, errDispatch := h.runtime.DispatchForAPIKeyWithConcurrency(ctx, model, headers, pool, "", nil, target, home.DispatchConcurrencyContext{})
+		if errDispatch != nil || dispatch.AuthID != target || dispatch.Auth.ProxyURL != first.proxy {
+			t.Fatalf("pool member dispatch failed: %v", errDispatch)
+		}
+		retry, errRetry := h.runtime.DispatchForAPIKeyWithConcurrency(ctx, model, headers, pool, "", []string{target}, "", home.DispatchConcurrencyContext{RetryRound: 1})
+		if errRetry != nil || retry.AuthID == target || (retry.AuthID != first.credential && retry.AuthID != sibling) {
+			t.Fatalf("pool retry failed: %v", errRetry)
+		}
+	}
+	if _, errPin := h.runtime.DispatchForAPIKeyWithConcurrency(ctx, model, headers, pool, "", nil, other.credential, home.DispatchConcurrencyContext{}); errPin == nil {
+		t.Fatal("pool dispatched outside the owner's account")
+	}
+	if _, errRetry := h.runtime.DispatchForAPIKeyWithConcurrency(ctx, model, headers, pool, "", []string{first.credential, sibling}, "", home.DispatchConcurrencyContext{RetryRound: 1}); errRetry == nil {
+		t.Fatal("exhausted pool switched owners")
+	}
 	for _, exceeded := range []bool{false, true} {
 		retry := time.Now().UTC().Add(time.Hour)
 		_, _, _, errMutate := h.repo.MutateAuth(ctx, first.credential, "update", func(a *coreauth.Auth) bool {
@@ -448,6 +548,9 @@ func TestUserCredentialCodexViaSOCKS(t *testing.T) {
 		}
 		if _, errBlocked := h.runtime.DispatchForAPIKey(ctx, model, headers, rotated["api_key"].(string)); errBlocked == nil {
 			t.Fatalf("blocked account dispatched with quota exceeded=%t", exceeded)
+		}
+		if selected, errPool := h.runtime.DispatchForAPIKey(ctx, model, headers, pool); errPool != nil || selected.AuthID != sibling {
+			t.Fatalf("pool did not skip blocked account with quota exceeded=%t: %v", exceeded, errPool)
 		}
 	}
 	privateEndpoint(t, router, "DELETE", path, nil, first.bearer, 200)

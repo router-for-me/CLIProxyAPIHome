@@ -772,6 +772,7 @@ func authIndexFromRecord(record *AuthRecord, auth *coreauth.Auth) AuthIndex {
 	}
 	if auth != nil {
 		item.OwnerUserID = auth.OwnerUserID
+		item.PoolProxyID = auth.PoolProxyID
 		item.CredentialIdentityVersion = auth.CredentialIdentityVersion
 		if item.UUID == "" {
 			item.UUID = strings.TrimSpace(auth.ID)
@@ -861,6 +862,7 @@ func authFromIndex(item AuthIndex) *coreauth.Auth {
 
 		CredentialIdentityVersion: item.CredentialIdentityVersion,
 		OwnerUserID:               item.OwnerUserID,
+		PoolProxyID:               item.PoolProxyID,
 	}
 }
 

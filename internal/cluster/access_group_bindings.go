@@ -37,7 +37,7 @@ func ensureAPIKeyGroupsNotDeleted(tx *gorm.DB, channels, modelGroups *[]uint) er
 	return nil
 }
 
-// Keep legacy public inheritance, but distinguish deletion of a dedicated key's
+// Keep legacy public inheritance, but distinguish deletion of a private key's
 // last restriction from an explicit unrestricted binding.
 func removeAccessGroupBindings(tx *gorm.DB, channelIDs, modelIDs []uint) error {
 	changed := false
@@ -65,7 +65,7 @@ func removeAccessGroupBindings(tx *gorm.DB, channelIDs, modelIDs []uint) error {
 		// Model details can be shared. Their removal flag only affects private keys.
 		private := "TRUE AS private"
 		if _, key := binding.model.(*APIKeyRecord); key {
-			private = "auth_id IS NOT NULL AS private"
+			private = "(auth_id IS NOT NULL OR private_pool) AS private"
 		}
 		if errFind := tx.Unscoped().Model(binding.model).
 			Select("id", binding.column+" AS bindings", private).Find(&records).Error; errFind != nil {

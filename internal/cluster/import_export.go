@@ -160,8 +160,9 @@ func ImportLocalState(ctx context.Context, opts ImportOptions) (ImportStats, err
 	errTransaction := withConcurrencyTransaction(ctx, db, func(tx *gorm.DB) error {
 		// Config upserts share the snapshot mutation lock. Acquire it before
 		// activation, credential, or event locks even when no API keys are imported.
-		if errLock := lockAPIKeyMutationTransaction(tx); errLock != nil {
-			return errLock
+		batchCtx, checkCapacity, errCapacity := beginPublicProxyEdit(ctx, tx, true)
+		if errCapacity != nil {
+			return errCapacity
 		}
 		gate, errGate := lockConcurrencyActivationGate(tx)
 		if errGate != nil {
@@ -186,7 +187,7 @@ func ImportLocalState(ctx context.Context, opts ImportOptions) (ImportStats, err
 			if errResults != nil {
 				return errResults
 			}
-			if errReconcile := txRepo.reconcileProviderAuthsWithLockedActivationGateTx(ctx, tx, key, next, ConcurrencyCredentialReferenceChecker{}); errReconcile != nil {
+			if errReconcile := txRepo.reconcileProviderAuthsWithLockedActivationGateTx(batchCtx, tx, key, next, ConcurrencyCredentialReferenceChecker{}); errReconcile != nil {
 				return mapCredentialConcurrencyOrphan(errReconcile)
 			}
 			for _, result := range results {
@@ -199,7 +200,7 @@ func ImportLocalState(ctx context.Context, opts ImportOptions) (ImportStats, err
 				continue
 			}
 			delete(auth.Attributes, "provider_credential_id_generated")
-			_, result, errUpsertAuth := txRepo.UpsertAuthWithResult(ctx, auth, "upsert")
+			_, result, errUpsertAuth := txRepo.UpsertAuthWithResult(batchCtx, auth, "upsert")
 			if errUpsertAuth != nil {
 				return errUpsertAuth
 			}
@@ -208,7 +209,10 @@ func ImportLocalState(ctx context.Context, opts ImportOptions) (ImportStats, err
 		if errImportPolicies := txRepo.importCredentialConcurrencyPoliciesWithLockedActivationGateTx(ctx, tx, gate, root); errImportPolicies != nil {
 			return errImportPolicies
 		}
-		return importConfigRoot(ctx, txRepo, root, &mutationStats)
+		if errImport := importConfigRoot(batchCtx, txRepo, root, &mutationStats); errImport != nil {
+			return errImport
+		}
+		return checkCapacity()
 	})
 	if errTransaction != nil {
 		return stats, errTransaction
@@ -365,7 +369,7 @@ func loadConfigRootForExportTx(ctx context.Context, tx *gorm.DB) (map[string]any
 		root[record.Key] = value
 	}
 	var apiKeyRecords []APIKeyRecord
-	if errFind := tx.WithContext(ctx).Where("auth_id IS NULL").Order("id").Find(&apiKeyRecords).Error; errFind != nil {
+	if errFind := tx.WithContext(ctx).Where("auth_id IS NULL AND NOT private_pool").Order("id").Find(&apiKeyRecords).Error; errFind != nil {
 		return nil, errFind
 	}
 	keys := make([]string, 0, len(apiKeyRecords))
@@ -393,7 +397,7 @@ func listAuthsForExportTx(ctx context.Context, tx *gorm.DB) ([]*coreauth.Auth, e
 		}
 		auth.ID = records[index].UUID
 		auth.Index = records[index].UUID
-		auths = append(auths, auth)
+		auths = append(auths, ConfiguredCredential(auth))
 	}
 	return auths, nil
 }

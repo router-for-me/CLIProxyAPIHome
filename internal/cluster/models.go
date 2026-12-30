@@ -90,11 +90,14 @@ func (j *JSONB) UnmarshalJSON(data []byte) error {
 }
 
 type AuthRecord struct {
-	UserID          *uint   `gorm:"column:user_id;index:idx_auth_owner_active,priority:1"`
-	PrivateIdentity *string `gorm:"column:private_identity;uniqueIndex:idx_auth_private_identity,where:deleted_at IS NULL AND private_identity IS NOT NULL"`
-	UUID            string  `gorm:"column:uuid;primaryKey"`
-	AuthJSON        JSONB   `gorm:"column:auth_json;not null"`
-	Version         int64   `gorm:"column:version;not null;default:1"`
+	ProxyID string `gorm:"column:proxy_id;not null;default:'';index:idx_auth_proxy_active,priority:1"`
+	// An administrator's assignment temporarily overrides the public credential's own URL.
+	OriginalProxyURL string  `gorm:"column:original_proxy_url"`
+	UserID           *uint   `gorm:"column:user_id;index:idx_auth_owner_active,priority:1"`
+	PrivateIdentity  *string `gorm:"column:private_identity;uniqueIndex:idx_auth_private_identity,where:deleted_at IS NULL AND private_identity IS NOT NULL"`
+	UUID             string  `gorm:"column:uuid;primaryKey"`
+	AuthJSON         JSONB   `gorm:"column:auth_json;not null"`
+	Version          int64   `gorm:"column:version;not null;default:1"`
 	// QuotaIdentityVersion advances when provider/type identity changes or a deleted identity is restored.
 	QuotaIdentityVersion int64           `gorm:"column:quota_identity_version;not null;default:1"`
 	ID                   string          `gorm:"column:id;index:idx_auth_active_order,priority:2"`
@@ -115,7 +118,7 @@ type AuthRecord struct {
 	LastRefreshedAt      *time.Time      `gorm:"column:last_refreshed_at"`
 	NextRefreshAfter     *time.Time      `gorm:"column:next_refresh_after"`
 	NextRetryAfter       *time.Time      `gorm:"column:next_retry_after"`
-	DeletedAt            gorm.DeletedAt  `gorm:"column:deleted_at;index;index:idx_auth_active_order,priority:1;index:idx_auth_index_active,priority:2;index:idx_auth_owner_active,priority:2"`
+	DeletedAt            gorm.DeletedAt  `gorm:"column:deleted_at;index;index:idx_auth_active_order,priority:1;index:idx_auth_index_active,priority:2;index:idx_auth_owner_active,priority:2;index:idx_auth_proxy_active,priority:2"`
 }
 
 // TableName returns the database table name.
@@ -436,15 +439,17 @@ func (UserSecurityThrottleRecord) TableName() string {
 
 type APIKeyRecord struct {
 	hasPrivateAuth bool
+	hasPublicProxy bool
 	// Empty arrays normally inherit access. A removed last group must instead
-	// deny access to a dedicated key until an administrator resets its scope.
+	// deny access to a private key until an administrator resets its scope.
 	ChannelsRemoved    bool           `gorm:"column:channels_removed;not null;default:false"`
 	ModelGroupsRemoved bool           `gorm:"column:model_groups_removed;not null;default:false"`
+	PrivatePool        bool           `gorm:"column:private_pool;not null;default:false"`
 	AuthID             *string        `gorm:"column:auth_id;uniqueIndex:idx_api_key_auth_active,where:deleted_at IS NULL AND auth_id IS NOT NULL"`
 	ID                 uint           `gorm:"column:id;primaryKey;autoIncrement;index:idx_api_key_active_order,priority:2"`
 	APIKey             string         `gorm:"column:api_key;not null;uniqueIndex"`
 	DisplayName        *string        `gorm:"column:display_name;type:text"`
-	UserID             *uint          `gorm:"column:user_id;index;index:idx_api_key_user_active,priority:1"`
+	UserID             *uint          `gorm:"column:user_id;index;index:idx_api_key_user_active,priority:1;uniqueIndex:idx_api_key_private_pool_active,where:private_pool AND deleted_at IS NULL"`
 	Channels           JSONB          `gorm:"column:channels"`
 	ModelGroups        JSONB          `gorm:"column:model_groups"`
 	CreatedAt          time.Time      `gorm:"column:created_at"`
@@ -625,6 +630,7 @@ func (CertificateRecord) TableName() string {
 }
 
 type AuthIndex struct {
+	PoolProxyID          string
 	OwnerUserID          *uint
 	UUID                 string
 	Version              int64

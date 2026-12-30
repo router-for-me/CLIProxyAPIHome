@@ -404,7 +404,7 @@ func (h *Handler) saveCredential(ctx context.Context, owner uint, session *clust
 	var key string
 	if session.AuthID == "" {
 		var errKey error
-		key, errKey = generateAPIKey()
+		key, errKey = generateAPIKey(cluster.APIKeyDedicated)
 		if errKey != nil {
 			return "", errKey
 		}

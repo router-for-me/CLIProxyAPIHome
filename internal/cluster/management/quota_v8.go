@@ -72,18 +72,8 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 		return
 	}
 
-	auth, errAuth := h.quotaAuthByIndex(c, authIndex)
-	if errAuth != nil {
-		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuth)
-		return
-	}
+	auth := h.quotaCredential(c, authIndex, true)
 	if auth == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "auth not found"})
-		return
-	}
-
-	if auth.OwnerUserID != nil && h.repo.CheckPrivateProxy(c.Request.Context(), auth) != nil {
-		respondError(c, http.StatusServiceUnavailable, "credential_unavailable", nil)
 		return
 	}
 	host := h.runtime.PluginHost()
@@ -148,18 +138,8 @@ func (h *Handler) ResetCredentialQuota(c *gin.Context) {
 		return
 	}
 
-	auth, errAuth := h.quotaAuthByIndex(c, authIndex)
-	if errAuth != nil {
-		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuth)
-		return
-	}
+	auth := h.quotaCredential(c, authIndex, false)
 	if auth == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "auth not found"})
-		return
-	}
-
-	if auth.OwnerUserID != nil {
-		respondError(c, http.StatusConflict, "private_credential", nil)
 		return
 	}
 	host := h.runtime.PluginHost()
@@ -271,18 +251,8 @@ func (h *Handler) FetchPluginQuota(c *gin.Context) {
 }
 
 func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string) {
-	auth, errAuth := h.quotaAuthByIndex(c, authIndex)
-	if errAuth != nil {
-		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuth)
-		return
-	}
+	auth := h.quotaCredential(c, authIndex, false)
 	if auth == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "auth not found"})
-		return
-	}
-
-	if auth.OwnerUserID != nil {
-		respondError(c, http.StatusConflict, "private_credential", nil)
 		return
 	}
 	host := h.runtime.PluginHost()
@@ -327,18 +297,8 @@ func (h *Handler) ResetPluginQuota(c *gin.Context) {
 		return
 	}
 
-	auth, errAuth := h.quotaAuthByIndex(c, authIndex)
-	if errAuth != nil {
-		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuth)
-		return
-	}
+	auth := h.quotaCredential(c, authIndex, false)
 	if auth == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "auth not found"})
-		return
-	}
-
-	if auth.OwnerUserID != nil {
-		respondError(c, http.StatusConflict, "private_credential", nil)
 		return
 	}
 	host := h.runtime.PluginHost()
@@ -390,15 +350,27 @@ func (h *Handler) ResetPluginQuota(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
-func (h *Handler) quotaAuthByIndex(c *gin.Context, index string) (*coreauth.Auth, error) {
-	auths, errAuths := h.repo.ListAuths(c.Request.Context())
+// Only the built-in collector can handle private credentials. Both the
+// collector and plugin operations must respect an administrative assignment.
+func (h *Handler) quotaCredential(c *gin.Context, index string, allowPrivate bool) *coreauth.Auth {
+	ctx := c.Request.Context()
+	auths, errAuths := h.repo.ListAuths(ctx, index)
 	if errAuths != nil {
-		return nil, errAuths
+		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuths)
+		return nil
 	}
-	for _, auth := range auths {
-		if auth != nil && (auth.ID == index || auth.Index == index) {
-			return auth, nil
-		}
+	if len(auths) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "auth not found"})
+		return nil
 	}
-	return nil, nil
+	auth := auths[0]
+	if !allowPrivate && auth.OwnerUserID != nil {
+		respondError(c, http.StatusConflict, "private_credential", nil)
+		return nil
+	}
+	if auth.RequiresPoolProxy() && h.repo.CheckPrivateProxy(ctx, auth) != nil {
+		respondError(c, http.StatusServiceUnavailable, "credential_unavailable", nil)
+		return nil
+	}
+	return auth
 }

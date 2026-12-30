@@ -160,6 +160,9 @@ DB-backed handler 通常同时返回机器可读 `error` 和可读 `message`：
 | `DELETE` | `/credentials` |
 | `GET` | `/credentials` |
 | `POST` | `/credentials` |
+| `GET` | `/credentials/:credential_id/proxy` |
+| `PUT` | `/credentials/:credential_id/proxy` |
+| `DELETE` | `/credentials/:credential_id/proxy` |
 | `GET` | `/credentials/:credential_id/concurrency-policy` |
 | `PATCH` | `/credentials/:credential_id/concurrency-policy` |
 | `DELETE` | `/credentials/:credential_id/cooldown` |
@@ -337,7 +340,7 @@ Authorization: Bearer <MANAGEMENT_KEY>
 
 每次修改在同一事务内读取数据库权威视图并应用变更，原子协调配置、生命周期设置及变化的 provider 凭证，随后重载 Home 配置，必要时重载凭证。未改变的凭证保留 ID、运行时冷却状态和刷新诊断。读取时 Home 可能规范化分组名、拆分原生 provider 分组；分组名称和位置不是凭证身份，编辑时应保留各 key 返回的 `id`。
 
-`access.api-keys` 是运行时客户端密钥表的字符串列表投影。替换 `/config/access/api-keys` 会创建/恢复提交的 key，并软删除列表中省略的活跃 key；保留的 key 延续已有所有者和策略元数据。删除该设置，或在完整配置替换中省略它，会清空活跃客户端 key 列表。需操作 ID、所有者、渠道/模型组和限制等完整记录时，使用 `/access/api-keys`；`/user/api-keys` 管理已登录用户的 key。此客户端列表与 `/config/api-keys` 下的上游 provider 分组独立。
+`access.api-keys` 仅投影普通客户端 Key 的值。替换 `/config/access/api-keys` 会创建或恢复指定普通 Key，保留已有归属和策略，软删除遗漏的普通 Key。删除该设置或在全量替换配置时省略该设置只会清空普通 Key。专属 Key 和私有池 Key 独立保存在数据库中。使用 `/access/api-keys` 查询三类 Key 的类型、ID、归属和分组。用户通过 `/user/api-keys` 管理自己的普通 Key。上游供应商分组位于 `/config/api-keys`。
 
 ### GET/PUT `/config.yaml`
 
@@ -1045,7 +1048,7 @@ Home 将插件商店凭证加密保存在共享数据库中。Secret 为只写�
 
 | 字段 | 含义 |
 | --- | --- |
-| `max_users` | 整数 0–1,000,000，默认 0。零停止新分配，1 表示独占。降低容量不会迁移已绑定用户。 |
+| `max_users` | 整数 0–1,000,000。新增或导入合法的 SOCKS5、SOCKS5H 代理时默认 4 个凭证名额。显式设为 0 停止新分配，设为 1 表示仅容纳一个凭证。降低容量保留现有绑定。 |
 | `failure_threshold` | 判定故障所需的连续失败次数，1–100，默认 1。 |
 | `check_interval_seconds` | 0 关闭定时检测，否则为 10–86,400 秒。协调节点通过数据库租约领取到期检测任务。 |
 
@@ -1061,35 +1064,58 @@ Home 将插件商店凭证加密保存在共享数据库中。Secret 为只写�
 
 `PATCH /proxy/proxy-pools/batch` 在一个事务中修改选中记录。提供 1–1,000 个不同的 `ids` 和待修改设置。例如 `{"ids":["proxy_a","proxy_b"],"max_users":20,"enabled":true}` 返回 `{"updated":2}`。`POST /proxy/proxy-pools/batch/test` 接收 `{"ids":["proxy_a","proxy_b"]}`，返回 `{"items":[{"id":"proxy_a","result":"passed","message":"Proxy test returned HTTP 204"},{"id":"proxy_b","result":"failed","message":"Proxy test failed"}]}`。单项、批量与定时检测共用同一检测逻辑。
 
-`GET /proxy/proxy-pools` 增加 `stats`，包含 `total`、`healthy`、`failed`、`max_users`、`bound_users`、`reserved_users`、`remaining_users` 和 `load_ratio`。各项还包括 `credential_count`、`health_status`、`consecutive_failures` 和上述三项配置。`last_tested_at` 与 `last_test_result` 表示最近检测。健康状态为 `untested`、`passed` 或 `failed`。`enabled` 是独立的管理开关。一次失败即停止接收新用户，达到连续失败阈值后暂停已绑定用户调度，检测通过后恢复。检测成功不能撤销管理员的禁用操作。未检测、已启用且容量大于零的合法 SOCKS5 代理可以参与分配，建议先检测再开放容量。
+`GET /proxy/proxy-pools` 的 `items[]` 和 `stats` 均返回 `max_users`、`credential_count`、`public_credential_count`、`private_credential_count`、`bound_users`、`reserved_users`、`remaining_users` 和 `load_ratio`。`bound_users` 沿用旧字段名，值与 `credential_count` 相同，等于公用和私有凭证数之和。`reserved_users` 是尚未完成的新增授权数。`stats` 另含 `total`、`healthy` 和 `failed`。
+
+单条记录含 `health_status`（`untested`、`passed`、`failed`）、`consecutive_failures`、`last_tested_at`、`last_test_result` 及上述设置。首次检测前，已启用且容量为正的合法 SOCKS5 代理可以参与分配。一次检测失败即停止新分配，达到连续失败阈值后暂停已绑定凭证的调度，检测通过后恢复。检测成功不会撤销管理员的禁用操作。可先以 `max_users=0` 导入，检测通过后再提高上限。
 
 ### 分配与恢复
 
-Home 优先检查原绑定。首次分配比较 `(已绑定用户数 + 有效预占用户数) / max_users`，负载率相同时选择 `priority` 数值较高者，两项相同则随机选择。按真实关系统计人数，剩余可分配容量排除满载、禁用、检测失败、已删除及非法出口。负载率为小数，降容后可能超过 1。剩余容量为零时需新增或恢复容量。10 个同等可用、容量均为 20 的代理，在 100 个新用户都完成首次授权后，各绑定 10 人。
+整个代理池共用 `scope=global`。每个凭证占一个名额，同一用户的多个私有凭证分别计数，可以分到不同代理。下游调用 Key 的数量不影响名额。例如上限为 4 的代理已有 1 个公用凭证、2 个私有凭证及 1 次新增授权预占，此时剩余名额为 0。
 
-首次预占与会话写入使用同一事务。PostgreSQL 使用事务级 advisory lock，SQLite 先取得写锁。同一用户的并发授权共享名额，最后一个有效会话结束才释放预占。会话默认 20 分钟过期，只有一个节点可领取换取令牌的任务。凭证、专属 Key、绑定和授权成功结果一起提交。网络请求在事务外执行。过期预占在清理前就不再计入用量。原出口已满时，已绑定用户仍可添加账号。
+- 私有凭证在每次发起新增 OAuth 授权时预占一个名额。Home 比较 `(bound_users + reserved_users) / max_users`，优先选择负载率低的代理，同负载选 `priority` 数值较高者，再相同则随机选择。满载、禁用、检测失败、已删除或无效的代理不参与新分配。降容后负载率可能超过 1。重新授权沿用原凭证的代理，即使满载也不新增预占。
+- 公用凭证（管理员 OAuth 和上游 API Key）沿用原有的直连、自带代理或全局代理。Home 不会自动为其分配代理。自带或继承的 SOCKS5 地址命中池内代理时也计一个名额，`socks5` 与 `socks5h` 按同一地址匹配。管理员将其显式绑定到同一代理不会重复计数。向已满或不可用的池内出口增加占用时，凭证导入、代理字段更新和供应商或全局配置保存返回 `409 proxy_unavailable`。批量配置按一次事务内的净增量检查，等量交换可正常提交。
+- 预占与会话写入在同一事务中完成。PostgreSQL 使用事务级 advisory lock，SQLite 先取得写锁。每次新增授权各占一个名额，会话默认 20 分钟过期。只有一个节点可领取令牌交换任务。凭证、专属 Key、绑定及授权结果一起提交，网络请求在事务外执行。失败、取消或过期释放该次预占。
+- 代理故障不会触发自动换绑或私有凭证直连。管理员可以修复代理或手动换绑。私有池 Key 仍能使用其他健康出口上的可用凭证。修改代理 URL 会同步更新所有显式绑定的公私凭证，取消使用旧地址的授权并清除旧检测结果。仅地址匹配的原配置保持不变。把已绑定凭证移到已有公用凭证使用的地址时，新增占用会超限则返回 `409 proxy_unavailable`。
 
 ### 管理用户和凭证
 
-- `GET /users?proxy_id=proxy_a` 查询关联用户。`GET /users` 和 `GET /users/:id` 新增 `disabled` 和 `proxy_binding`。下面给出了绑定对象示例。空 `status` 表示尚未分配，`reserved` 表示预占，可带 `reserved_until`，`bound` 表示正式绑定，`unbound` 表示已由管理员明确解除。
-- `PUT /users/:id/proxy` 提交 `{"proxy_id":"proxy_b"}` 分配或换绑。`DELETE /users/:id/proxy` 主动解除，重新分配前停止服务。成功返回 `{"status":"ok"}`。目标满载或不可用时返回 `409 proxy_unavailable` 并保留原绑定。切换时取消进行中的授权，在同一事务中更新所有私有凭证的 `ProxyURL`。编辑代理地址同样更新其全部关联用户，并清除旧检测结果。
-- `POST /users` 和 `PUT/PATCH /users/:id` 支持 `disabled`。禁用会使已有会话失效并停止调度，保留正式绑定。删除用户会撤销 Key、删除私有凭证并释放容量。仅删除全部凭证仍保留容量。删除代理前必须先迁移或解除关联，有正式绑定或有效预占时返回 `409 proxy_in_use`。
-- `GET /credentials?ownership=private&user_id=7&proxy_id=proxy_b&provider=codex&status=active` 的各筛选项均可独立使用。`ownership` 为 `public` 或 `private`。私有项返回 `user_id`、`username`、`proxy_id`、`proxy_name` 及 `api_key_id`。启停、删除沿用原接口。代理通过用户绑定修改，禁止任意编辑私有凭证字段。
-- `GET /access/api-keys` 通过 `auth_id` 标识专属项。Key 编辑或全量配置替换均不能解除关联或改变所有者。可通过凭证接口或管理端已有的 PATCH 轮换 Key，删除凭证会同步撤销 Key。公共 Key 不能选择私有账号。专属 Key 同时受单个凭证、所有者、代理、渠道组及模型组约束。权限交集为空时，指定凭证、重试和会话亲和都不能放行。沿用原计费、并发、冷却和额度规则。
+以下单凭证接口的 `:credential_id` 使用 `GET /credentials` 返回的 OAuth 凭证 ID，或 `GET /config/api-keys/<provider>` 返回的上游 `keys[].id`。不要填入用户调用 Key 的 ID 或密钥值。
+
+| 操作 | 行为 |
+| --- | --- |
+| `GET /credentials/:credential_id/proxy` | 返回 `credential_id`、`ownership`、`proxy_id`、`effective_proxy_id` 和 `proxy_name`。`proxy_id` 表示显式绑定，无绑定时为空。`effective_proxy_id` 还包括原配置命中的池内代理。响应不含代理地址。 |
+| `PUT /credentials/:credential_id/proxy` | 提交 `{"proxy_id":"proxy_b"}` 分配或换绑单个公用或私有凭证。相同绑定可重复提交。换绑时仅取消该凭证进行中的重新授权。 |
+| `DELETE /credentials/:credential_id/proxy` | 公用凭证恢复自带代理、全局代理或直连，原配置仍命中池内代理时照常计数。私有凭证释放名额并暂停服务，等待管理员重新分配。 |
+
+写入成功返回 `200 {"status":"ok"}`。缺少 `proxy_id` 返回 `400 proxy_id_required`，凭证不存在返回 `404 credential_not_found`。目标代理或需恢复的池内出口满载或不可用时返回 `409 proxy_unavailable`，保留原绑定。对已分配的公用 OAuth 凭证直接修改 `proxy_url` 返回 `409 credential_proxy_assigned`。供应商配置回读、凭证下载及普通导出保留公用凭证的原配置。
+
+- `GET /credentials?ownership=private&user_id=7&proxy_id=proxy_b&provider=codex&status=active` 支持独立筛选。`ownership` 为 `public` 或 `private`，`proxy_id` 按实际命中的池内出口筛选。私有凭证还返回 `user_id`、`username` 和 `api_key_id`。禁止任意修改私有凭证字段。
+- `GET /users?proxy_id=proxy_a` 匹配任一关联代理。`GET /users` 和 `GET /users/:id` 返回 `disabled` 与 `proxy_binding`。`assignments` 列出每个私有凭证和新增授权预占。状态为 `bound`、`unbound` 或 `reserved`。预占项包含 `reserved_until`。代理或状态不一致时汇总为 `mixed`，请以明细为准。空状态表示没有分配。
+- `PUT /users/:id/proxy` 提交 `{"proxy_id":"proxy_b"}` 一次迁移该用户当前的全部私有凭证。容量只计算新增名额，容量不足时整批回滚。无凭证时仅保存首次授权偏好（`preferred`），不占名额。`DELETE /users/:id/proxy` 解除全部绑定并暂停新增授权，直至重新分配。改变用户级绑定时取消该用户进行中的授权。
+- `POST /users` 和 `PUT/PATCH /users/:id` 接受 `disabled`。禁用用户会使会话失效并停止调度。停用用户或凭证保留绑定。删除凭证释放对应名额，删除用户撤销 Key 并释放全部关联名额。删除仍有凭证或有效预占的代理返回 `409 proxy_in_use`。
+- `GET /access/api-keys` 的 `key_type` 区分三类 Key。普通 Key（`public`）只访问公共池。专属 Key（`dedicated`）只访问 `auth_id` 对应的单个凭证，删除该凭证时同步撤销。私有池 Key（`private_pool`）按 `user_id` 动态选择该用户的私有凭证，空池不回退。每人可通过[用户接口](../user/api_CN.md#私有池-key)主动创建、查看、轮换或撤销一把私有池 Key。
+- 两类私有 Key 均不能转移所有者或改变类型。管理端可通过 `PATCH /access/api-keys` 轮换值或设置分组。调度使用该 Key 自身的渠道组、模型组与凭证范围的交集。指定凭证、重试和会话亲和均遵守这一范围。固定代理、计费、并发、冷却和额度规则继续生效。
 
 ```json
-{"user_id":7,"username":"alice","proxy_id":"proxy_b","proxy_name":"East","status":"bound","health_status":"passed","enabled":true,"credential_count":2}
+{
+  "user_id": 7, "username": "alice", "status": "mixed", "credential_count": 2,
+  "proxy_id": "", "proxy_name": "", "health_status": "", "enabled": false,
+  "assignments": [
+    {"credential_id":"account-a","proxy_id":"proxy_a","proxy_name":"West","status":"bound","health_status":"passed","enabled":true},
+    {"credential_id":"account-b","proxy_id":"proxy_b","proxy_name":"East","status":"bound","health_status":"untested","enabled":true}
+  ]
+}
 ```
 
 ### 升级与网络出口
 
-先备份数据库，排空旧 Home 节点，统一升级后再开放自助授权。避免旧调度器读取含私有凭证的数据库。启动时 SQLite 和 PostgreSQL 自动迁移到版本 23。SQLite 每个数据库只能运行一个 Home 进程，多节点使用 PostgreSQL。历史 `auth.user_id` 与 `api_key.auth_id` 留空。有效私有身份和专属 Key 关联有唯一索引。旧用户默认启用且不自动分配代理。`user_proxy_binding` 以 `user_id` 为主键。OAuth 会话保存用户、代理、重新授权目标和 PKCE 数据。已有代理容量为零，沿用可用的历史检测结果，审核后再设置正容量。
+先备份数据库，排空旧 Home 节点，统一升级后再开放自助授权。避免旧调度器读取含私有凭证的数据库。启动时 SQLite 和 PostgreSQL 自动迁移到版本 23。启用私有池 Key 之前必须更新全部 Home 节点，旧版可能将池 Key 识别为普通 Key。SQLite 每个数据库只能运行一个 Home 进程，多节点使用 PostgreSQL。升级会保留原有密钥值和归属。新增的 `api_key.private_pool` 默认为 `false`，唯一索引限制每位用户至多一把有效私有池 Key。有效私有身份和专属 Key 关联有唯一索引。旧用户默认启用且不自动分配代理。`auth.proxy_id` 保存每个凭证的绑定，`auth.original_proxy_url` 保存被覆盖的公用凭证配置。`user_proxy_binding` 仅保留首次授权偏好和管理员暂停状态。OAuth 会话保存用户、代理、重新授权目标和 PKCE 数据。从没有 `max_users` 字段的旧版本迁移时，原有代理的容量初始化为 0，并沿用可用的历史检测结果。已设置的容量保持不变。
 
-使用 `-db-export <snapshot.zip>` 和 `-db-import <snapshot.zip>` 备份和恢复私有凭证、用户归属、专属 Key、正式代理绑定及并发策略。恢复时跳过 OAuth 会话和临时预占。快照包含凭证及代理认证信息，请妥善保管。
+使用 `-db-export <snapshot.zip>` 和 `-db-import <snapshot.zip>` 备份和恢复私有凭证、用户归属、专属 Key、私有池 Key、正式代理绑定及并发策略。恢复时跳过 OAuth 会话和临时预占。快照包含凭证及代理认证信息，请妥善保管。
 
-普通 `-export` 排除私有凭证、专属 Key 及其并发策略。`-import` 时，省略 `credential-concurrency-policies` 保留所有原策略，提供该段则全量替换公共凭证的策略，`{}` 会清空公共限制。显式填写私有凭证 ID 会导致导入失败并回滚。私有凭证已有的总并发和模型级上限保持不变，管理员仍可通过 `PATCH /credentials/:credential_id/concurrency-policy` 修改。
+普通 `-export` 排除私有凭证、专属 Key、私有池 Key 及其并发策略。`-import` 时，省略 `credential-concurrency-policies` 保留所有原策略，提供该段则全量替换公共凭证的策略，`{}` 会清空公共限制。显式填写私有凭证 ID 会导致导入失败并回滚。私有凭证已有的总并发和模型级上限保持不变，管理员仍可通过 `PATCH /credentials/:credential_id/concurrency-policy` 修改。
 
-本地浏览器使用用户网络。Home 使用用户绑定的 SOCKS5 代理进行私有凭证授权、令牌刷新及受支持的额度采集，绑定缺失或故障时拒绝执行。现有 RESP/mTLS 响应携带凭证级 `ProxyURL`。CPA v8.1.39（`3fd0027da`）可能优先使用请求级代理，HTTP 代理构建失败时可能沿用上下文或默认传输，WebSocket 遇到非法配置时可能保留环境代理或默认连接路径。Home 无法收回已下发的结果或控制已建立的连接。建议将 Home 和 CPA 的网络出口限制到批准的代理地址和必要内部服务，限制可信调用方的代理覆盖能力，并在实际部署验证 HTTP、SSE 和 WebSocket。协议本身不能保证绝对防直连。
+本地浏览器使用用户网络。Home 使用该凭证绑定的 SOCKS5 代理进行私有凭证授权、令牌刷新及受支持的额度采集，绑定缺失或故障时拒绝执行。现有 RESP/mTLS 响应携带凭证级 `ProxyURL`。CPA v8.1.39（`3fd0027da`）可能优先使用请求级代理，HTTP 代理构建失败时可能沿用上下文或默认传输，WebSocket 遇到非法配置时可能保留环境代理或默认连接路径。Home 无法收回已下发的结果或控制已建立的连接。建议将 Home 和 CPA 的网络出口限制到批准的代理地址和必要内部服务，限制可信调用方的代理覆盖能力，并在实际部署验证 HTTP、SSE 和 WebSocket。协议本身不能保证绝对防直连。
 
 对未经改动的 CPA v8.1.39（`3fd0027da`）做了本地回环测试，覆盖 Codex HTTP、SSE、WebSocket 及流式 WebSocket。每条路径测试三种代理配置，每种发送两次请求，共 24 次。代理正常时两次请求均经过指定 SOCKS5。使用合法地址但端口关闭时请求失败，模拟上游未收到直连请求。直接给执行器传入不支持的代理协议时，四条路径都通过默认网络到达了模拟上游。Home 在调度前拒绝此类地址。CPA 保留的 WebSocket 会话可能复用已选凭证，要求即时撤销时应同时排空这些会话。测试只使用本地模拟服务，生产出口策略仍需单独验证。
 
@@ -1099,9 +1125,7 @@ User records 存储在 cluster repository 中。
 
 ### GET `/users`
 
-列出用户。
-
-输入：无。
+列出用户。服务端只支持可选的 `proxy_id` 查询参数。按用户名查找时，在响应中匹配 `users[].username`，保存数字 `id`，以后用 `GET /users/:id` 精确查询。用户名可以修改。列表和详情均不返回用户邮箱地址。
 
 输出示例：
 
@@ -1366,6 +1390,8 @@ API key 写入若显式引用已软删除的凭证范围或模型范围，会原
     {
       "id": 1,
       "api_key_id": 1,
+      "key_type": "public",
+      "auth_id": null,
       "api-key": "client-key-1",
       "api_key": "client-key-1",
       "display_name": "生产环境 key",
@@ -1379,6 +1405,8 @@ API key 写入若显式引用已软删除的凭证范围或模型范围，会原
     {
       "id": 1,
       "api_key_id": 1,
+      "key_type": "public",
+      "auth_id": null,
       "api-key": "client-key-1",
       "api_key": "client-key-1",
       "display_name": "生产环境 key",
@@ -1405,10 +1433,13 @@ API key 写入若显式引用已软删除的凭证范围或模型范围，会原
 | `APIKeyEntry.display_name` | string or null | 可选、可编辑的展示名称；仅作为元数据，不影响鉴权或绑定。 |
 | `APIKeyEntry.user-id` | integer or null | 绑定的 `user.id`；`null` 表示未绑定。 |
 | `APIKeyEntry.user_id` | integer or null | `user-id` 的 alias。 |
-| `APIKeyEntry.auth_id` | string or null | 专属 Key 绑定的凭证 ID，只读。普通 Key 为 `null`。 |
+| `APIKeyEntry.key_type` | string | 只读。`public`、`dedicated`、`private_pool` 的自动生成前缀分别为 `sk_public_`、`sk_private_`、`sk_pool_`。旧 Key 和自定义值按数据库绑定识别。 |
+| `APIKeyEntry.auth_id` | string or null | 专属 Key 绑定的凭证 ID，只读。普通 Key 和私有池 Key 均为 `null`。 |
 | `APIKeyEntry.channels` | array of integer | 绑定的渠道组 ID。空数组通常不额外限制。 |
 | `APIKeyEntry.model_groups` | array of integer | 绑定的模型组 ID。空数组通常不额外限制。 |
-| `APIKeyEntry.channels_removed`、`APIKeyEntry.model_groups_removed` | boolean | 仅专属 Key 返回。为 `true` 表示最后一个分组已删除，该 Key 暂停使用。管理员可通过 `PATCH /access/api-keys` 显式设置相应分组字段来恢复。 |
+| `APIKeyEntry.channels_removed`、`APIKeyEntry.model_groups_removed` | boolean | 仅专属 Key 和私有池 Key 返回。为 `true` 表示最后一个分组已删除，该 Key 暂停使用。管理员可通过 `PATCH /access/api-keys` 显式设置相应分组字段来恢复。 |
+
+新建或更改密钥值时，使用其他类型的保留前缀会返回 `400 invalid_api_key_prefix`。改变前缀无法改变 Key 类型。
 
 ### POST `/access/api-keys`
 
@@ -1435,6 +1466,8 @@ API key 写入若显式引用已软删除的凭证范围或模型范围，会原
   "api_key": {
     "id": 1,
     "api_key_id": 1,
+    "key_type": "public",
+    "auth_id": null,
     "api-key": "client-key-1",
     "api_key": "client-key-1",
     "display_name": "生产环境 key",
@@ -1490,9 +1523,9 @@ Entry 字段：
 
 如果 `user_id` 引用不存在的用户，接口返回 `404 user_not_found`。
 
-`PUT` 是普通 Key 的完整列表替换操作，采用 last-write-wins 语义；同一 key 重复出现时使用最后一条。对于此操作，`id` 和 `api_key_id` 仅用于响应，在结构化输入中会被忽略。未改变的密钥值保留原标识，遗漏的普通 Key 会软删除，遗漏的专属 Key 会保留，新值会获得新标识；如果新值恢复了完全相同的软删除记录，则复用原标识。对于已有 key 值（包括正在恢复的软删除记录），省略 `display_name`、`user_id`、`channels` 或 `model_groups` 会分别保留数据库中的值，因此原始字符串 entry 也保持兼容；数据库中不存在的新 key 对省略字段使用空默认值。
+`PUT` 是普通 Key 的完整列表替换操作，采用 last-write-wins 语义；同一 key 重复出现时使用最后一条。对于此操作，`id` 和 `api_key_id` 仅用于响应，在结构化输入中会被忽略。未改变的密钥值保留原标识，遗漏的普通 Key 会软删除，遗漏的专属 Key 和私有池 Key 会保留，新值会获得新标识；如果新值恢复了完全相同的软删除记录，则复用原标识。对于已有 key 值（包括正在恢复的软删除记录），省略 `display_name`、`user_id`、`channels` 或 `model_groups` 会分别保留数据库中的值，因此原始字符串 entry 也保持兼容；数据库中不存在的新 key 对省略字段使用空默认值。
 
-为兼容旧客户端，`If-Match` 为可选 header。提供该 header 时，Home 会在同一事务内将一个或多个强 ETag 与当前集合 ETag 原子核对；过期、弱、通配符或格式错误的 validator 返回 `412 api_keys_precondition_failed`，且不会修改任何 key。不提供 `If-Match` 时保留旧版无条件替换行为。显式空数组（`[]`，或任一支持的 wrapper 包含 `[]`）仅删除普通 Key，专属 Key 随凭证删除而撤销；`null`、null/空白/无效 entry、缺少 key 值、互相冲突的 key alias 或同时提供多个 wrapper alias 都会返回 `400`，且不修改集合。`POST`、`PUT`、`PATCH` 请求体上限为 1 MiB；超过限制返回 `413 request_body_too_large`。
+为兼容旧客户端，`If-Match` 为可选 header。提供该 header 时，Home 会在同一事务内将一个或多个强 ETag 与当前集合 ETag 原子核对；过期、弱、通配符或格式错误的 validator 返回 `412 api_keys_precondition_failed`，且不会修改任何 key。不提供 `If-Match` 时保留旧版无条件替换行为。显式空数组（`[]`，或任一支持的 wrapper 包含 `[]`）仅删除普通 Key。专属 Key 随凭证删除而撤销，私有池 Key 由用户单独撤销；`null`、null/空白/无效 entry、缺少 key 值、互相冲突的 key alias 或同时提供多个 wrapper alias 都会返回 `400`，且不修改集合。`POST`、`PUT`、`PATCH` 请求体上限为 1 MiB；超过限制返回 `413 request_body_too_large`。
 
 成功输出：
 
@@ -1588,6 +1621,8 @@ Entry 字段：
   "api_key": {
     "id": 1,
     "api_key_id": 1,
+    "key_type": "public",
+    "auth_id": null,
     "api-key": "client-key-1",
     "api_key": "client-key-1",
     "display_name": "主生产 key",
@@ -1997,7 +2032,7 @@ OpenRouter 时段定价表达式的每个分支均保留图片/音频、思考�
 
 列出代理池记录。
 
-唯一支持的范围为 `scope=global`。容量大于零的 SOCKS5 代理用于用户固定分配。容量字段和批量操作详见[私有凭证与固定代理](#私有凭证与固定代理)。
+唯一支持的范围为 `scope=global`。容量大于零的 SOCKS5 代理供公私凭证共同使用，每个凭证占一个名额。容量字段和批量操作详见[私有凭证与固定代理](#私有凭证与固定代理)。
 
 响应：
 
@@ -2030,9 +2065,10 @@ OpenRouter 时段定价表达式的每个分支均保留图片/音频、思考�
 | --- | --- | --- | --- |
 | `name` | string | 是 | 展示名称。 |
 | `proxy_url` | string | 是 | 需要存储和测试的代理 URL。 |
+| `max_users` | integer | 否 | 合法的 SOCKS5、SOCKS5H 代理默认容纳 4 个凭证，HTTP 和 HTTPS 代理仅支持 0。PATCH 时省略该字段保留原上限。 |
 | `enabled` | boolean | 否 | 记录是否启用；默认 `true`。 |
 | `scope` | string | 否 | 仅支持 `global`。 |
-| `priority` | integer | 否 | 存储的优先级值；本版本不影响运行时路由。 |
+| `priority` | integer | 否 | 可用代理负载相同时，优先选择数值较大的代理。 |
 | `note` | string | 否 | 操作备注。 |
 
 响应：
@@ -2263,6 +2299,7 @@ Gemini/Interactions 接受 API key 或非空分组 base URL。Vertex 将 `api-ke
 
 下载、启停、字段更新、删除和刷新均先应用相同的查询筛选条件，再定位凭证。
 
+- `proxy_id` 按每条凭证的 `effective_proxy_id` 筛选，包括自带或继承的代理地址命中池内记录的公用凭证。同一用户的凭证分属多个代理时，只匹配所选代理上的凭证。批量删除默认只影响公用凭证，删除私有凭证时须显式指定 `ownership=private`。
 - 单条操作建议使用列表返回的 `id`。显式指定的 ID 不在筛选范围内时返回 `404`，不会再按文件名查找。筛选后名称仍匹配多条记录时返回 `409 ambiguous_credential_name`，请改用 ID。
 - 支持查询参数 `index` 的接口按当前筛选结果从 0 开始计数，请携带与列表相同的筛选条件。按序号命中私有凭证但未指定 `ownership=private` 时返回 `400 private_ownership_required`。列表可能发生变化时请使用 ID。
 - 归属无效、重复传入同一查询参数、同一定位字段的别名取值冲突、序号格式错误或为负数、将序号与其他定位参数混用时返回 `400`。
@@ -2307,7 +2344,11 @@ Gemini/Interactions 接受 API key 或非空分组 base URL。Vertex 将 `api-ke
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `prefix` | string | 模型命名空间前缀；未设置时为空字符串。 |
-| `proxy_url` | string | 凭证级代理 URL；未设置时为空字符串。 |
+| `ownership` | string | `public` 或 `private`。私有凭证还提供 `user_id`、`username` 和 `api_key_id`。 |
+| `proxy_id` | string | 凭证绑定的代理 ID。未绑定的公用凭证省略。 |
+| `effective_proxy_id` | string | 实际匹配的代理池 ID，包含自带或继承的配置。没有匹配时为空。 |
+| `proxy_name` | string | 匹配的代理池记录名称。 |
+| `proxy_url` | string | 公用凭证自带的代理地址，未设置时为空字符串。私有凭证和明确绑定代理的公用凭证省略。 |
 | `priority` | integer | 凭证选择优先级；未设置时省略。 |
 | `note` | string | 运维备注；为空时省略。 |
 | `websockets` | boolean | 实际生效的运行时 WebSocket 标志。 |
@@ -2584,7 +2625,7 @@ Selector 字段：
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `prefix` | string | 模型命名空间前缀；空值清空。 |
-| `proxy_url` | string | Per-auth proxy URL；空值清空。 |
+| `proxy_url` | string | 仅未绑定的公用凭证可以编辑。空值清除自带代理并继承全局设置。指定代理池出口请使用 `PUT /credentials/:credential_id/proxy`。 |
 | `proxy-url` | string | `proxy_url` 的 alias。 |
 | `headers` | object string to string | 额外上游 headers。空字符串会删除单个 header。 |
 | `priority` | integer or numeric string | 凭证选择优先级。 |
@@ -3944,7 +3985,7 @@ Path 或 query 参数：
 
 ## Channel Groups
 
-渠道组限制客户端 API Key 可以使用的凭证。空 `channels` 数组通常不增加限制。专属 Key 始终只绑定原凭证，最后一个渠道组被删除时会暂停使用。
+渠道组限制客户端 API Key 可以使用的凭证。空 `channels` 数组通常不增加限制。专属 Key 始终只绑定原凭证，私有池 Key 仅限同一用户的私有凭证。两者在最后一个渠道组被删除时都会暂停使用。
 
 客户端通过 CPA 使用 API key 获取模型列表时，只展示该 key 的凭证范围和模型范围内、由已启用凭证注册的模型，并应用模型明细的专属 channel 绑定。两类范围取交集；受限范围内没有匹配凭证或模型时，Home 返回空模型目录，不会回退到完整列表。CPA 收到 Home 的合法空模型目录时，按客户端协议返回 HTTP 200 和空列表。鉴权失败、权限查询失败和目录响应格式异常仍返回错误，不会转换成空列表。权限查询失败时返回错误。过滤先于模型去重和能力汇总，短暂冷却或并发占满不会使原本有权访问的模型从列表中消失。管理端模型目录保持不变。
 
@@ -4015,7 +4056,7 @@ Path 或 query 参数：
 
 ### DELETE `/channel-groups/:id`
 
-Home 在同一事务中软删除渠道组及其明细，并从 API Key 和模型明细的 `channels` 移除该组 ID。普通 Key 在最后一个渠道被删除后恢复继承。专属 Key 的最后一个渠道被删除后，该 Key 暂停使用。模型明细的最后一个渠道被删除时，该明细的 `channels_removed` 为 `true`，无法再为专属 Key 放行该模型。管理员可显式重新设置相应渠道来恢复。保留其他绑定和禁用的分组。绑定变更会发布配置事件并刷新本地运行时配置。
+Home 在同一事务中软删除渠道组及其明细，并从 API Key 和模型明细的 `channels` 移除该组 ID。普通 Key 在最后一个渠道被删除后恢复继承。专属 Key 或私有池 Key 的最后一个渠道被删除后，该 Key 暂停使用。模型明细的最后一个渠道被删除时，该明细的 `channels_removed` 为 `true`，无法再为专属 Key 或私有池 Key 放行该模型。管理员可显式重新设置相应渠道来恢复。保留其他绑定和禁用的分组。绑定变更会发布配置事件并刷新本地运行时配置。
 
 升级后的启动迁移也会清理历史上已软删除凭证范围的残留引用，不会静默移除未知范围 ID。
 
@@ -4134,7 +4175,7 @@ Query 参数：
 
 ## Model Groups
 
-模型组限制客户端 API Key 可以使用的模型。空 `model_groups` 数组通常不增加模型限制。`model_groups_removed` 为 `true` 的专属 Key 仍暂停使用。
+模型组限制客户端 API Key 可以使用的模型。空 `model_groups` 数组通常不增加模型限制。`model_groups_removed` 为 `true` 的专属 Key 和私有池 Key 仍暂停使用。
 
 每条 model group detail 还可以通过 `channels` 指定允许执行该模型的 channel group IDs。`channels` 为空或省略时继承客户端 API key 原有的凭证范围，保持旧行为不变。非空时，Home 会解析这些 channel groups 中已启用的凭证，并按 auth ID 与 API key 自身的 `channels` 凭证范围取交集；如果 API key 不限制凭证，则直接应用模型级范围。最终凭证集合为空时调度会 fail closed，不会回退为无限制凭证。
 
@@ -4207,7 +4248,7 @@ Query 参数：
 
 ### DELETE `/model-groups/:id`
 
-软删除 model group 及其 details，并在同一事务中从 API key 的 `model_groups` 中移除该 ID，包括软删除 key 中的引用。保留其他绑定、密钥身份及用户归属。移除最后一个模型组后，普通 Key 恢复原有的无模型组限制行为。专属 Key 暂停使用，直到管理员显式重新设置模型组。绑定发生变化时发布配置事件，并刷新本地运行时配置。禁用但未删除的范围不会被移除。
+软删除 model group 及其 details，并在同一事务中从 API key 的 `model_groups` 中移除该 ID，包括软删除 key 中的引用。保留其他绑定、密钥身份及用户归属。移除最后一个模型组后，普通 Key 恢复原有的无模型组限制行为。专属 Key 和私有池 Key 暂停使用，直到管理员显式重新设置模型组。绑定发生变化时发布配置事件，并刷新本地运行时配置。禁用但未删除的范围不会被移除。
 
 升级后的启动迁移也会清理历史上已软删除模型范围的残留引用，不会静默移除未知范围 ID。
 

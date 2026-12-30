@@ -33,6 +33,9 @@ func TestPrivateProxyAndOwnerManagement(t *testing.T) {
 	group.PUT("/users/:id/proxy", handler.SetUserProxy)
 	group.DELETE("/users/:id/proxy", handler.SetUserProxy)
 	group.GET("/credentials", handler.ListCredentialsV8)
+	group.GET("/credentials/:credential_id/proxy", handler.GetCredentialProxy)
+	group.PUT("/credentials/:credential_id/proxy", handler.SetCredentialProxy)
+	group.DELETE("/credentials/:credential_id/proxy", handler.SetCredentialProxy)
 	group.GET("/credentials/:credential_id/concurrency-policy", handler.GetCredentialConcurrencyPolicy)
 	group.PATCH("/credentials/:credential_id/concurrency-policy", handler.PatchCredentialConcurrencyPolicy)
 	group.PATCH("/credentials/fields", handler.PatchAuthFileFields)
@@ -126,6 +129,36 @@ func TestPrivateProxyAndOwnerManagement(t *testing.T) {
 	if len(call("GET", "credentials?ownership=public", nil, 200)["files"].([]any)) != 0 {
 		t.Fatal("private credential in public view")
 	}
+	public := &coreauth.Auth{ID: "shared", Index: "shared", Provider: "codex", Status: coreauth.StatusActive, Metadata: map[string]any{"type": "codex", "account_id": "public"}}
+	if _, errSave := handler.repo.UpsertAuth(ctx, public, "upsert"); errSave != nil {
+		t.Fatal(errSave)
+	}
+	const sharedRoute = "credentials/shared/proxy"
+	call("GET", "credentials/unknown/proxy", nil, 404)
+	call("PUT", "credentials/unknown/proxy", gin.H{"proxy_id": ids[0]}, 404)
+	call("PUT", sharedRoute, gin.H{}, 400)
+	if initial := call("GET", sharedRoute, nil, 200); initial["proxy_id"] != "" || initial["effective_proxy_id"] != "" {
+		t.Fatal("automatic assignment of a public credential")
+	}
+	call("PUT", sharedRoute, gin.H{"proxy_id": ids[0]}, 200)
+	call("PUT", sharedRoute, gin.H{"proxy_id": ids[0]}, 200)
+	if sharedInfo := call("GET", sharedRoute, nil, 200); sharedInfo["ownership"] != "public" || sharedInfo["effective_proxy_id"] != ids[0] || sharedInfo["proxy_id"] != ids[0] {
+		t.Fatal("unexpected public assignment")
+	}
+	mixedStats := call("GET", pool, nil, 200)["stats"].(map[string]any)
+	if mixedStats["credential_count"] != float64(2) || mixedStats["public_credential_count"] != float64(1) || mixedStats["private_credential_count"] != float64(1) {
+		t.Fatal("mixed credential statistics")
+	}
+	if shared := call("GET", "credentials?ownership=public&proxy_id="+ids[0], nil, 200)["files"].([]any); len(shared) != 1 || shared[0].(map[string]any)["proxy_url"] != nil {
+		t.Fatal("public credential filter or proxy redaction")
+	}
+	call("PATCH", "credentials/fields", gin.H{"id": "shared", "proxy_url": nil}, 409)
+	call("DELETE", sharedRoute, nil, 200)
+	call("DELETE", "credentials/owned/proxy", nil, 200)
+	if detached := call("GET", "credentials/owned/proxy", nil, 200); detached["ownership"] != "private" || detached["proxy_id"] != "" {
+		t.Fatal("private credential did not detach")
+	}
+	call("PUT", "credentials/owned/proxy", gin.H{"proxy_id": ids[0]}, 200)
 	call("PATCH", "credentials/fields", gin.H{"id": "owned", "proxy_url": "direct"}, 409)
 	call("DELETE", pool+"/"+ids[0], nil, 409)
 	call("PUT", path, gin.H{"proxy_id": ids[1]}, 200)
@@ -135,6 +168,25 @@ func TestPrivateProxyAndOwnerManagement(t *testing.T) {
 		t.Fatal("failed test accepted a new user")
 	}
 	call("DELETE", pool+"/"+ids[0], nil, 200)
+}
+
+func addScopedPrivateCredential(t *testing.T, h *Handler, owner uint, id, key string) {
+	t.Helper()
+	ctx := t.Context()
+	state := "state-" + id
+	if _, _, errBegin := h.repo.BeginUserOAuth(ctx, owner, "codex", state, ""); errBegin != nil {
+		t.Fatal(errBegin)
+	}
+	if errPrepare := h.repo.PrepareUserOAuth(ctx, owner, state, map[string]any{}); errPrepare != nil {
+		t.Fatal(errPrepare)
+	}
+	if _, _, errClaim := h.repo.ClaimUserOAuth(ctx, owner, state); errClaim != nil {
+		t.Fatal(errClaim)
+	}
+	private := &coreauth.Auth{ID: id, Index: id, Provider: "codex", Status: coreauth.StatusActive, Metadata: map[string]any{"type": "codex", "account_id": "owner-" + id}}
+	if errComplete := h.repo.CompleteUserOAuth(ctx, owner, state, private, key); errComplete != nil {
+		t.Fatal(errComplete)
+	}
 }
 
 func newCredentialScopeTestHandler(t *testing.T) (*Handler, uint, string) {
@@ -151,19 +203,7 @@ func newCredentialScopeTestHandler(t *testing.T) (*Handler, uint, string) {
 	if errUser != nil {
 		t.Fatal(errUser)
 	}
-	if _, _, errBegin := h.repo.BeginUserOAuth(ctx, user.ID, "codex", "state", ""); errBegin != nil {
-		t.Fatal(errBegin)
-	}
-	if errPrepare := h.repo.PrepareUserOAuth(ctx, user.ID, "state", map[string]any{}); errPrepare != nil {
-		t.Fatal(errPrepare)
-	}
-	if _, _, errClaim := h.repo.ClaimUserOAuth(ctx, user.ID, "state"); errClaim != nil {
-		t.Fatal(errClaim)
-	}
-	private := &coreauth.Auth{ID: "a", Index: "a", Provider: "codex", Status: coreauth.StatusActive, Metadata: map[string]any{"type": "codex", "account_id": "owner"}}
-	if errComplete := h.repo.CompleteUserOAuth(ctx, user.ID, "state", private, "dedicated"); errComplete != nil {
-		t.Fatal(errComplete)
-	}
+	addScopedPrivateCredential(t, h, user.ID, "a", "dedicated")
 	// The public listing sorts by filename, independently of database ID order.
 	for _, row := range []struct{ id, provider, file string }{
 		{"b", "codex", "z.json"}, {"c", "codex", "y.json"}, {"d", "claude", "a.json"},
@@ -181,6 +221,69 @@ func newCredentialScopeTestHandler(t *testing.T) (*Handler, uint, string) {
 		}
 	}
 	return h, user.ID, proxy.ID
+}
+
+func TestUnifiedCredentialActionScope(t *testing.T) {
+	h, owner, first := newCredentialScopeTestHandler(t)
+	ctx := t.Context()
+	second, errProxy := h.repo.CreateProxyPoolItem(ctx, cluster.ProxyPoolUpdate{Name: "second", ProxyURL: "socks5://192.0.2.2:1080", MaxUsers: 3})
+	if errProxy != nil {
+		t.Fatal(errProxy)
+	}
+	// The first proxy is full. The same user's second credential must use the other one.
+	addScopedPrivateCredential(t, h, owner, "g", "second-key")
+	if errBind := h.repo.SetCredentialProxy(ctx, "b", second.ID); errBind != nil {
+		t.Fatal(errBind)
+	}
+	const path = "/v8/management/credentials"
+	router := gin.New()
+	router.GET(path, h.ListCredentialsV8)
+	router.GET(path+"/download", h.DownloadAuthFile)
+	router.PATCH(path+"/fields", h.PatchAuthFileFields)
+	router.PATCH(path+"/status", h.PatchAuthFileStatus)
+	router.DELETE(path, h.DeleteAuthFile)
+	call := func(method, target, body string, status int) gin.H {
+		t.Helper()
+		req := httptest.NewRequest(method, path+target, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		var response gin.H
+		if errDecode := json.Unmarshal(w.Body.Bytes(), &response); errDecode != nil || w.Code != status {
+			t.Fatalf("%s %s: status %d, want %d, decode error %v", method, target, w.Code, status, errDecode)
+		}
+		return response
+	}
+	call("PATCH", "/fields?id=c", fmt.Sprintf(`{"proxy_url":%q}`, second.ProxyURL), 200)
+	scope := "?proxy_id=" + second.ID
+	public := scope + "&ownership=public"
+	private := scope + fmt.Sprintf("&ownership=private&user_id=%d", owner)
+	files := call("GET", private, "", 200)["files"].([]any)
+	if len(files) != 1 || files[0].(map[string]any)["id"] != "g" || files[0].(map[string]any)["proxy_id"] != second.ID {
+		t.Fatal("private filter must match the credential's proxy even when the owner has multiple proxies")
+	}
+	call("GET", "/download"+private+"&id=a", "", 404)
+	call("PATCH", "/status"+private, `{"name":"a","disabled":true}`, 404)
+	call("PATCH", "/fields?proxy_id="+first, `{"id":"g","max_in_flight":2}`, 404)
+	if got := call("GET", "/download"+public+"&index=0", "", 200); got["filename"] != "y.json" {
+		t.Fatal("configured proxy missing from filtered display order")
+	}
+	if got := call("GET", "/download"+public+"&index=1", "", 200); got["filename"] != "z.json" || got["proxy_url"] != nil {
+		t.Fatal("download must preserve the pinned public credential's original configuration")
+	}
+	if got := call("DELETE", scope+"&all=true", "", 200); got["deleted"] != float64(2) {
+		t.Fatal("default bulk delete must only remove the matching public credentials")
+	}
+	if got := call("DELETE", private+"&all=true", "", 200); got["deleted"] != float64(1) {
+		t.Fatal("private bulk delete must only remove the matching private credential")
+	}
+	call("GET", "/download?ownership=private&proxy_id="+first+"&id=a", "", 200)
+	if valid, errKey := h.repo.ValidateAPIKey(ctx, "dedicated"); errKey != nil || !valid {
+		t.Fatal("deleting the second credential revoked the first credential's key")
+	}
+	if valid, errKey := h.repo.ValidateAPIKey(ctx, "second-key"); errKey != nil || valid {
+		t.Fatal("deleted credential still has a valid key")
+	}
 }
 
 func TestDeleteCredentialsScope(t *testing.T) {
