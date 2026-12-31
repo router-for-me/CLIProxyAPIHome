@@ -98,8 +98,12 @@ func prepareReauthorization(tx *gorm.DB, a *coreauth.Auth) (*OAuthReauthorizatio
 	}
 	// Bind only the grant and routing identity. Usage, quota, operator settings
 	// and refresh leases may legitimately change during an interactive login.
+	view := a.OAuthCredential()
+	if a.Provider == "antigravity" {
+		view = a.AntigravityCredential()
+	}
 	raw, errMarshal := json.Marshal([]any{a.ID, a.Provider, a.OwnerUserID, a.CredentialIdentityVersion,
-		target, sdk.AuthGrantFingerprint(a.OAuthCredential()), coreauth.AccessTokenSHA256(a),
+		target, sdk.AuthGrantFingerprint(view), coreauth.AccessTokenSHA256(a),
 		a.PoolProxyID, a.ProxyURL, proxyURL, a.LastRefreshedAt.UTC()})
 	if errMarshal != nil {
 		return nil, errMarshal

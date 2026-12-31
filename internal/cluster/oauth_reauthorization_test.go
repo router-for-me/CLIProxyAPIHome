@@ -180,6 +180,30 @@ func TestOAuthReauthorizationNeverCreatesOrRevives(t *testing.T) {
 	})
 }
 
+func TestAntigravityReauthorizationBindsNestedRefreshToken(t *testing.T) {
+	for _, tc := range []struct{ container, key string }{{"token", "refresh_token"}, {"Token", "refreshToken"}} {
+		t.Run(tc.container+"/"+tc.key, func(t *testing.T) {
+			token := map[string]any{tc.key: "original"}
+			a := &coreauth.Auth{ID: "existing", Provider: "antigravity", Metadata: map[string]any{
+				"antigravity_account_binding": "account", "access_token": "unchanged", tc.container: token,
+			}}
+			a.OwnerUserID = new(uint(1))
+			before, errBefore := prepareReauthorization(nil, a)
+			if errBefore != nil {
+				t.Fatal(errBefore)
+			}
+			token[tc.key] = "rotated"
+			after, errAfter := prepareReauthorization(nil, a)
+			if errAfter != nil {
+				t.Fatal(errAfter)
+			}
+			if before.digest == after.digest {
+				t.Fatal("nested refresh token rotation did not invalidate the login binding")
+			}
+		})
+	}
+}
+
 func TestOAuthReauthorizationRejectsStaleSessions(t *testing.T) {
 	testCredentialStores(t, func(t *testing.T, r *Repository) {
 		ctx := t.Context()
