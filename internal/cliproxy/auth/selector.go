@@ -275,6 +275,12 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 	return available[0], nil
 }
 
+// CredentialAvailable checks aggregate dispatch eligibility without targeting a specific model.
+func (a *Auth) CredentialAvailable(now time.Time) bool {
+	blocked, _, _ := isAuthBlockedForModel(a, "", now)
+	return !blocked
+}
+
 // isAuthBlockedForModel reports whether auth blocked for model.
 func isAuthBlockedForModel(auth *Auth, model string, now time.Time, reasons ...*sdk.CredentialBlockingSummary) (bool, blockReason, time.Time) {
 	if auth == nil {

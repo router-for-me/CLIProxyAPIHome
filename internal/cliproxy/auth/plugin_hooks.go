@@ -44,7 +44,7 @@ func (m *Manager) SetPluginScheduler(scheduler PluginScheduler) {
 }
 
 func (m *Manager) refreshViaPlugin(ctx context.Context, target *Auth) (*Auth, bool, error) {
-	if m == nil || target == nil {
+	if m == nil || target == nil || target.OwnerUserID != nil {
 		return nil, false, nil
 	}
 	m.pluginRefresherMu.RLock()

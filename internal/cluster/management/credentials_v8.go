@@ -1,6 +1,7 @@
 package management
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -13,7 +14,7 @@ import (
 
 // ListCredentialsV8 includes the quota plugin selected for each credential by the runtime host.
 func (h *Handler) ListCredentialsV8(c *gin.Context) {
-	h.listAuthFiles(c, h.runtime.PluginHost().QuotaProviderPluginIDs(c.Request.Context()))
+	h.listAuthFiles(c, h.runtime.PluginHost().QuotaProviderPluginIDs(c.Request.Context()), true)
 }
 
 // RefreshAuthFiles uses the Home refresh coordinator so refreshed credentials
@@ -24,9 +25,16 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Name      string `json:"name"`
-		AuthIndex string `json:"auth_index"`
-		All       bool   `json:"all"`
+		Name      string      `json:"name"`
+		ID        string      `json:"id"`
+		UUID      string      `json:"uuid"`
+		AuthIndex string      `json:"auth_index"`
+		All       bool        `json:"all"`
+		Ownership string      `json:"ownership"`
+		UserID    json.Number `json:"user_id"`
+		ProxyID   string      `json:"proxy_id"`
+		Provider  string      `json:"provider"`
+		Status    string      `json:"status"`
 	}
 	if c.Request.Body != nil && c.Request.ContentLength != 0 {
 		if errBind := c.ShouldBindJSON(&req); errBind != nil && !errors.Is(errBind, io.EOF) {
@@ -34,34 +42,48 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 			return
 		}
 	}
-	req.All = req.All || c.Query("all") == "true"
-	if req.Name == "" {
-		req.Name = c.Query("name")
+	query := oauthFileQuery(c)
+	if query == nil {
+		return
 	}
-	if req.AuthIndex == "" {
-		req.AuthIndex = c.Query("auth_index")
+	req.All = req.All || query.Get("all") == "true"
+	for key, value := range map[string]string{"name": req.Name, "id": req.ID, "uuid": req.UUID, "auth_index": req.AuthIndex} {
+		if value != "" {
+			query.Set(key, value)
+		}
 	}
-	if !req.All && strings.TrimSpace(req.Name) == "" && strings.TrimSpace(req.AuthIndex) == "" {
+	if req.All {
+		// Preserve the legacy precedence of all=true over name and auth_index.
+		query.Del("name")
+		query.Del("auth_index")
+	} else if !query.Has("index") && firstNonEmptyQueryValue(
+		query.Get("name"), query.Get("file"), query.Get("filename"),
+		query.Get("id"), query.Get("uuid"), query.Get("auth_index"),
+	) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "name or all=true is required"})
 		return
 	}
-	ctx := c.Request.Context()
-	auths, errAuths := h.repo.ListAuths(ctx)
-	if errAuths != nil {
-		respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuths)
-		return
-	}
-	if !req.All {
-		auth := findOAuthAuthInList(auths, authIdentifier{ID: strings.TrimSpace(req.AuthIndex), Name: strings.TrimSpace(req.Name)})
-		if auth == nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "auth file not found"})
+	for key, value := range map[string]string{
+		"ownership": req.Ownership, "user_id": req.UserID.String(), "proxy_id": req.ProxyID,
+		"provider": req.Provider, "status": req.Status,
+	} {
+		if value == "" {
+			continue
+		}
+		if current := query.Get(key); current != "" && current != value && !(key == "provider" && strings.EqualFold(current, value)) {
+			respondError(c, http.StatusBadRequest, "invalid_credential_filter", nil)
 			return
 		}
-		auths = []*coreauth.Auth{auth}
+		query.Set(key, value)
+	}
+	ctx := c.Request.Context()
+	auths, ok := h.selectOAuthFiles(c, ctx, query, req.All)
+	if !ok {
+		return
 	}
 	results := make([]gin.H, 0, len(auths))
 	for _, auth := range auths {
-		if !isOAuthAuth(auth) || (req.All && (auth.Disabled || auth.AuthKind() == coreauth.AuthKindAPIKey)) {
+		if req.All && (auth.Disabled || auth.AuthKind() == coreauth.AuthKindAPIKey) {
 			continue
 		}
 		_, errRefresh := h.runtime.RefreshNow(ctx, auth.ID)
@@ -70,12 +92,23 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 				respondError(c, http.StatusInternalServerError, "refresh_failed", errRefresh)
 				return
 			}
-			updated, errFind := h.findOAuthAuth(ctx, authIdentifier{ID: auth.ID})
+			updated, errFind := h.repo.ListAuths(ctx, auth.ID)
 			if errFind != nil {
 				respondError(c, http.StatusInternalServerError, "auth_load_failed", errFind)
 				return
 			}
-			c.JSON(http.StatusOK, gin.H{"ok": true, "auth": authFileEntry(updated)})
+			// Refresh can change status. Render the resolved ID without reapplying stale filters.
+			plugins := h.runtime.PluginHost().QuotaProviderPluginIDs(ctx)
+			files, _, errEntries := h.authFileEntries(ctx, updated, nil, plugins, true)
+			if errEntries != nil {
+				respondError(c, http.StatusInternalServerError, "credential_owner_load_failed", nil)
+				return
+			}
+			if len(files) == 0 {
+				respondError(c, http.StatusNotFound, "not_found", nil)
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"ok": true, "auth": files[0]})
 			return
 		}
 		result := gin.H{"id": auth.ID, "success": errRefresh == nil}

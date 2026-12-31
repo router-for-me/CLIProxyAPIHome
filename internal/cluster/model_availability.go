@@ -122,7 +122,9 @@ func (r *Repository) ListModelAvailability(ctx context.Context, query ModelAvail
 	const modelKey = "LOWER(" + publicModel + ")"
 	scope := db.WithContext(contextOrBackground(ctx)).
 		Table("usage").
-		Where(modelKey+" IN ?", wanted)
+		Where(modelKey+" IN ?", wanted).
+		Where(`NOT EXISTS (SELECT 1 FROM auth a WHERE a.user_id IS NOT NULL AND
+            a.uuid IN ("usage".auth_index, "usage".payload ->> 'auth_id'))`)
 	if !query.From.IsZero() {
 		scope = scope.Where(`"usage"."timestamp" >= ?`, query.From)
 	}

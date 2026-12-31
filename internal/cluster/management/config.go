@@ -113,6 +113,12 @@ func respondConfigWriteError(c *gin.Context, err error) {
 	status := http.StatusInternalServerError
 	code := "write_failed"
 	switch {
+	case errors.Is(err, cluster.ErrProxyCapacity):
+		status = http.StatusConflict
+		code = "proxy_unavailable"
+	case errors.Is(err, cluster.ErrAPIKeyPrefix):
+		status = http.StatusBadRequest
+		code = "invalid_api_key_prefix"
 	case errors.Is(err, cluster.ErrCredentialIdentityConflict):
 		status = http.StatusConflict
 		code = "credential_identity_conflict"

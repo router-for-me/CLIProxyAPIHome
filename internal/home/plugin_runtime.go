@@ -95,6 +95,12 @@ func (r *Runtime) RefreshAuth(ctx context.Context, auth *homeauth.Auth) (*homeau
 	if next.Runtime == nil {
 		next.Runtime = auth.Runtime
 	}
+	// Plugins receive the effective URL only. A refresh cannot remove the
+	// administrative assignment or replace the public fallback.
+	if auth.PoolProxyID != "" {
+		next.PoolProxyID, next.OriginalProxyURL = auth.PoolProxyID, auth.OriginalProxyURL
+		next.ProxyURL = auth.ProxyURL
+	}
 	return next, handled, errRefresh
 }
 

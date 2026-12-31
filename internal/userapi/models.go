@@ -68,6 +68,7 @@ var structuredOutputParameterNames = map[string]struct{}{
 const (
 	modelAccessReasonUnrestricted = "unrestricted"
 	modelAccessReasonModelGroups  = "model_groups"
+	modelAccessReasonCredentials  = "credentials"
 	modelAccessReasonNoAPIKeys    = "no_api_keys"
 )
 
@@ -91,7 +92,19 @@ func (h *Handler) ListModels(c *gin.Context) {
 	ctx, cancel := requestContext(c)
 	defer cancel()
 
-	models := appendLocalUserModels(availableUserModels(), routes, nil)
+	publicIDs, errPrivate := h.repo.PublicCatalogIDs(ctx)
+	if errPrivate != nil {
+		respondError(c, http.StatusInternalServerError, "model_catalog_load_failed", errPrivate)
+		return
+	}
+	var models []*registry.ModelInfo
+	if publicIDs == nil {
+		models = availableUserModels()
+	} else {
+		public := coreauth.NewModelAccess(publicIDs, nil, nil)
+		models = registry.GetGlobalRegistry().AvailableModelsFor(public)
+	}
+	models = appendLocalUserModels(models, routes, nil)
 	settings, errSettings := h.repo.GetBillingSettings(ctx)
 	if errSettings != nil {
 		respondError(c, http.StatusInternalServerError, "billing_settings_load_failed", errSettings)
@@ -143,30 +156,13 @@ func (h *Handler) ListAccessibleModels(c *gin.Context) {
 		return
 	}
 
-	models := filterModelsForAccess(availableUserModels(), access)
-	if len(routes) > 0 && access.APIKeyCount > 0 {
-		keys, errKeys := h.repo.ListAPIKeyRecordsForUser(ctx, user.ID)
-		if errKeys != nil {
-			respondError(c, http.StatusInternalServerError, "model_access_load_failed", errKeys)
-			return
+	models := registry.GetGlobalRegistry().AvailableModelsFor(access)
+	if len(routes) > 0 {
+		local := make(map[string]bool, len(routes))
+		for model := range routes {
+			local[model] = access.Allows("", model)
 		}
-		allowed := make(map[string]bool, len(routes))
-		for _, key := range keys {
-			policy, errPolicy := h.repo.ModelAccessForAPIKey(ctx, key.APIKey)
-			if errPolicy != nil {
-				respondError(c, http.StatusInternalServerError, "model_access_load_failed", errPolicy)
-				return
-			}
-			for model := range routes {
-				if policy.Allows("", model) {
-					allowed[model] = true
-				}
-			}
-			if len(allowed) == len(routes) {
-				break
-			}
-		}
-		models = appendLocalUserModels(models, routes, allowed)
+		models = appendLocalUserModels(models, routes, local)
 	}
 	items, ok := h.pricedUserModels(c, ctx, models, routes)
 	if !ok {
@@ -211,40 +207,6 @@ func appendLocalUserModels(models []*registry.ModelInfo, routes map[string]home.
 	return models
 }
 
-// filterModelsForAccess narrows the catalog to what the user's keys allow.
-// Holding no key allows nothing: an account without a credential cannot call
-// the cluster, and listing the full catalog as "accessible" would say otherwise.
-func filterModelsForAccess(models []*registry.ModelInfo, access cluster.UserModelAccess) []*registry.ModelInfo {
-	if !access.Restricted {
-		return models
-	}
-	if access.APIKeyCount == 0 || len(access.ModelIDs) == 0 {
-		return nil
-	}
-
-	allowed := make(map[string]struct{}, len(access.ModelIDs))
-	for _, modelID := range access.ModelIDs {
-		key := strings.ToLower(strings.TrimSpace(coreauth.CanonicalModelID(modelID)))
-		if key == "" {
-			continue
-		}
-		allowed[key] = struct{}{}
-	}
-
-	filtered := make([]*registry.ModelInfo, 0, len(models))
-	for _, model := range models {
-		// Model groups store canonical identifiers, so the registry identifier
-		// is canonicalised too rather than compared raw; otherwise a suffixed
-		// registration would never match the group that permits it.
-		key := strings.ToLower(strings.TrimSpace(coreauth.CanonicalModelID(model.ID)))
-		if _, ok := allowed[key]; !ok {
-			continue
-		}
-		filtered = append(filtered, model)
-	}
-	return filtered
-}
-
 // modelAccessReason names why the accessible catalog has the shape it has.
 func modelAccessReason(access cluster.UserModelAccess) string {
 	if !access.Restricted {
@@ -252,6 +214,9 @@ func modelAccessReason(access cluster.UserModelAccess) string {
 	}
 	if access.APIKeyCount == 0 {
 		return modelAccessReasonNoAPIKeys
+	}
+	if access.CredentialRestricted {
+		return modelAccessReasonCredentials
 	}
 	return modelAccessReasonModelGroups
 }

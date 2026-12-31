@@ -37,8 +37,8 @@ func ensureAPIKeyGroupsNotDeleted(tx *gorm.DB, channels, modelGroups *[]uint) er
 	return nil
 }
 
-// removeAccessGroupBindings also cleans soft-deleted records so restoring a key
-// cannot restore a stale restriction. Only the binding columns are updated.
+// Keep legacy public inheritance, but distinguish deletion of a private key's
+// last restriction from an explicit unrestricted binding.
 func removeAccessGroupBindings(tx *gorm.DB, channelIDs, modelIDs []uint) error {
 	changed := false
 	for _, binding := range []struct {
@@ -60,9 +60,15 @@ func removeAccessGroupBindings(tx *gorm.DB, channelIDs, modelIDs []uint) error {
 		var records []struct {
 			ID       uint
 			Bindings JSONB
+			Private  bool
+		}
+		// Model details can be shared. Their removal flag only affects private keys.
+		private := "TRUE AS private"
+		if _, key := binding.model.(*APIKeyRecord); key {
+			private = "(auth_id IS NOT NULL OR private_pool) AS private"
 		}
 		if errFind := tx.Unscoped().Model(binding.model).
-			Select("id", binding.column+" AS bindings").Find(&records).Error; errFind != nil {
+			Select("id", binding.column+" AS bindings", private).Find(&records).Error; errFind != nil {
 			return errFind
 		}
 		for _, record := range records {
@@ -83,8 +89,12 @@ func removeAccessGroupBindings(tx *gorm.DB, channelIDs, modelIDs []uint) error {
 			if errJSON != nil {
 				return errJSON
 			}
+			updates := map[string]any{binding.column: JSONB(raw)}
+			if record.Private && len(remaining) == 0 {
+				updates[binding.column+"_removed"] = true
+			}
 			if errUpdate := tx.Unscoped().Model(binding.model).Where("id = ?", record.ID).
-				Update(binding.column, JSONB(raw)).Error; errUpdate != nil {
+				Updates(updates).Error; errUpdate != nil {
 				return errUpdate
 			}
 			changed = true

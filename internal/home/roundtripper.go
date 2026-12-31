@@ -40,7 +40,7 @@ func (p *defaultRoundTripperProvider) RoundTripperFor(auth *coreauth.Auth) http.
 
 	transport, _, errBuild := proxyutil.BuildHTTPTransport(proxyStr)
 	if errBuild != nil {
-		log.Errorf("%v", errBuild)
+		log.Warn("cannot build credential proxy transport")
 		return nil
 	}
 	if transport == nil {
@@ -53,10 +53,10 @@ func (p *defaultRoundTripperProvider) RoundTripperFor(auth *coreauth.Auth) http.
 	return transport
 }
 
-// Claude's grant client configures its own proxy-aware TLS transport. An
-// explicitly installed runtime provider still controls its own round trippers.
+// Unassigned public Claude grants use the SDK's own TLS transport.
+// All pool assignments require an explicit SOCKS5 transport.
 func (p *defaultRoundTripperProvider) GrantRoundTripperFor(a *coreauth.Auth) http.RoundTripper {
-	if a != nil && strings.EqualFold(a.Provider, "claude") {
+	if a != nil && !a.RequiresPoolProxy() && strings.EqualFold(a.Provider, "claude") {
 		return nil
 	}
 	return p.RoundTripperFor(a)

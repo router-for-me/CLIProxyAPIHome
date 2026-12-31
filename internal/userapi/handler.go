@@ -21,6 +21,7 @@ import (
 const maxUserJSONBodyBytes int64 = 1 << 20
 
 type Handler struct {
+	QuotaRecollect              cluster.QuotaRecollectTrigger
 	repo                        *cluster.Repository
 	runtime                     *home.Runtime
 	forgotPasswordResponseFloor time.Duration
@@ -109,6 +110,24 @@ func Register(group *gin.RouterGroup, handler *Handler) {
 
 	group.GET("/models", handler.ListModels)
 	group.GET("/models/accessible", handler.ListAccessibleModels)
+
+	private := group.Group("", handler.requireCredentialOwner)
+	private.GET("/credentials", handler.readCredentials)
+	private.GET("/credentials/:id", handler.readCredentials)
+	private.PATCH("/credentials/:id", handler.changeCredential)
+	private.DELETE("/credentials/:id", handler.changeCredential)
+	private.POST("/credentials/:id/quota", handler.collectCredentialQuota)
+	private.GET("/credentials/:id/key", handler.readPrivateKey)
+	private.POST("/credentials/:id/key/rotate", handler.rotatePrivateKey)
+	private.POST("/credentials/:id/reauthorize", handler.startOAuth)
+	private.GET("/private-pool/key", handler.readPrivateKey)
+	private.POST("/private-pool/key", handler.createPrivatePoolKey)
+	private.POST("/private-pool/key/rotate", handler.rotatePrivateKey)
+	private.DELETE("/private-pool/key", handler.deletePrivatePoolKey)
+	private.POST("/oauth/start", handler.startOAuth)
+	private.POST("/oauth/callback", handler.completeOAuth)
+	private.GET("/oauth/status", handler.oauthStatus)
+	private.DELETE("/oauth/session", handler.cancelOAuth)
 
 	group.GET("/me", handler.CurrentUser)
 	group.GET("/billing/overview", handler.CurrentUserBillingOverview)
@@ -489,7 +508,7 @@ func (h *Handler) CreateAPIKey(c *gin.Context) {
 	}
 	key := body.apiKeyValue()
 	if key == "" {
-		generated, errGenerate := generateAPIKey()
+		generated, errGenerate := generateAPIKey(cluster.APIKeyPublic)
 		if errGenerate != nil {
 			respondError(c, http.StatusInternalServerError, "api_key_generate_failed", errGenerate)
 			return
@@ -729,7 +748,7 @@ func (h *Handler) authenticatedUser(c *gin.Context, ctx context.Context, fields 
 		respondAuthError(c, errUser)
 		return nil, false
 	}
-	if claims.SessionVersion != record.SessionVersion {
+	if record.Disabled || claims.SessionVersion != record.SessionVersion {
 		respondError(c, http.StatusUnauthorized, "invalid_token", fmt.Errorf("invalid token"))
 		return nil, false
 	}
@@ -748,7 +767,7 @@ func (h *Handler) userByPassword(c *gin.Context, ctx context.Context, fields aut
 		respondAuthError(c, errUser)
 		return nil, false
 	}
-	if !passwordMatches(record.Password, password) {
+	if record.Disabled || !passwordMatches(record.Password, password) {
 		respondError(c, http.StatusUnauthorized, "invalid_credentials", fmt.Errorf("invalid credentials"))
 		return nil, false
 	}
@@ -769,6 +788,10 @@ func (h *Handler) requirePasskeyLogin(c *gin.Context, record *cluster.UserRecord
 }
 
 func (h *Handler) respondLogin(c *gin.Context, ctx context.Context, record *cluster.UserRecord) {
+	if record.Disabled {
+		respondAuthError(c, gorm.ErrRecordNotFound)
+		return
+	}
 	token, expiresAt, errToken := h.createBearerToken(ctx, record.ID, record.SessionVersion, defaultSessionTTL)
 	if errToken != nil {
 		respondError(c, http.StatusInternalServerError, "token_create_failed", errToken)
@@ -831,6 +854,9 @@ func (h *Handler) userResponseWithPasskeys(record *cluster.UserRecord) gin.H {
 func apiKeyRecordsResponse(c *gin.Context, records []cluster.APIKeyRecord) ([]gin.H, bool) {
 	items := make([]gin.H, 0, len(records))
 	for i := range records {
+		if records[i].IsPrivate() {
+			continue
+		}
 		item, ok := apiKeyRecordResponse(c, &records[i])
 		if !ok {
 			return nil, false
@@ -856,6 +882,7 @@ func apiKeyRecordResponse(c *gin.Context, record *cluster.APIKeyRecord) (gin.H, 
 	}
 	return gin.H{
 		"id":           record.ID,
+		"key_type":     entry.KeyType,
 		"api-key":      entry.APIKey,
 		"api_key":      entry.APIKey,
 		"channels":     channels,
@@ -950,6 +977,14 @@ func respondUserError(c *gin.Context, code string, err error) {
 }
 
 func respondAPIKeyWriteError(c *gin.Context, code string, err error) {
+	if errors.Is(err, cluster.ErrAPIKeyPrefix) {
+		respondError(c, http.StatusBadRequest, "invalid_api_key_prefix", err)
+		return
+	}
+	if errors.Is(err, cluster.ErrPrivateCredential) {
+		respondError(c, http.StatusConflict, "dedicated_api_key", err)
+		return
+	}
 	if errors.Is(err, cluster.ErrDeletedAccessGroup) {
 		respondError(c, http.StatusBadRequest, "invalid_access_group", err)
 		return
@@ -1055,12 +1090,16 @@ func apiKeyIDFromRequest(c *gin.Context, body apiKeyRequest) (uint, bool) {
 	return 0, true
 }
 
-func generateAPIKey() (string, error) {
+func generateAPIKey(kind cluster.APIKeyType) (string, error) {
+	prefix := kind.Prefix()
+	if prefix == "" {
+		return "", fmt.Errorf("unknown API key type")
+	}
 	token, errToken := randomToken(randomTokenBytes)
 	if errToken != nil {
 		return "", errToken
 	}
-	return "cpah_" + token, nil
+	return prefix + token, nil
 }
 
 func bearerToken(c *gin.Context) string {

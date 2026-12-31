@@ -141,8 +141,8 @@ func TestDatabaseSnapshotRegistriesFreezeChangedShapes(t *testing.T) {
 	if legacyType != reflect.TypeOf(&databaseSnapshotV3APIKeyRecord{}) {
 		t.Fatalf("v3 API key snapshot type = %v, want frozen legacy type", legacyType)
 	}
-	if currentType := databaseSnapshotModelType(t, v4Models, "api_key"); currentType != reflect.TypeOf(&APIKeyRecord{}) {
-		t.Fatalf("v4 API key snapshot type = %v, want APIKeyRecord", currentType)
+	if v4Type := databaseSnapshotModelType(t, v4Models, "api_key"); v4Type != reflect.TypeOf(&databaseSnapshotV22APIKeyRecord{}) {
+		t.Fatalf("v4 API key snapshot type = %v, want the pre-ownership type", v4Type)
 	}
 	if authType := databaseSnapshotModelType(t, v4Models, "auth"); authType != reflect.TypeOf(&databaseSnapshotV4AuthRecord{}) {
 		t.Fatalf("v4 auth snapshot type = %v, want frozen v4 auth record", authType)
@@ -150,8 +150,27 @@ func TestDatabaseSnapshotRegistriesFreezeChangedShapes(t *testing.T) {
 	if usageType := databaseSnapshotModelType(t, v4Models, "usage"); usageType != reflect.TypeOf(&databaseSnapshotV4UsageRecord{}) {
 		t.Fatalf("v4 usage snapshot type = %v, want frozen v4 usage record", usageType)
 	}
-	if authType := databaseSnapshotModelType(t, currentModels, "auth"); authType != reflect.TypeOf(&AuthRecord{}) {
-		t.Fatalf("current auth snapshot type = %v, want AuthRecord", authType)
+	v22Models, okV22 := databaseSnapshotModels(22)
+	if !okV22 {
+		t.Fatal("database snapshot v22 registry is unsupported")
+	}
+	for _, tc := range []struct {
+		table        string
+		v22, current any
+	}{
+		{"auth", &databaseSnapshotV22AuthRecord{}, &AuthRecord{}},
+		{"user", &databaseSnapshotV22UserRecord{}, &UserRecord{}},
+		{"api_key", &databaseSnapshotV22APIKeyRecord{}, &APIKeyRecord{}},
+		{"model_group_detail", &databaseSnapshotV22ModelGroupDetailRecord{}, &ModelGroupDetailRecord{}},
+		{"proxy_pool", &databaseSnapshotV22ProxyPoolRecord{}, &ProxyPoolRecord{}},
+		{"oauth_sessions", &databaseSnapshotV22OAuthSessionRecord{}, &OAuthSessionRecord{}},
+	} {
+		if got := databaseSnapshotModelType(t, v22Models, tc.table); got != reflect.TypeOf(tc.v22) {
+			t.Fatalf("v22 %s type = %v, want %T", tc.table, got, tc.v22)
+		}
+		if got := databaseSnapshotModelType(t, currentModels, tc.table); got != reflect.TypeOf(tc.current) {
+			t.Fatalf("current %s type = %v, want %T", tc.table, got, tc.current)
+		}
 	}
 	for _, version := range []int{18, 19} {
 		legacyModels, supported := databaseSnapshotModels(version)
@@ -241,6 +260,87 @@ func TestDatabaseSnapshotV3APIKeyRecordRemainsImportable(t *testing.T) {
 	}
 	if imported.DisplayName != nil {
 		t.Fatalf("imported v3 display name = %q, want null", *imported.DisplayName)
+	}
+}
+
+func TestDatabaseSnapshotV22PreservesPublicAccess(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	source := openDatabaseSnapshotSQLiteTestDB(t, filepath.Join(dir, "source.db"))
+	seedDatabaseSnapshotTestData(t, source)
+	path := filepath.Join(dir, "v22.zip")
+	if _, errExport := exportDatabaseSnapshotVersion(ctx, source, path, 22); errExport != nil {
+		t.Fatal(errExport)
+	}
+	snapshot, errOpen := OpenDatabaseSnapshot(ctx, path)
+	if errOpen != nil {
+		t.Fatal(errOpen)
+	}
+	t.Cleanup(func() {
+		if errClose := snapshot.Close(); errClose != nil {
+			t.Error(errClose)
+		}
+	})
+	target := openDatabaseSnapshotSQLiteRawTestDB(t, filepath.Join(dir, "target.db"))
+	if _, errImport := ImportDatabaseSnapshot(ctx, target, snapshot, nil); errImport != nil {
+		t.Fatal(errImport)
+	}
+	var key APIKeyRecord
+	if errRead := target.First(&key, "api_key = ?", "snapshot-api-key").Error; errRead != nil {
+		t.Fatal(errRead)
+	}
+	if key.DisplayName == nil || *key.DisplayName != "Snapshot API key" || key.AuthID != nil || key.ChannelsRemoved || key.ModelGroupsRemoved {
+		t.Fatal("v22 key lost its display name or acquired private restrictions")
+	}
+	var detail ModelGroupDetailRecord
+	if errRead := target.First(&detail, "model_id = ?", "gpt-test").Error; errRead != nil || detail.ChannelsRemoved {
+		t.Fatalf("v22 model group detail must still inherit channel access: %v", errRead)
+	}
+}
+
+func TestDatabaseSnapshotPrivateBillingScope(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	source := openDatabaseSnapshotSQLiteTestDB(t, filepath.Join(dir, "source.db"))
+	seedDatabaseSnapshotTestData(t, source)
+	for _, version := range []int{23, currentDatabaseVersion} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			scope, keyType := BillingScopeStandard, APIKeyType("")
+			if version == currentDatabaseVersion {
+				scope, keyType = BillingScopePrivate, APIKeyDedicated
+				if errUpdate := source.Model(&BillingChargeRecord{}).Where("id = ?", "charge-1").Updates(map[string]any{
+					"billing_scope": scope, "key_type": keyType, "balance_after": 42.5,
+				}).Error; errUpdate != nil {
+					t.Fatal(errUpdate)
+				}
+			}
+			path := filepath.Join(t.TempDir(), "snapshot.zip")
+			if _, errExport := exportDatabaseSnapshotVersion(ctx, source, path, version); errExport != nil {
+				t.Fatal(errExport)
+			}
+			snapshot, errOpen := OpenDatabaseSnapshot(ctx, path)
+			if errOpen != nil {
+				t.Fatal(errOpen)
+			}
+			t.Cleanup(func() {
+				if errClose := snapshot.Close(); errClose != nil {
+					t.Error(errClose)
+				}
+			})
+			target := openDatabaseSnapshotSQLiteRawTestDB(t, filepath.Join(t.TempDir(), "target.db"))
+			if _, errImport := ImportDatabaseSnapshot(ctx, target, snapshot, nil); errImport != nil {
+				t.Fatal(errImport)
+			}
+			var charge BillingChargeRecord
+			if errRead := target.First(&charge, "id = ?", "charge-1").Error; errRead != nil {
+				t.Fatal(errRead)
+			}
+			if charge.BillingScope != scope || charge.KeyType != keyType || charge.Amount != 0.01 {
+				t.Fatalf("imported scope=%q key=%q amount=%v", charge.BillingScope, charge.KeyType, charge.Amount)
+			}
+		})
 	}
 }
 

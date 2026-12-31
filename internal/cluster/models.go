@@ -90,9 +90,14 @@ func (j *JSONB) UnmarshalJSON(data []byte) error {
 }
 
 type AuthRecord struct {
-	UUID     string `gorm:"column:uuid;primaryKey"`
-	AuthJSON JSONB  `gorm:"column:auth_json;not null"`
-	Version  int64  `gorm:"column:version;not null;default:1"`
+	ProxyID string `gorm:"column:proxy_id;not null;default:'';index:idx_auth_proxy_active,priority:1"`
+	// An administrator's assignment temporarily overrides the public credential's own URL.
+	OriginalProxyURL string  `gorm:"column:original_proxy_url"`
+	UserID           *uint   `gorm:"column:user_id;index:idx_auth_owner_active,priority:1"`
+	PrivateIdentity  *string `gorm:"column:private_identity;uniqueIndex:idx_auth_private_identity,where:deleted_at IS NULL AND private_identity IS NOT NULL"`
+	UUID             string  `gorm:"column:uuid;primaryKey"`
+	AuthJSON         JSONB   `gorm:"column:auth_json;not null"`
+	Version          int64   `gorm:"column:version;not null;default:1"`
 	// QuotaIdentityVersion advances when provider/type identity changes or a deleted identity is restored.
 	QuotaIdentityVersion int64           `gorm:"column:quota_identity_version;not null;default:1"`
 	ID                   string          `gorm:"column:id;index:idx_auth_active_order,priority:2"`
@@ -113,7 +118,7 @@ type AuthRecord struct {
 	LastRefreshedAt      *time.Time      `gorm:"column:last_refreshed_at"`
 	NextRefreshAfter     *time.Time      `gorm:"column:next_refresh_after"`
 	NextRetryAfter       *time.Time      `gorm:"column:next_retry_after"`
-	DeletedAt            gorm.DeletedAt  `gorm:"column:deleted_at;index;index:idx_auth_active_order,priority:1;index:idx_auth_index_active,priority:2"`
+	DeletedAt            gorm.DeletedAt  `gorm:"column:deleted_at;index;index:idx_auth_active_order,priority:1;index:idx_auth_index_active,priority:2;index:idx_auth_owner_active,priority:2;index:idx_auth_proxy_active,priority:2"`
 }
 
 // TableName returns the database table name.
@@ -333,6 +338,7 @@ func (PluginTaskRecord) TableName() string {
 }
 
 type UserRecord struct {
+	Disabled         bool       `gorm:"column:disabled;not null;default:false"`
 	ID               uint       `gorm:"column:id;primaryKey;autoIncrement;index:idx_user_active_order,priority:2"`
 	Username         string     `gorm:"column:username;not null;index;index:idx_user_username_active,priority:1"`
 	Password         string     `gorm:"column:password;type:text"`
@@ -432,15 +438,23 @@ func (UserSecurityThrottleRecord) TableName() string {
 }
 
 type APIKeyRecord struct {
-	ID          uint           `gorm:"column:id;primaryKey;autoIncrement;index:idx_api_key_active_order,priority:2"`
-	APIKey      string         `gorm:"column:api_key;not null;uniqueIndex"`
-	DisplayName *string        `gorm:"column:display_name;type:text"`
-	UserID      *uint          `gorm:"column:user_id;index;index:idx_api_key_user_active,priority:1"`
-	Channels    JSONB          `gorm:"column:channels"`
-	ModelGroups JSONB          `gorm:"column:model_groups"`
-	CreatedAt   time.Time      `gorm:"column:created_at"`
-	UpdatedAt   time.Time      `gorm:"column:updated_at"`
-	DeletedAt   gorm.DeletedAt `gorm:"column:deleted_at;index;index:idx_api_key_active_order,priority:1;index:idx_api_key_user_active,priority:2"`
+	hasPrivateAuth bool
+	hasPublicProxy bool
+	// Empty arrays normally inherit access. A removed last group must instead
+	// deny access to a private key until an administrator resets its scope.
+	ChannelsRemoved    bool           `gorm:"column:channels_removed;not null;default:false"`
+	ModelGroupsRemoved bool           `gorm:"column:model_groups_removed;not null;default:false"`
+	PrivatePool        bool           `gorm:"column:private_pool;not null;default:false"`
+	AuthID             *string        `gorm:"column:auth_id;uniqueIndex:idx_api_key_auth_active,where:deleted_at IS NULL AND auth_id IS NOT NULL"`
+	ID                 uint           `gorm:"column:id;primaryKey;autoIncrement;index:idx_api_key_active_order,priority:2"`
+	APIKey             string         `gorm:"column:api_key;not null;uniqueIndex"`
+	DisplayName        *string        `gorm:"column:display_name;type:text"`
+	UserID             *uint          `gorm:"column:user_id;index;index:idx_api_key_user_active,priority:1;uniqueIndex:idx_api_key_private_pool_active,where:private_pool AND deleted_at IS NULL"`
+	Channels           JSONB          `gorm:"column:channels"`
+	ModelGroups        JSONB          `gorm:"column:model_groups"`
+	CreatedAt          time.Time      `gorm:"column:created_at"`
+	UpdatedAt          time.Time      `gorm:"column:updated_at"`
+	DeletedAt          gorm.DeletedAt `gorm:"column:deleted_at;index;index:idx_api_key_active_order,priority:1;index:idx_api_key_user_active,priority:2"`
 }
 
 // TableName returns the database table name.
@@ -491,13 +505,14 @@ func (ModelGroupRecord) TableName() string {
 }
 
 type ModelGroupDetailRecord struct {
-	ID           uint           `gorm:"column:id;primaryKey;autoIncrement;index:idx_model_group_detail_group_active_order,priority:3;index:idx_model_group_detail_model_active_order,priority:4;index:idx_model_group_detail_active_order,priority:3"`
-	ModelGroupID uint           `gorm:"column:model_group_id;not null;index:idx_model_group_detail_group_active_order,priority:1;index:idx_model_group_detail_model_active_order,priority:3;index:idx_model_group_detail_active_order,priority:2"`
-	ModelID      string         `gorm:"column:model_id;not null;index:idx_model_group_detail_model_active_order,priority:1"`
-	Channels     JSONB          `gorm:"column:channels"`
-	CreatedAt    time.Time      `gorm:"column:created_at"`
-	UpdatedAt    time.Time      `gorm:"column:updated_at"`
-	DeletedAt    gorm.DeletedAt `gorm:"column:deleted_at;index;index:idx_model_group_detail_group_active_order,priority:2;index:idx_model_group_detail_model_active_order,priority:2;index:idx_model_group_detail_active_order,priority:1"`
+	ChannelsRemoved bool           `gorm:"column:channels_removed;not null;default:false"`
+	ID              uint           `gorm:"column:id;primaryKey;autoIncrement;index:idx_model_group_detail_group_active_order,priority:3;index:idx_model_group_detail_model_active_order,priority:4;index:idx_model_group_detail_active_order,priority:3"`
+	ModelGroupID    uint           `gorm:"column:model_group_id;not null;index:idx_model_group_detail_group_active_order,priority:1;index:idx_model_group_detail_model_active_order,priority:3;index:idx_model_group_detail_active_order,priority:2"`
+	ModelID         string         `gorm:"column:model_id;not null;index:idx_model_group_detail_model_active_order,priority:1"`
+	Channels        JSONB          `gorm:"column:channels"`
+	CreatedAt       time.Time      `gorm:"column:created_at"`
+	UpdatedAt       time.Time      `gorm:"column:updated_at"`
+	DeletedAt       gorm.DeletedAt `gorm:"column:deleted_at;index;index:idx_model_group_detail_group_active_order,priority:2;index:idx_model_group_detail_model_active_order,priority:2;index:idx_model_group_detail_active_order,priority:1"`
 }
 
 // TableName returns the database table name.
@@ -570,6 +585,9 @@ func (ClusterEventRecord) TableName() string {
 }
 
 type OAuthSessionRecord struct {
+	UserID      *uint      `gorm:"column:user_id;index:idx_oauth_user_expiry,priority:1"`
+	ProxyID     string     `gorm:"column:proxy_id;index"`
+	AuthID      string     `gorm:"column:auth_id"`
 	State       string     `gorm:"column:state;primaryKey"`
 	Provider    string     `gorm:"column:provider;index"`
 	Status      string     `gorm:"column:status"`
@@ -577,7 +595,7 @@ type OAuthSessionRecord struct {
 	Data        JSONB      `gorm:"column:data"`
 	CreatedAt   time.Time  `gorm:"column:created_at"`
 	UpdatedAt   time.Time  `gorm:"column:updated_at"`
-	ExpiresAt   time.Time  `gorm:"column:expires_at;index"`
+	ExpiresAt   time.Time  `gorm:"column:expires_at;index;index:idx_oauth_user_expiry,priority:2"`
 	CompletedAt *time.Time `gorm:"column:completed_at"`
 }
 
@@ -612,6 +630,8 @@ func (CertificateRecord) TableName() string {
 }
 
 type AuthIndex struct {
+	PoolProxyID          string
+	OwnerUserID          *uint
 	UUID                 string
 	Version              int64
 	ID                   string

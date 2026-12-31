@@ -47,6 +47,7 @@ func IsUserEmailConflictError(err error) bool {
 }
 
 type UserUpdate struct {
+	Disabled         *bool
 	Username         *string
 	Password         *string
 	Email            *string
@@ -154,6 +155,9 @@ func (r *Repository) CreateUser(ctx context.Context, update UserUpdate) (*UserRe
 	record := &UserRecord{
 		Username: username,
 	}
+	if update.Disabled != nil {
+		record.Disabled = *update.Disabled
+	}
 	defaultUserPeriodLimitFields(record)
 	if update.Password != nil {
 		record.Password = *update.Password
@@ -198,9 +202,18 @@ func (r *Repository) UpdateUser(ctx context.Context, id uint, update UserUpdate)
 
 	record := &UserRecord{}
 	ctx = contextOrBackground(ctx)
-	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	write := func(tx *gorm.DB, now time.Time) error {
 		if errFirst := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id).First(record).Error; errFirst != nil {
 			return errFirst
+		}
+		if update.Disabled != nil && record.Disabled != *update.Disabled {
+			record.Disabled = *update.Disabled
+			record.SessionVersion++
+			if record.Disabled {
+				if errCancel := cancelUserLogins(tx, id, now); errCancel != nil {
+					return errCancel
+				}
+			}
 		}
 		if update.Username != nil {
 			username := strings.TrimSpace(*update.Username)
@@ -251,7 +264,13 @@ func (r *Repository) UpdateUser(ctx context.Context, id uint, update UserUpdate)
 			record.Passkey = cloneJSONB(*update.Passkey)
 		}
 		return tx.Save(record).Error
-	})
+	}
+	var errTransaction error
+	if update.Disabled != nil {
+		errTransaction = r.proxyTransaction(ctx, write)
+	} else {
+		errTransaction = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return write(tx, time.Time{}) })
+	}
 	if errTransaction != nil {
 		return nil, errTransaction
 	}
@@ -260,20 +279,41 @@ func (r *Repository) UpdateUser(ctx context.Context, id uint, update UserUpdate)
 
 // DeleteUser deletes a user.
 func (r *Repository) DeleteUser(ctx context.Context, id uint) error {
-	db, errDB := r.database()
-	if errDB != nil {
-		return errDB
-	}
 	if id == 0 {
 		return fmt.Errorf("user id is required")
 	}
-
-	record := UserRecord{}
-	ctx = contextOrBackground(ctx)
-	if errFirst := db.WithContext(ctx).Where("id = ?", id).First(&record).Error; errFirst != nil {
-		return errFirst
-	}
-	return db.WithContext(ctx).Delete(&record).Error
+	return r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
+		if errLock := lockAPIKeyMutationTransaction(tx); errLock != nil {
+			return errLock
+		}
+		var user UserRecord
+		if errFind := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id).First(&user).Error; errFind != nil {
+			return errFind
+		}
+		if errCancel := cancelUserLogins(tx, id, now); errCancel != nil {
+			return errCancel
+		}
+		var ids []string
+		if errList := tx.Model(&AuthRecord{}).Where("user_id = ?", id).Order("uuid").Pluck("uuid", &ids).Error; errList != nil {
+			return errList
+		}
+		repo := NewRepository(tx)
+		for _, authID := range ids {
+			if errDelete := repo.SoftDeleteAuth(ctx, authID); errDelete != nil {
+				return errDelete
+			}
+		}
+		if errKeys := tx.Where("user_id = ?", id).Delete(&APIKeyRecord{}).Error; errKeys != nil {
+			return errKeys
+		}
+		if errBinding := tx.Where("user_id = ?", id).Delete(&UserProxyBinding{}).Error; errBinding != nil {
+			return errBinding
+		}
+		if errUser := tx.Delete(&user).Error; errUser != nil {
+			return errUser
+		}
+		return appendEvent(tx, "config", "upsert", configAPIKeysRootKey, now.UnixNano())
+	})
 }
 
 // ParseUserRecordID parses a positive unsigned user record ID.

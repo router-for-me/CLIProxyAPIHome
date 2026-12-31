@@ -42,7 +42,7 @@ func TestCredentialListPluginQuotaMetadata(t *testing.T) {
 			if test.legacy {
 				handler.ListAuthFiles(ctx)
 			} else {
-				handler.listAuthFiles(ctx, test.pluginIDs)
+				handler.listAuthFiles(ctx, test.pluginIDs, true)
 			}
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())

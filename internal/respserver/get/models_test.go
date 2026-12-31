@@ -9,6 +9,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/respserver/dispatch"
@@ -208,5 +209,41 @@ func TestDecisionsCatalogUsesPermittedCredentials(t *testing.T) {
 		if info == nil || info.SupportsDecisions != tc.want {
 			t.Errorf("registry after catalog requests for %s/%s: %+v, want supports_decisions = %t", tc.authID, tc.model, info, tc.want)
 		}
+	}
+}
+
+func TestPrivateModelCatalogScope(t *testing.T) {
+	rt, errRuntime := home.NewRuntime(&config.Config{})
+	if errRuntime != nil {
+		t.Fatal(errRuntime)
+	}
+	t.Cleanup(rt.Stop)
+	owner := uint(7)
+	const id = "catalog-private"
+	auth := &coreauth.Auth{ID: id, Provider: "codex", Status: coreauth.StatusActive, OwnerUserID: &owner, Attributes: map[string]string{"plan_type": "plus"}}
+	if _, errRegister := rt.CoreManager().Register(t.Context(), auth); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(id, "codex", []*registry.ModelInfo{{ID: "account-model"}})
+	t.Cleanup(func() { reg.UnregisterClient(id) })
+	for _, tc := range []struct {
+		name   string
+		policy *coreauth.ModelAccess
+		want   bool
+	}{
+		{"unscoped", nil, false},
+		{"other key", coreauth.NewModelAccess([]string{"another"}, nil, nil), false},
+		{"dedicated", coreauth.NewModelAccess([]string{id}, nil, nil), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, errBuild := buildModelsJSON(dispatch.Env{Runtime: rt}, tc.policy, nil, false)
+			if errBuild != nil {
+				t.Fatal(errBuild)
+			}
+			if got := ojson.Get(payload, `codex-plus.#(id=="account-model")`).Exists(); got != tc.want {
+				t.Fatalf("private model visible = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

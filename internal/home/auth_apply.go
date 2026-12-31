@@ -70,7 +70,7 @@ func (r *Runtime) applyCoreAuthAddOrUpdate(ctx context.Context, auth *coreauth.A
 	r.coreManager.RefreshSchedulerEntry(auth.ID)
 }
 
-// loadClusterAuths loads a cluster auths.
+// loadClusterAuths reconciles all credentials in cluster index order.
 func (r *Runtime) loadClusterAuths(ctx context.Context, adapter ClusterAdapter) error {
 	// Normalize auth state before updating runtime indexes.
 	if r == nil || r.coreManager == nil || adapter == nil {
