@@ -770,7 +770,15 @@ Codex 兼容 `http://localhost:1455/auth/callback` 和 `http://127.0.0.1:1455/au
 
 ### POST `/credentials/:id/reauthorize`
 
-**重新授权**使用 `POST /credentials/:id/reauthorize` 和 `{}`。Home 沿用原供应商，要求账号身份一致。重新授权保留凭证 ID、所有者、启停状态、Key 和代理，清理已失效的认证错误，并保留仍有效的额度和执行冷却。Meta 使用上游返回的邮箱识别账号。Kimi 的两个入口均缺少稳定账号 ID，Home 只能识别同一份授权，无法对独立授权按账号去重。正常刷新不影响绑定。如果需要重新登录 Kimi，请添加新凭证并使用新的专属 Key，原凭证不会被不同的授权覆盖。
+凭证列表和详情中的 `supports_reauthorization` 表示能否在原凭证上重新登录。这个字段与当前是否可调度的 `service_available` 互相独立。
+
+**重新授权**使用 `POST /credentials/:id/reauthorize` 和 `{}`。Home 沿用原供应商，保留凭证 ID、所有者、启停状态、专属 Key 和代理，清理已失效的认证错误，并保留仍有效的额度和执行冷却。沿用首次登录的浏览器回调或设备码轮询流程。
+
+**Kimi 和 Kimi AI** 可以在原域名下重新完成设备授权。`kimi.com` 和 `kimi.ai` 不能互换。请求体传 `{}` 即可沿用原域名。若传入 `domain` 或 `channel`，各字段都必须与原域名匹配。直接打开返回的完整 `url`，确认账号后授权。
+
+两种 Kimi 授权都缺少稳定账号标识，Home 无法确认两次登录属于同一账号。成功后原专属 Key 将使用这次登录的账号。Home 会拒绝已绑定其他凭证的同一份授权。
+
+其他供应商仍须匹配原账号、已有的邮箱和组织信息。Meta 使用上游返回的邮箱识别账号。登录期间授权或代理绑定发生变化时，请回到凭证列表重新发起。失败或取消不会改动原凭证和专属 Key。
 
 ### GET `/credentials` 与 `/credentials/:id`
 
@@ -780,6 +788,7 @@ Codex 兼容 `http://localhost:1455/auth/callback` 和 `http://127.0.0.1:1455/au
 {
   "id":"b35c8a12-8f6c-484b-90b8-4ecfa08500be","name":"owner@example.org",
   "provider":"codex","account_id":"account-1","status":"active","disabled":false,
+  "supports_reauthorization":true,
   "service_available":true,"created_at":"2026-12-28T10:07:00Z","last_refreshed_at":null,
   "api_key_id":24,"key_type":"dedicated","masked_key":"••••abcd",
   "quota":{"status":"healthy","freshness":"fresh","observed_at":"2026-12-28T10:09:00Z",
@@ -798,6 +807,7 @@ Codex 兼容 `http://localhost:1455/auth/callback` 和 `http://127.0.0.1:1455/au
 | --- | --- | --- |
 | `status` | string | 凭证状态，取值为 `unknown`、`active`、`pending`、`refreshing`、`error`、`disabled`。 |
 | `disabled` | boolean | 是否已手动停用。 |
+| `supports_reauthorization` | boolean | 是否可对这条凭证发起重新授权。 |
 | `service_available` | boolean | 绑定代理可用且地址匹配、专属 Key 存在、凭证通过整体调度检查时为 `true`。冷却等因素可使已启用的凭证暂时不可用。具体模型、分组、并发和计费限制仍在请求时检查。 |
 | `quota.status` | string | `healthy` 正常、`low` 偏低、`exhausted` 耗尽、`unknown` 未知、`error` 采集异常、`unsupported` 不支持。 |
 | `quota.freshness` | string | `never` 暂无观测、`fresh` 有效、`stale` 已过期或失效。 |
@@ -827,11 +837,12 @@ Codex 兼容 `http://localhost:1455/auth/callback` 和 `http://127.0.0.1:1455/au
 
 | HTTP | `error` | 处理建议 |
 | --- | --- | --- |
+| 400 | `reauthorization_unsupported` | 凭证不支持重新授权，或缺少供应商要求的身份信息。 |
 | 400 | `unsupported_provider` | 从 `/capabilities` 重新获取可用供应商。 |
 | 400 | `invalid_callback`、`oauth_denied` | 回调无效时核对地址和状态。用户拒绝后如需重试，请重新授权。 |
 | 400 | `disabled_required` | 启停请求必须传布尔字段 `disabled`。 |
 | 404 | `not_found` | 资源不存在、无权访问或会话已过期。刷新凭证列表。 |
-| 409 | `account_conflict` | 账号已绑定或重新授权的身份不匹配。 |
+| 409 | `account_conflict` | 账号已绑定、身份不匹配或登录期间原授权已发生变化。 |
 | 409 | `oauth_session_inactive` | 会话状态已改变。重新查询状态，终止后重新发起授权。 |
 | 429 | `oauth_session_limit` | 每人最多同时进行 4 次授权，含重新授权。等待或取消已有会话。 |
 | 500 | `credential_operation_failed` | 操作失败。重试写入前重新读取当前状态。 |

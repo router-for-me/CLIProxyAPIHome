@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 )
 
@@ -24,6 +25,11 @@ func (f copilotDeviceTransport) RoundTrip(req *http.Request) (*http.Response, er
 }
 
 func TestCopilotOAuthV8CompletesDatabaseSession(t *testing.T) {
+	t.Run("new", func(t *testing.T) { runCopilotLogin(t, "") })
+	t.Run("reauthorize", func(t *testing.T) { runCopilotLogin(t, "existing") })
+}
+
+func runCopilotLogin(t *testing.T, id string) {
 	db, cleanup := openManagementLogTestDB(t)
 	defer cleanup()
 	repo := cluster.NewRepository(db)
@@ -31,6 +37,7 @@ func TestCopilotOAuthV8CompletesDatabaseSession(t *testing.T) {
 	router := gin.New()
 	router.GET("/v8/management/oauth/auth-url", h.StartOAuthV8)
 	router.GET("/v8/management/oauth/status", h.GetAuthStatus)
+	router.POST("/v8/management/credentials/:credential_id/reauthorize", h.ReauthorizeCredentialV8)
 
 	previous := http.DefaultTransport
 	defer func() { http.DefaultTransport = previous }()
@@ -56,14 +63,25 @@ func TestCopilotOAuthV8CompletesDatabaseSession(t *testing.T) {
 	})
 
 	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=copilot", nil))
+	request := httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=copilot", nil)
+	if id != "" {
+		old := &coreauth.Auth{ID: id, Index: id, Provider: "copilot", Metadata: map[string]any{
+			"type": "copilot", "account_id": "123", "access_token": "old", "refresh_token": "old-grant",
+		}}
+		if _, errSave := repo.UpsertAuth(t.Context(), old, "upsert"); errSave != nil {
+			t.Fatal(errSave)
+		}
+		request = httptest.NewRequest(http.MethodPost, "/v8/management/credentials/"+id+"/reauthorize", nil)
+	}
+	router.ServeHTTP(rec, request)
 	var login struct {
 		State    string
 		URL      string
 		UserCode string `json:"user_code"`
+		Target   string `json:"target_auth_id"`
 	}
 	if errDecode := json.Unmarshal(rec.Body.Bytes(), &login); errDecode != nil ||
-		rec.Code != http.StatusOK || login.State == "" || login.URL != "https://github.com/login/device" || login.UserCode == "" {
+		rec.Code != http.StatusOK || login.State == "" || login.URL != "https://github.com/login/device" || login.UserCode == "" || login.Target != id {
 		t.Fatal("device flow did not return a verification URL, code and state")
 	}
 
@@ -88,12 +106,15 @@ waitForCompletion:
 	}
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/status?state="+login.State, nil))
-	var status struct{ Status string }
-	if errDecode := json.Unmarshal(rec.Body.Bytes(), &status); errDecode != nil || rec.Code != http.StatusOK || status.Status != "ok" {
+	var status struct {
+		Status string
+		ID     string `json:"auth_id"`
+	}
+	if errDecode := json.Unmarshal(rec.Body.Bytes(), &status); errDecode != nil || rec.Code != http.StatusOK || status.Status != "ok" || status.ID != id {
 		t.Fatal("OAuth status did not report completion")
 	}
 	auths, err := repo.ListAuths(t.Context())
-	if err != nil || len(auths) != 1 || auths[0].Provider != "copilot" {
+	if err != nil || len(auths) != 1 || auths[0].Provider != "copilot" || (id != "" && auths[0].ID != id) {
 		t.Fatal("missing Copilot record after transactional completion")
 	}
 	_, hasExpiry := auths[0].ExpirationTime()

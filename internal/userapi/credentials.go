@@ -33,6 +33,8 @@ func credentialError(c *gin.Context, err error) {
 		respondError(c, http.StatusConflict, "api_key_exists", nil)
 	case errors.Is(err, cluster.ErrAccountConflict):
 		respondError(c, http.StatusConflict, "account_conflict", nil)
+	case errors.Is(err, cluster.ErrReauthorizationUnsupported):
+		respondError(c, http.StatusBadRequest, "reauthorization_unsupported", nil)
 	case errors.Is(err, cluster.ErrUserOAuthLimit):
 		respondError(c, http.StatusTooManyRequests, "oauth_session_limit", nil)
 	case errors.Is(err, cluster.ErrOAuthSessionNotPending):
@@ -69,7 +71,8 @@ func credentialResponse(item cluster.UserCredential) gin.H {
 		masked = "••••" + key[len(key)-4:]
 	}
 	return gin.H{"id": a.ID, "name": firstNonEmpty(email, username, userName, item.AccountID, a.Provider), "provider": a.Provider, "account_id": item.AccountID,
-		"status": a.Status, "disabled": a.Disabled, "service_available": item.ServiceAvailable, "created_at": a.CreatedAt,
+		"supports_reauthorization": cluster.SupportsOAuthReauthorization(a),
+		"status":                   a.Status, "disabled": a.Disabled, "service_available": item.ServiceAvailable, "created_at": a.CreatedAt,
 		"last_refreshed_at": refreshed, "api_key_id": item.Key.ID, "key_type": cluster.APIKeyDedicated, "masked_key": masked, "quota": quotaResponse(item.Quota)}
 }
 

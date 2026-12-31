@@ -129,6 +129,7 @@ Select an operation to see its request and response. Paths are relative to `/v8/
 | `PATCH` | `/credentials/status` | [Enable or disable a credential](#patch-credentialsstatus) | Management key |
 | `PATCH` | `/credentials/fields` | [Edit credential fields and concurrency limits](#patch-credentialsfields) | Management key |
 | `POST` | `/credentials/refresh` | [Refresh credentials](#post-credentialsrefresh) | Management key |
+| `POST` | `/credentials/:credential_id/reauthorize` | [Reauthorize a public credential](#post-credentialscredential_idreauthorize) | Management key |
 | `DELETE` | `/credentials` | [Delete credentials](#delete-credentials) | Management key |
 | `GET` | `/credentials/:credential_id/proxy` | [Get a credential's proxy binding](#getputdelete-credentialscredential_idproxy) | Management key |
 | `PUT` | `/credentials/:credential_id/proxy` | [Assign or change a proxy](#getputdelete-credentialscredential_idproxy) | Management key |
@@ -1492,6 +1493,8 @@ Download, status changes, field updates, deletion, and refresh apply the same qu
 - Where supported, query `index` is the zero-based position in the current filtered list. Use the same filters as the list request. A private target without `ownership=private` returns `400 private_ownership_required`. Use an ID if the list may have changed.
 - Invalid ownership, repeated query parameters, conflicting values for aliases of the same selector, invalid indexes, and combining an index with another selector return `400`.
 
+`supports_reauthorization` indicates whether the management client can offer [reauthorization](#post-credentialscredential_idreauthorize) for a public OAuth credential, including Kimi and Kimi AI. It is false for private credentials, plugins and static keys in the management API. Home checks proxy availability and provider settings at login time.
+
 **Private credential actions**
 
 | Action | Management API behavior |
@@ -1913,9 +1916,44 @@ Optional model fields are omitted rather than serialized as `null`. `quota` is i
 
 These endpoints add public credentials. Users connecting their own accounts use the [User OAuth flow](../user/api.md#my-credentials-and-oauth).
 
+### POST `/credentials/:credential_id/reauthorize`
+
+Use [refresh](#post-credentialsrefresh) for an expired access token when the provider still accepts the refresh grant. If a fresh sign-in is required, pass the public credential's `id` from `GET /credentials`. No body is required. Home uses the stored provider and proxy. The owner of a private credential uses `POST /user/credentials/:id/reauthorize` with a user token and `{}`.
+
+During a rolling upgrade, enable this action in clients after all Home nodes support it. Older nodes reject callbacks for a targeted session and may treat target parameters on `GET /oauth/auth-url` as a new login. Prefer the dedicated POST route.
+
+```http
+POST /v8/management/credentials/8c7dc270-60cd-44ba-9e30-ace4ca74a563/reauthorize
+Authorization: Bearer <management-key>
+```
+
+```json
+{"status":"ok","provider":"codex","target_auth_id":"8c7dc270-60cd-44ba-9e30-ace4ca74a563","state":"example-state","url":"https://example.org/authorize"}
+```
+
+1. Open the full `url` and sign in to the same account. For Codex, Claude, Antigravity, xAI, Devin and Google AI Ultra, submit the redirect through [the browser callback](#getpost-oauthcallback). Copilot, Meta, Kimi and Kimi AI use device authorization. Enter `user_code` when prompted. Honor `expires_in` when present.
+2. Poll `GET /oauth/status?state=example-state` until `ok` or `error`. A successful save returns `{"status":"ok","auth_id":"8c7dc270-60cd-44ba-9e30-ace4ca74a563"}`. Use `DELETE /oauth/session?state=example-state` to cancel.
+3. Reload the credential to check routing availability. The same ID, ownership, proxy assignment, settings, manual disablement and independent cooldowns survive. A Codex login renews the primary grant and preserves the separate SIWC grant.
+
+**Kimi and Kimi AI** support same-domain sign-in as in standalone CPA. A credential cannot switch between `kimi.com` and `kimi.ai`. The start response includes `"flow":"device"` and the link may already contain the code. Neither provider supplies a stable account ID, so Home cannot confirm that both logins belong to the same account. Check the account on the device authorization page. A successful login replaces the grant on the existing credential. Home rejects a grant already bound to a private credential.
+
+Other providers still require the same account. Home checks available identity details, the current grant and the proxy before committing. A failed, cancelled, expired or superseded session cannot create a credential or overwrite the current grant. Start again after a conflicting change.
+
+| Start error | Meaning |
+| --- | --- |
+| `400 reauthorization_unsupported` | A static key, plugin credential or missing identity information required by the provider. |
+| `400 provider_mismatch` or `400 invalid_credential_selector` | The supplied provider, Kimi domain or target conflicts, or the request attempts to override the proxy. |
+| `404 not_found` | The public credential does not exist. This also covers private IDs. |
+| `409 ambiguous_credential_name` | Several public credentials have the supplied name. Use the ID. |
+| `503 proxy_unavailable` | Repair the proxy assignment before retrying. |
+
 ### GET `/oauth/auth-url`
 
-Creates a provider login URL or device-flow session. Required query `provider` is trimmed and case-insensitive for built-in providers.
+For a new login, supply `provider`. Home trims it and ignores case for built-in providers.
+
+For compatibility with CPA clients, supplying `target_auth_id`, `auth_id`, `auth_index` or a unique public `name` starts [reauthorization](#post-credentialscredential_idreauthorize). The first three parameters use the credential ID. A supplied provider must match. An invalid or ambiguous target fails without starting a new login.
+
+For Kimi reauthorization, the target ID is sufficient. An optional `domain` or `channel` must match the stored domain. For example, `provider=kimi&domain=kimi.ai` selects `kimi-ai`.
 
 | Provider | Flow |
 | --- | --- |
@@ -1983,6 +2021,8 @@ Kimi, Kimi AI, Meta, and Copilot use device flow and are not completed by this c
 ### GET `/oauth/status`
 
 Returns the current OAuth session status.
+
+For a [targeted login](#post-credentialscredential_idreauthorize), pass the returned `state` and check that the successful response includes `auth_id` equal to the original `target_auth_id`.
 
 **Query parameters**
 

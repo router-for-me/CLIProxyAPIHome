@@ -123,7 +123,7 @@ func TestPrivateProxyAndOwnerManagement(t *testing.T) {
 		t.Fatal("private credential filter")
 	}
 	f := files[0].(map[string]any)
-	if f["ownership"] != "private" || f["username"] != name || f["api_key_id"] == nil || f["proxy_url"] != nil {
+	if f["ownership"] != "private" || f["username"] != name || f["api_key_id"] == nil || f["proxy_url"] != nil || f["supports_reauthorization"] != false {
 		t.Fatal("invalid metadata")
 	}
 	if len(call("GET", "credentials?ownership=public", nil, 200)["files"].([]any)) != 0 {
@@ -132,6 +132,10 @@ func TestPrivateProxyAndOwnerManagement(t *testing.T) {
 	public := &coreauth.Auth{ID: "shared", Index: "shared", Provider: "codex", Status: coreauth.StatusActive, Metadata: map[string]any{"type": "codex", "account_id": "public"}}
 	if _, errSave := handler.repo.UpsertAuth(ctx, public, "upsert"); errSave != nil {
 		t.Fatal(errSave)
+	}
+	listed := call("GET", "credentials?ownership=public", nil, 200)["files"].([]any)
+	if len(listed) != 1 || listed[0].(map[string]any)["supports_reauthorization"] != true {
+		t.Fatal("public account missing reauthorization capability")
 	}
 	const sharedRoute = "credentials/shared/proxy"
 	call("GET", "credentials/unknown/proxy", nil, 404)

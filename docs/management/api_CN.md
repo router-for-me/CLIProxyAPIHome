@@ -129,6 +129,7 @@
 | `PATCH` | `/credentials/status` | [启用或停用凭证](#patch-credentialsstatus) | 管理密钥 |
 | `PATCH` | `/credentials/fields` | [修改凭证字段和并发策略](#patch-credentialsfields) | 管理密钥 |
 | `POST` | `/credentials/refresh` | [刷新凭证](#post-credentialsrefresh) | 管理密钥 |
+| `POST` | `/credentials/:credential_id/reauthorize` | [重新授权公共凭证](#post-credentialscredential_idreauthorize) | 管理密钥 |
 | `DELETE` | `/credentials` | [删除凭证](#delete-credentials) | 管理密钥 |
 | `GET` | `/credentials/:credential_id/proxy` | [查询凭证的代理绑定](#getputdelete-credentialscredential_idproxy) | 管理密钥 |
 | `PUT` | `/credentials/:credential_id/proxy` | [绑定或更换代理](#getputdelete-credentialscredential_idproxy) | 管理密钥 |
@@ -1488,6 +1489,8 @@ API Key 写入若显式引用已软删除的凭证范围或模型范围，会原
 - 支持查询参数 `index` 的接口按当前筛选结果从 0 开始计数，请携带与列表相同的筛选条件。按序号命中私有凭证但未指定 `ownership=private` 时返回 `400 private_ownership_required`。列表可能发生变化时请使用 ID。
 - 归属无效、重复传入同一查询参数、同一定位字段的别名取值冲突、序号格式错误或为负数、将序号与其他定位参数混用时返回 `400`。
 
+管理端可根据 `supports_reauthorization` 决定是否展示[重新授权](#post-credentialscredential_idreauthorize)入口。支持重新登录的公共 OAuth 凭证返回 `true`，包括 Kimi 和 Kimi AI。管理端查看私有凭证、插件或静态 Key 时，该字段为 `false`。代理可用性及供应商配置会在发起授权时检查。
+
 **私有凭证操作一览**
 
 | 操作 | 管理端行为 |
@@ -1906,9 +1909,44 @@ Home 在 `codex_refresh_journal` 中保存 Codex 轮换占用和完成回执，�
 
 管理员在此添加公共凭证。用户为自己添加账号时，使用[用户 OAuth 接口](../user/api_CN.md#我的凭证与-oauth)。
 
+### POST `/credentials/:credential_id/reauthorize`
+
+访问令牌过期且刷新授权仍有效时，优先[刷新凭证](#post-credentialsrefresh)。需要重新登录时，使用 `GET /credentials` 返回的公共凭证 `id` 发起授权，无需请求体。Home 沿用原供应商和代理。私有凭证由所有者使用用户令牌调用 `POST /user/credentials/:id/reauthorize`，请求体为 `{}`。
+
+滚动升级时，建议所有 Home 节点升级后再在客户端开放入口。旧节点会拒绝新节点发起的定向授权回调，也可能把带目标参数的 `GET /oauth/auth-url` 当作新建登录。优先使用上述 POST 接口。
+
+```http
+POST /v8/management/credentials/8c7dc270-60cd-44ba-9e30-ace4ca74a563/reauthorize
+Authorization: Bearer <management-key>
+```
+
+```json
+{"status":"ok","provider":"codex","target_auth_id":"8c7dc270-60cd-44ba-9e30-ace4ca74a563","state":"example-state","url":"https://example.org/authorize"}
+```
+
+1. 打开完整的 `url`，登录原账号。Codex、Claude、Antigravity、xAI、Devin 和 Google AI Ultra 走[浏览器回调](#getpost-oauthcallback)。Copilot、Meta、Kimi 和 Kimi AI 使用设备授权，按提示输入 `user_code`。返回 `expires_in` 时请在指定秒数内完成。
+2. 轮询 `GET /oauth/status?state=example-state`，直到返回 `ok` 或 `error`。成功保存后会返回 `{"status":"ok","auth_id":"8c7dc270-60cd-44ba-9e30-ace4ca74a563"}`。如需取消，调用 `DELETE /oauth/session?state=example-state`。
+3. 重新读取凭证确认当前是否可调度。原 ID、归属、代理绑定、配置、手动停用状态及独立冷却都会保留。Codex 重新登录更新主授权，保留独立的 SIWC 授权。
+
+**Kimi 和 Kimi AI** 与 CPA 独立版一样，支持在原域名下重新登录。`kimi.com` 和 `kimi.ai` 不能互换。启动响应包含 `"flow":"device"`，验证码可能已包含在链接中。两者缺少稳定账号标识，Home 无法确认两次登录属于同一账号。请在设备授权页面确认所用账号，成功后新授权将替换原凭证的授权。已绑定私有凭证的授权不能用于公共凭证。
+
+其他供应商仍须匹配原账号。Home 提交前会复核已有的身份信息、当前授权及代理。会话失败、取消、过期或已有更新的授权时，不会新建凭证或覆盖当前授权。发生冲突后请重新发起登录。
+
+| 发起时的错误 | 含义 |
+| --- | --- |
+| `400 reauthorization_unsupported` | 静态 Key、插件凭证，或缺少供应商要求的身份信息。 |
+| `400 provider_mismatch` 或 `400 invalid_credential_selector` | 供应商、Kimi 域名或目标不一致，或请求试图覆盖代理。 |
+| `404 not_found` | 未找到对应公共凭证。指定私有凭证 ID 也返回此错误。 |
+| `409 ambiguous_credential_name` | 有多个同名公共凭证，请改用 ID。 |
+| `503 proxy_unavailable` | 请先修复代理绑定。 |
+
 ### GET `/oauth/auth-url`
 
-创建供应商登录 URL 或设备授权会话。必填查询参数 `provider` 对内置供应商去除首尾空白且忽略大小写。
+新建授权时必填 `provider`。内置供应商名称会去除首尾空白并忽略大小写。
+
+为兼容 CPA 客户端，传入 `target_auth_id`、`auth_id`、`auth_index` 或唯一的公共凭证 `name` 时会[重新授权原凭证](#post-credentialscredential_idreauthorize)。前三个参数都使用凭证 ID。提供 `provider` 时必须与原供应商一致。目标无效或重名会直接报错，不会发起新建授权。
+
+重新授权 Kimi 时，通常只需传目标 ID。可选的 `domain` 或 `channel` 必须与原凭证的域名匹配。例如 `provider=kimi&domain=kimi.ai` 对应 `kimi-ai`。
 
 | 供应商 | 流程 |
 | --- | --- |
@@ -1978,6 +2016,8 @@ Kimi、Kimi AI、Meta 和 Copilot 使用设备授权，无需提交此回调。�
 ### GET `/oauth/status`
 
 返回当前 OAuth 会话状态。
+
+[重新授权](#post-credentialscredential_idreauthorize)时请传入启动会话返回的 `state`，并核对成功响应中的 `auth_id` 与原 `target_auth_id` 一致。
 
 **查询参数**
 

@@ -81,10 +81,23 @@ func (up *privateOAuthUpstream) ServeHTTP(w http.ResponseWriter, req *http.Reque
 		target := "https://" + req.Host + "/login/device"
 		body = gin.H{"device_code": "private-fixture-" + req.Host, "user_code": "ABCD", "verification_uri": target, "expires_in": 120, "interval": 1}
 	case "auth.kimi.com/api/oauth/token", "auth.kimi.ai/api/oauth/token":
-		if req.FormValue("device_code") != "private-fixture-"+req.Host {
+		device := req.Header.Get("X-Msh-Device-Id")
+		refresh := "private-fixture-" + req.Host + "-" + device
+		if device == "" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		if req.FormValue("grant_type") == "refresh_token" {
+			if req.FormValue("refresh_token") != refresh {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			refresh += "-rotated"
+		} else if req.FormValue("device_code") != "private-fixture-"+req.Host {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		grant["access_token"], grant["refresh_token"] = "private-fixture-access-"+device, refresh
 		body = grant
 	case "github.com/login/oauth/access_token":
 		if up.denyCopilot.Load() {
@@ -249,6 +262,7 @@ func TestUserOAuthProvidersViaSOCKS(t *testing.T) {
 		{"copilot", "device", "147"}, {"meta", "device", "meta@example.org"}, {"kimi", "device", ""}, {"kimi-ai", "device", ""},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
+			isKimi := tc.provider == "kimi" || tc.provider == "kimi-ai"
 			start := privateEndpoint(t, router, "POST", "oauth/start", gin.H{"provider": " " + strings.ToUpper(tc.provider) + " "}, bearer, 200)
 			state := start["state"].(string)
 			if start["provider"] != tc.provider || start["flow"] != tc.flow || start["status"] != "pending" {
@@ -291,7 +305,9 @@ func TestUserOAuthProvidersViaSOCKS(t *testing.T) {
 				}
 				privateEndpoint(t, peer, "POST", "oauth/callback", gin.H{"state": state, "code": "wrong-flow"}, bearer, 400)
 				result = poll(t, state)
-				fillSlots(t)
+				if !isKimi {
+					fillSlots(t)
+				}
 			}
 			if result["status"] != "complete" || result["provider"] != tc.provider {
 				t.Fatalf("unexpected login result: %v", result["status"])
@@ -300,6 +316,9 @@ func TestUserOAuthProvidersViaSOCKS(t *testing.T) {
 			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
 			path := "credentials/" + id
 			view := privateEndpoint(t, router, "GET", path, nil, bearer, 200)
+			if view["supports_reauthorization"] != true {
+				t.Fatal("wrong reauthorization capability for provider")
+			}
 			if view["account_id"] != tc.account || view["provider"] != tc.provider || view["service_available"] != true {
 				t.Fatal("incorrect account view")
 			}
@@ -308,6 +327,32 @@ func TestUserOAuthProvidersViaSOCKS(t *testing.T) {
 				t.Fatalf("incorrect credential or proxy: %v", errGet)
 			}
 			key := privateEndpoint(t, router, "GET", path+"/key", nil, bearer, 200)["api_key"].(string)
+			if isKimi {
+				otherDomain := "kimi.ai"
+				if tc.provider == "kimi-ai" {
+					otherDomain = "kimi.com"
+				}
+				privateEndpoint(t, router, "POST", path+"/reauthorize", gin.H{"domain": otherDomain}, bearer, 404)
+				renew := privateEndpoint(t, peer, "POST", path+"/reauthorize", gin.H{}, bearer, 200)
+				if renew["provider"] != tc.provider || renew["flow"] != "device" || renew["url"] != start["url"] {
+					t.Fatal("Kimi reauthorization changed device login domain")
+				}
+				status := poll(t, renew["state"].(string))
+				fillSlots(t)
+				if status["status"] != "complete" || status["credential_id"] != id || privateEndpoint(t, router, "GET", path+"/key", nil, bearer, 200)["api_key"] != key {
+					t.Fatal("Kimi reauthorization did not preserve the credential and key")
+				}
+				current, _, errRenewed := h.repo.GetAuth(ctx, id)
+				if errRenewed != nil || current == nil || current.Metadata["device_id"] == row.Metadata["device_id"] ||
+					current.Metadata["refresh_token"] == row.Metadata["refresh_token"] || current.PoolProxyID != row.PoolProxyID {
+					t.Fatalf("Kimi device login did not update the grant in place: %v", errRenewed)
+				}
+				beforeRefresh, _ := current.Metadata["refresh_token"].(string)
+				refreshed, errRefresh := h.runtime.CoreManager().RefreshAuthCredential(ctx, current)
+				if errRefresh != nil || refreshed == nil || refreshed.Metadata["refresh_token"] != beforeRefresh+"-rotated" {
+					t.Fatalf("Kimi refresh did not use the new device and grant: %v", errRefresh)
+				}
+			}
 			allowed, errAllowed := h.repo.AllowedAuthIDsForAPIKey(ctx, key)
 			if errAllowed != nil || !slices.Equal(allowed, []string{id}) || !strings.HasPrefix(key, "sk_private_") {
 				t.Fatalf("credential scope: %v", errAllowed)

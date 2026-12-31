@@ -15,6 +15,7 @@ import (
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/auth"
+	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -48,6 +49,8 @@ func (h *Handler) failOAuth(ctx context.Context, owner uint, state string) {
 func (h *Handler) startOAuth(c *gin.Context) {
 	var body struct {
 		Provider string `json:"provider"`
+		Domain   string `json:"domain"`
+		Channel  string `json:"channel"`
 	}
 	if !decodeJSONBody(c, &body) {
 		return
@@ -70,7 +73,7 @@ func (h *Handler) startOAuth(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
-	session, raw, errSession := h.repo.BeginUserOAuth(ctx, owner, provider, state, target)
+	session, raw, errSession := h.repo.BeginUserOAuth(ctx, owner, provider, state, target, body.Domain, body.Channel)
 	if errSession != nil {
 		credentialError(c, errSession)
 		return
@@ -373,6 +376,15 @@ func (h *Handler) saveCredential(ctx context.Context, owner uint, session *clust
 	if errMeta != nil {
 		return "", errMeta
 	}
+	if session.AuthID != "" {
+		// The repository validates the complete grant against the locked row
+		// before projecting it with the original UUID and operator settings.
+		candidate := &coreauth.Auth{ID: session.AuthID, Provider: record.Provider, Metadata: metadata, Attributes: record.Attributes}
+		if errRenew := h.repo.CompleteUserOAuth(ctx, owner, session.State, candidate, ""); errRenew != nil {
+			return "", errRenew
+		}
+		return session.AuthID, nil
+	}
 	provider, ok := grants.LookupOAuthProvider(record.Provider)
 	access, _ := metadata["access_token"].(string)
 	if record.Provider == "devin" {
@@ -383,9 +395,6 @@ func (h *Handler) saveCredential(ctx context.Context, owner uint, session *clust
 		return "", errors.New("incomplete OAuth grant")
 	}
 	delete(metadata, "uuid")
-	if session.AuthID != "" {
-		metadata["uuid"] = session.AuthID
-	}
 	payload, errJSON := json.Marshal(metadata)
 	if errJSON != nil {
 		return "", errJSON
@@ -401,13 +410,9 @@ func (h *Handler) saveCredential(ctx context.Context, owner uint, session *clust
 	if len(auths) != 1 || auths[0] == nil || auths[0].ID != id || auths[0].Provider != session.Provider {
 		return "", cluster.ErrAccountConflict
 	}
-	var key string
-	if session.AuthID == "" {
-		var errKey error
-		key, errKey = generateAPIKey(cluster.APIKeyDedicated)
-		if errKey != nil {
-			return "", errKey
-		}
+	key, errKey := generateAPIKey(cluster.APIKeyDedicated)
+	if errKey != nil {
+		return "", errKey
 	}
 	if errCommit := h.repo.CompleteUserOAuth(ctx, owner, session.State, auths[0], key); errCommit != nil {
 		return "", errCommit

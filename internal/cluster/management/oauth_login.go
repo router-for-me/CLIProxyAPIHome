@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	cpasdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cpaAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -39,7 +40,7 @@ type oauthCallbackRequest struct {
 
 // requestBrowserLogin only persists the private session in the cluster database.
 // Force consent for explicit logins so renewal does not depend on a local file.
-func (h *Handler) requestBrowserLogin(c *gin.Context, provider string) {
+func (h *Handler) requestBrowserLogin(c *gin.Context, provider string, target *cluster.OAuthReauthorization) {
 	state, errState := generateOAuthState(provider)
 	if errState != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
@@ -47,7 +48,7 @@ func (h *Handler) requestBrowserLogin(c *gin.Context, provider string) {
 	}
 	ctx, cancel := context.WithTimeout(requestContextOrBackground(c), 30*time.Second)
 	defer cancel()
-	login, errLogin := cpasdkauth.BeginBrowserLogin(ctx, h.oauthConfig().ProviderGrantConfig(), provider, state, true)
+	login, errLogin := cpasdkauth.BeginBrowserLogin(ctx, h.oauthGrantConfig(target), provider, state, true)
 	if errLogin != nil {
 		if errors.Is(errLogin, cpasdkauth.ErrLoginNotConfigured) {
 			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": errLogin.Error()})
@@ -56,11 +57,14 @@ func (h *Handler) requestBrowserLogin(c *gin.Context, provider string) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization URL"})
 		return
 	}
-	if errRegister := h.registerOAuthSessionWithLifetime(c, login.SessionProvider, state, login.SessionData, login.Lifetime); errRegister != nil {
-		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errRegister)
+	if errRegister := h.registerOAuthSessionWithLifetime(c, login.SessionProvider, state, login.SessionData, login.Lifetime, target); errRegister != nil {
+		respondError(c, http.StatusInternalServerError, "oauth_session_failed", nil)
 		return
 	}
 	response := gin.H{"status": "ok", "url": login.URL, "state": state}
+	if target != nil {
+		response["target_auth_id"], response["provider"] = target.AuthID, target.Provider
+	}
 	if login.Lifetime > 0 {
 		response["expires_in"] = int(login.Lifetime.Seconds())
 	}
@@ -73,16 +77,17 @@ func (h *Handler) RequestKimiToken(c *gin.Context) {
 	if strings.EqualFold(strings.TrimSpace(c.Query("provider")), "kimi-ai") {
 		provider = "kimi-ai"
 	}
-	h.requestDeviceLogin(c, provider)
+	h.requestDeviceLogin(c, provider, nil)
 }
 
-func (h *Handler) requestDeviceLogin(c *gin.Context, provider string) {
+func (h *Handler) requestDeviceLogin(c *gin.Context, provider string, target *cluster.OAuthReauthorization) {
 	ctx, cancel := context.WithTimeout(requestContextOrBackground(c), 30*time.Second)
 	defer cancel()
 	prefix := "kmi"
+	cfg := h.oauthGrantConfig(target)
 	var client *http.Client
 	if provider == "copilot" {
-		prefix, client = "cpl", h.oauthHTTPClient()
+		prefix, client = "cpl", oauthHTTPClientForProxy(cfg.ProxyURL)
 	} else if provider == "meta" {
 		prefix = "mta"
 	}
@@ -91,7 +96,7 @@ func (h *Handler) requestDeviceLogin(c *gin.Context, provider string) {
 		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errState)
 		return
 	}
-	login, errStart := auth.BeginDeviceLogin(ctx, h.oauthConfig().ProviderGrantConfig(), provider, client)
+	login, errStart := auth.BeginDeviceLogin(ctx, cfg, provider, client)
 	if errStart != nil {
 		status := http.StatusInternalServerError
 		if provider == "copilot" {
@@ -104,8 +109,12 @@ func (h *Handler) requestDeviceLogin(c *gin.Context, provider string) {
 	if provider != "copilot" {
 		data = map[string]any{"device_code": login.DeviceCode, "user_code": login.UserCode}
 	}
-	if errRegister := h.registerOAuthSession(c, provider, state, data); errRegister != nil {
-		respondError(c, http.StatusInternalServerError, "oauth_session_failed", errRegister)
+	var lifetime time.Duration
+	if target != nil && login.ExpiresIn > 0 {
+		lifetime = time.Duration(login.ExpiresIn) * time.Second
+	}
+	if errRegister := h.registerOAuthSessionWithLifetime(c, provider, state, data, lifetime, target); errRegister != nil {
+		respondError(c, http.StatusInternalServerError, "oauth_session_failed", nil)
 		return
 	}
 	go func() {
@@ -122,12 +131,25 @@ func (h *Handler) requestDeviceLogin(c *gin.Context, provider string) {
 		}
 		storeCtx, cancelStore := context.WithTimeout(sessionCtx, 30*time.Second)
 		defer cancelStore()
-		if errStore := h.storeGrantLogin(storeCtx, record, nil); errStore != nil {
-			h.recordOAuthSessionError(provider, state, "Failed to save authentication tokens")
+		if errStore := h.storeGrantLogin(storeCtx, record, nil, target); errStore != nil {
+			message := "Failed to save authentication tokens"
+			if target != nil {
+				message = authStatusMessage(provider, errStore)
+			}
+			h.recordOAuthSessionError(provider, state, message)
 		}
 	}()
 	payload := gin.H{"status": "ok", "url": login.URL, "state": state}
-	if login.UserCode != "" && (provider == "meta" || provider == "copilot") {
+	if target != nil {
+		payload["target_auth_id"], payload["provider"] = target.AuthID, target.Provider
+		if provider == "kimi" || provider == "kimi-ai" {
+			payload["flow"] = "device"
+		}
+		if lifetime > 0 {
+			payload["expires_in"] = int(min(lifetime, cluster.OAuthSessionTTL).Seconds())
+		}
+	}
+	if login.UserCode != "" && (target != nil || provider == "meta" || provider == "copilot") {
 		payload["user_code"] = login.UserCode
 	}
 	c.JSON(http.StatusOK, payload)
@@ -158,7 +180,11 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 		return
 	}
 	if strings.EqualFold(session.Status, "complete") {
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+		result := gin.H{"status": "ok"}
+		if session.AuthID != "" {
+			result["auth_id"] = session.AuthID
+		}
+		c.JSON(http.StatusOK, result)
 		return
 	}
 	if strings.EqualFold(session.Status, "error") {
@@ -245,7 +271,7 @@ func (h *Handler) handleOAuthCallback(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "error": "unknown or expired state"})
 		return
 	}
-	if strings.TrimSpace(session.Status) != "" {
+	if !session.PendingManagementOAuth() {
 		c.JSON(http.StatusConflict, gin.H{"status": "error", "error": "oauth flow is not pending"})
 		return
 	}
@@ -334,7 +360,7 @@ func (h *Handler) processOAuthCallback(provider, state, code string) {
 		log.Errorf("cluster oauth: load session failed: %v", errSession)
 		return
 	}
-	if session == nil || session.Status != "" || ctx.Err() != nil {
+	if !session.PendingManagementOAuth() || ctx.Err() != nil {
 		return
 	}
 	data, errData := cluster.OAuthSessionData(session)
@@ -344,7 +370,7 @@ func (h *Handler) processOAuthCallback(provider, state, code string) {
 		return
 	}
 
-	errProcess := h.exchangeBrowserCallback(ctx, provider, state, code, data)
+	errProcess := h.exchangeBrowserCallback(ctx, session, code, data)
 	if errProcess != nil {
 		_ = h.repo.SetOAuthSessionError(ctx, state, authStatusMessage(provider, errProcess))
 		log.WithField("provider", provider).Error("cluster oauth: callback failed")
@@ -353,10 +379,10 @@ func (h *Handler) processOAuthCallback(provider, state, code string) {
 }
 
 func (h *Handler) registerOAuthSession(c *gin.Context, provider, state string, data map[string]any) error {
-	return h.registerOAuthSessionWithLifetime(c, provider, state, data, 0)
+	return h.registerOAuthSessionWithLifetime(c, provider, state, data, 0, nil)
 }
 
-func (h *Handler) registerOAuthSessionWithLifetime(c *gin.Context, provider, state string, data map[string]any, lifetime time.Duration) error {
+func (h *Handler) registerOAuthSessionWithLifetime(c *gin.Context, provider, state string, data map[string]any, lifetime time.Duration, target *cluster.OAuthReauthorization) error {
 	ctx, cancel := h.requestContext(c)
 	defer cancel()
 	record, errRecord := cluster.NewOAuthSessionRecord(provider, state, data, time.Now().UTC())
@@ -366,12 +392,25 @@ func (h *Handler) registerOAuthSessionWithLifetime(c *gin.Context, provider, sta
 	if lifetime > 0 && lifetime < cluster.OAuthSessionTTL {
 		record.ExpiresAt = record.CreatedAt.Add(lifetime)
 	}
+	if target != nil {
+		if errBind := target.Bind(record); errBind != nil {
+			return errBind
+		}
+	}
 	return h.repo.UpsertOAuthSession(ctx, record)
 }
 
-func (h *Handler) exchangeBrowserCallback(ctx context.Context, provider, state, code string, data map[string]any) error {
-	record, err := cpasdkauth.CompleteBrowserLogin(ctx, h.oauthConfig().ProviderGrantConfig(), provider, state, code, data, nil)
-	return h.storeGrantLogin(ctx, record, err)
+func (h *Handler) exchangeBrowserCallback(ctx context.Context, session *cluster.OAuthSessionRecord, code string, data map[string]any) error {
+	var target *cluster.OAuthReauthorization
+	if session.AuthID != "" {
+		var errTarget error
+		target, errTarget = h.repo.PublicOAuthTarget(ctx, session.AuthID)
+		if errTarget != nil || !target.Matches(session) {
+			return cluster.ErrAccountConflict
+		}
+	}
+	record, err := cpasdkauth.CompleteBrowserLogin(ctx, h.oauthGrantConfig(target), session.Provider, session.State, code, data, nil)
+	return h.storeGrantLogin(ctx, record, err, target)
 }
 
 // storeOAuthMetadataWithContext stores an o auth metadata with context.
@@ -444,6 +483,9 @@ func authStatusMessage(provider string, err error) string {
 	if err == nil {
 		return ""
 	}
+	if errors.Is(err, cluster.ErrAccountConflict) || errors.Is(err, cluster.ErrProxyUnavailable) {
+		return "Reauthorization failed. Check the original account and start a new session."
+	}
 	switch provider {
 	case "anthropic", "codex", "xai", "devin":
 		return "Failed to exchange authorization code for tokens"
@@ -464,14 +506,20 @@ func (h *Handler) oauthConfig() *config.Config {
 	return &config.Config{}
 }
 
-// oauthHTTPClient handles an oauth http client.
-func (h *Handler) oauthHTTPClient() *http.Client {
-	cfg := h.oauthConfig()
-	sdkCfg := cfg.SDKConfig
-	if strings.TrimSpace(sdkCfg.ProxyURL) == "" {
-		sdkCfg.ProxyURL = strings.TrimSpace(cfg.ProxyURL)
+func (h *Handler) oauthGrantConfig(target *cluster.OAuthReauthorization) *sdkconfig.Config {
+	cfg := h.oauthConfig().ProviderGrantConfig()
+	if target != nil {
+		cfg.ProxyURL = target.ProxyURL
 	}
-	return util.SetProxy(&sdkCfg, &http.Client{Timeout: 60 * time.Second})
+	return cfg
+}
+
+func (h *Handler) oauthHTTPClient() *http.Client {
+	return oauthHTTPClientForProxy(h.oauthConfig().ProxyURL)
+}
+
+func oauthHTTPClientForProxy(proxyURL string) *http.Client {
+	return util.SetProxy(&config.SDKConfig{ProxyURL: proxyURL}, &http.Client{Timeout: 60 * time.Second})
 }
 
 // requestContextOrBackground handles a request context or background.
@@ -524,7 +572,7 @@ type oauthSessionStateKey struct{}
 func (h *Handler) oauthSessionContext(parent context.Context, state string, timeout time.Duration) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.WithValue(parent, oauthSessionStateKey{}, state), timeout)
 	session, errSession := h.repo.GetOAuthSession(ctx, state)
-	if errSession != nil || session == nil || session.Status != "" {
+	if errSession != nil || !session.PendingManagementOAuth() {
 		cancel()
 		return ctx, cancel
 	}
@@ -552,9 +600,23 @@ func (h *Handler) oauthSessionContext(parent context.Context, state string, time
 	return ctx, func() { cancel(); <-done }
 }
 
-func (h *Handler) storeGrantLogin(ctx context.Context, record *cpaAuth.Auth, err error) error {
+func (h *Handler) storeGrantLogin(ctx context.Context, record *cpaAuth.Auth, err error, target *cluster.OAuthReauthorization) error {
 	if err != nil {
 		return err
+	}
+	if target != nil {
+		state, _ := ctx.Value(oauthSessionStateKey{}).(string)
+		if errSave := h.repo.CompletePublicOAuthReauthorization(ctx, state, record); errSave != nil {
+			return errSave
+		}
+		if errReload := h.refreshAuths(ctx); errReload != nil {
+			// The event and grant have committed. Other nodes can still reload.
+			log.Warn("cluster oauth: local reload deferred after reauthorization")
+		}
+		return nil
+	}
+	if record == nil {
+		return cpasdkauth.ErrOAuthIncompleteGrant
 	}
 	fields, err := cpasdkauth.LoginCredentialMetadata(record)
 	if err != nil {

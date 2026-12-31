@@ -3,14 +3,15 @@ package cluster
 import (
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 const maxActiveUserLogins = 4
@@ -24,7 +25,7 @@ var (
 var activeUserLogins = []string{"starting", "pending", "exchanging"}
 
 // BeginUserOAuth persists a reservation before the SDK performs any upstream work.
-func (r *Repository) BeginUserOAuth(ctx context.Context, userID uint, provider, state, authID string) (*OAuthSessionRecord, string, error) {
+func (r *Repository) BeginUserOAuth(ctx context.Context, userID uint, provider, state, authID string, domainHints ...string) (*OAuthSessionRecord, string, error) {
 	var session *OAuthSessionRecord
 	var raw string
 	errTx := r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
@@ -34,10 +35,10 @@ func (r *Repository) BeginUserOAuth(ctx context.Context, userID uint, provider, 
 		}
 		var target AuthRecord
 		if authID != "" {
-			if errTarget := tx.Select("provider", "proxy_id").Where("uuid = ? AND user_id = ?", authID, userID).Take(&target).Error; errTarget != nil {
+			if errTarget := tx.Where("uuid = ? AND user_id = ?", authID, userID).Take(&target).Error; errTarget != nil {
 				return errTarget
 			}
-			if provider != "" && provider != target.Provider {
+			if !MatchesReauthorizationProvider(target.Provider, provider, domainHints...) {
 				return gorm.ErrRecordNotFound
 			}
 			provider = target.Provider
@@ -61,7 +62,21 @@ func (r *Repository) BeginUserOAuth(ctx context.Context, userID uint, provider, 
 		var p *ProxyPoolRecord
 		var errPick error
 		if authID != "" {
+			current, errDecode := RecordToAuth(&target)
+			if errDecode != nil {
+				return errDecode
+			}
+			binding, errBinding := prepareReauthorization(tx, current)
+			if errBinding != nil {
+				return errBinding
+			}
+			if errBind := binding.Bind(session); errBind != nil {
+				return errBind
+			}
 			p, errPick = availableProxy(tx, target.ProxyID)
+			if errPick == nil && p.ProxyURL != current.ProxyURL {
+				return ErrProxyUnavailable
+			}
 		} else {
 			var hint UserProxyBinding
 			if errHint := tx.Where("user_id = ?", userID).Limit(1).Find(&hint).Error; errHint != nil {
@@ -88,15 +103,43 @@ func (r *Repository) BeginUserOAuth(ctx context.Context, userID uint, provider, 
 	return session, raw, nil
 }
 
+// Keep only the server binding after claim, removing the exchange material.
+func userOAuthData(s *OAuthSessionRecord, data map[string]any) (JSONB, error) {
+	if s.AuthID != "" {
+		stored, errData := OAuthSessionData(s)
+		if errData != nil {
+			return nil, errData
+		}
+		if stored[oauthBindingKey] == nil {
+			return nil, ErrAccountConflict
+		}
+		next := make(map[string]any, len(data)+1)
+		maps.Copy(next, data)
+		next[oauthBindingKey] = stored[oauthBindingKey]
+		data = next
+	}
+	if data == nil {
+		return nil, nil
+	}
+	return json.Marshal(data)
+}
+
 // PrepareUserOAuth can shorten a session to match the upstream grant lifetime.
 func (r *Repository) PrepareUserOAuth(ctx context.Context, userID uint, state string, data map[string]any, deadline ...time.Time) error {
-	raw, errMarshal := json.Marshal(data)
-	if errMarshal != nil {
-		return errMarshal
-	}
 	return r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
 		query := tx.Model(&OAuthSessionRecord{}).Where("user_id = ? AND state = ? AND status = ? AND expires_at > ?", userID, state, "starting", now)
-		fields := map[string]any{"status": "pending", "data": JSONB(raw)}
+		var session OAuthSessionRecord
+		if errGet := query.Session(&gorm.Session{}).Select("auth_id", "data").Take(&session).Error; errGet != nil {
+			if errors.Is(errGet, gorm.ErrRecordNotFound) {
+				return ErrOAuthSessionNotPending
+			}
+			return errGet
+		}
+		raw, errMarshal := userOAuthData(&session, data)
+		if errMarshal != nil {
+			return errMarshal
+		}
+		fields := map[string]any{"status": "pending", "data": raw}
 		if len(deadline) > 0 {
 			if !deadline[0].After(now) {
 				return ErrOAuthSessionNotPending
@@ -177,7 +220,11 @@ func (r *Repository) ClaimUserOAuth(ctx context.Context, userID uint, state stri
 			}
 		}
 		session, raw = s, p.ProxyURL
-		result := tx.Model(&OAuthSessionRecord{}).Where("state = ? AND status = ?", state, "pending").Updates(map[string]any{"status": "exchanging", "data": nil})
+		remaining, errData := userOAuthData(s, nil)
+		if errData != nil {
+			return errData
+		}
+		result := tx.Model(&OAuthSessionRecord{}).Where("state = ? AND status = ?", state, "pending").Updates(map[string]any{"status": "exchanging", "data": remaining})
 		if result.Error != nil {
 			return result.Error
 		}
@@ -234,22 +281,9 @@ func (r *Repository) PurgeUserOAuth(ctx context.Context, _ time.Time, limit int)
 	return count, errTx
 }
 
-// Only SDK-produced identity fields participate in Home's ownership check.
-// Kimi supplies a rotating grant but no account ID. Its device ID is local to
-// one login and cannot establish that another login belongs to the same user.
-var privateAccountFields = map[string][]string{
-	"codex":        {"account_id", "accountId", "chatgpt_account_id", "chatgptAccountId"},
-	"claude":       {"account_uuid"},
-	"antigravity":  {"antigravity_account_binding"},
-	"xai":          {"sub"},
-	"devin":        {"user_id"},
-	"google-ultra": {"account_id"},
-	"copilot":      {"account_id"},
-	"meta":         {"email"},
-}
-
+// Retain the display spelling for existing user responses.
 func privateAccountID(auth *coreauth.Auth) string {
-	for _, field := range privateAccountFields[auth.Provider] {
+	for _, field := range grants.OAuthAccountIDFields(auth.Provider) {
 		if id, ok := auth.Metadata[field].(string); ok && strings.TrimSpace(id) != "" {
 			return strings.TrimSpace(id)
 		}
@@ -257,20 +291,21 @@ func privateAccountID(auth *coreauth.Auth) string {
 	return ""
 }
 
+func kimiGrantFingerprint(auth *coreauth.Auth) string {
+	token, _ := auth.Metadata["refresh_token"].(string)
+	return sdk.OAuthGrantFingerprint("", token, "", auth.Provider)
+}
+
 func privateIdentity(auth *coreauth.Auth) string {
 	if auth.Provider == "kimi" || auth.Provider == "kimi-ai" {
 		if auth.OwnerUserID != nil && auth.PrivateGrantIdentity != "" {
 			return auth.PrivateGrantIdentity
 		}
-		token, _ := auth.Metadata["refresh_token"].(string)
-		return sdk.OAuthGrantFingerprint("", token, "", auth.Provider)
+		return kimiGrantFingerprint(auth)
 	}
-	id := privateAccountID(auth)
+	id := grants.ResolveOAuthIdentity(auth.OAuthCredential(), grants.OAuthRequireSameAccount).AccountID
 	if id == "" {
 		return ""
-	}
-	if auth.Provider == "codex" || auth.Provider == "meta" {
-		id = strings.ToLower(id)
 	}
 	return hashValue(auth.Provider + "\x00" + id)
 }
@@ -298,7 +333,7 @@ func checkCredentialConflict(tx *gorm.DB, a *coreauth.Auth, identity string) err
 	default:
 		// Public rows carry only the SDK's original metadata.
 		var fields []string
-		for _, name := range privateAccountFields[a.Provider] {
+		for _, name := range grants.OAuthAccountIDFields(a.Provider) {
 			fields = append(fields, field(name))
 		}
 		expr := "COALESCE(" + strings.Join(fields, ", ") + ", '')"
@@ -316,43 +351,6 @@ func checkCredentialConflict(tx *gorm.DB, a *coreauth.Auth, identity string) err
 		return ErrAccountConflict
 	}
 	return nil
-}
-
-func checkAccountIdentity(tx *gorm.DB, auth *coreauth.Auth, reauthorizing bool, now time.Time) error {
-	identity := privateIdentity(auth)
-	if identity == "" {
-		return ErrAccountConflict
-	}
-	if reauthorizing {
-		var prior AuthRecord
-		if errLoad := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("uuid = ? AND user_id = ? AND provider = ?", auth.ID, *auth.OwnerUserID, auth.Provider).Take(&prior).Error; errLoad != nil {
-			return errLoad
-		}
-		if prior.PrivateIdentity == nil || *prior.PrivateIdentity != identity {
-			return ErrAccountConflict
-		}
-		previous, errDecode := RecordToAuth(&prior)
-		if errDecode != nil {
-			return errDecode
-		}
-		oldEmail, _ := previous.Metadata["email"].(string)
-		newEmail, _ := auth.Metadata["email"].(string)
-		if oldEmail != "" && !strings.EqualFold(oldEmail, newEmail) {
-			return ErrAccountConflict
-		}
-		// Use the same renewal rules as a token refresh. Authentication errors
-		// can clear, but independent quota and execution cooldowns must survive.
-		if prior.Disabled {
-			auth.SetCredentialDisabled(true)
-		}
-		merged, replaced := coreauth.MergeRefreshOutcome(previous, previous, auth, nil, now)
-		if replaced {
-			return ErrAccountConflict
-		}
-		*auth = *merged
-		return nil
-	}
-	return checkCredentialConflict(tx, auth, identity)
 }
 
 func (r *Repository) CompleteUserOAuth(ctx context.Context, userID uint, state string, auth *coreauth.Auth, key string) error {
@@ -373,19 +371,27 @@ func (r *Repository) CompleteUserOAuth(ctx context.Context, userID uint, state s
 		if errLock := lockAPIKeyMutationTransaction(tx); errLock != nil {
 			return errLock
 		}
-		auth.OwnerUserID = &userID
-		setCredentialProxy(auth, p.ProxyURL)
-		if errCheck := checkAccountIdentity(tx, auth, s.AuthID != "", now); errCheck != nil {
-			return errCheck
-		}
-		auth.PoolProxyID = p.ID
-		if errHint := tx.Where("user_id = ? AND status = ?", userID, ProxyBound).Delete(&UserProxyBinding{}).Error; errHint != nil {
-			return errHint
-		}
-		if _, errSave := NewRepository(tx).UpsertAuth(ctx, auth, "upsert"); errSave != nil {
-			return errSave
-		}
-		if s.AuthID == "" {
+		if s.AuthID != "" {
+			if errRenew := persistReauthorization(ctx, tx, s, auth.OAuthCredential(), now); errRenew != nil {
+				return errRenew
+			}
+		} else {
+			auth.OwnerUserID = &userID
+			setCredentialProxy(auth, p.ProxyURL)
+			identity := privateIdentity(auth)
+			if identity == "" {
+				return ErrAccountConflict
+			}
+			if errCheck := checkCredentialConflict(tx, auth, identity); errCheck != nil {
+				return errCheck
+			}
+			auth.PoolProxyID = p.ID
+			if errHint := tx.Where("user_id = ? AND status = ?", userID, ProxyBound).Delete(&UserProxyBinding{}).Error; errHint != nil {
+				return errHint
+			}
+			if _, errSave := NewRepository(tx).UpsertAuth(ctx, auth, "upsert"); errSave != nil {
+				return errSave
+			}
 			entry := APIKeyRecord{AuthID: &auth.ID, UserID: &userID, APIKey: key, Channels: emptyAPIKeyChannelsJSON(), ModelGroups: emptyAPIKeyModelGroupsJSON()}
 			if errKey := insertAPIKey(tx, &entry); errKey != nil {
 				return errKey

@@ -531,6 +531,12 @@ func TestPrivateProviderOwnership(t *testing.T) {
 				id := tc.provider + "-private"
 				credential := func(uuid, identity string) *coreauth.Auth {
 					metadata := map[string]any{"type": tc.provider, "auth_kind": "oauth", "access_token": "test-access", "refresh_token": "test-refresh"}
+					switch tc.provider {
+					case "devin":
+						metadata["session_token"] = "fixture-session"
+					case "meta":
+						metadata["dca_token"] = "dca:fixture"
+					}
 					metadata[tc.field] = identity
 					return &coreauth.Auth{ID: uuid, Index: uuid, Provider: tc.provider, Status: coreauth.StatusActive, Metadata: metadata}
 				}
@@ -577,10 +583,25 @@ func TestPrivateProviderOwnership(t *testing.T) {
 				if _, _, errMismatch := r.BeginUserOAuth(ctx, owner, "wrong", "bad-"+id, id); !errors.Is(errMismatch, gorm.ErrRecordNotFound) {
 					t.Fatalf("provider override: %v", errMismatch)
 				}
-				if errSwap := complete(owner, "swap", id, credential(id, "different-id")); !errors.Is(errSwap, ErrAccountConflict) {
+				renewed := credential(id, "same-id")
+				if tc.field == "refresh_token" {
+					public := startPublicRenewal(t, r, tc.provider+"-public", tc.provider+"-claim-private")
+					if errSwap := r.CompletePublicOAuthReauthorization(ctx, public.State, credential("incoming", "same-id").OAuthCredential()); !errors.Is(errSwap, ErrAccountConflict) {
+						t.Fatalf("public renewal reused a private grant: %v", errSwap)
+					}
+					if errSwap := complete(owner, "swap", id, credential(id, "public-id")); !errors.Is(errSwap, ErrAccountConflict) {
+						t.Fatalf("renewal reused a public grant: %v", errSwap)
+					}
+					wrongDomain := credential(id, "wrong-grant")
+					wrongDomain.Metadata["domain"] = map[string]string{"kimi": "kimi.ai", "kimi-ai": "kimi.com"}[tc.provider]
+					if errDomain := complete(owner, "wrong-domain", id, wrongDomain); !errors.Is(errDomain, ErrAccountConflict) {
+						t.Fatalf("private renewal switched domains: %v", errDomain)
+					}
+					renewed.Metadata["refresh_token"] = "new-grant"
+					renewed.Metadata["device_id"] = "new-device"
+				} else if errSwap := complete(owner, "swap", id, credential(id, "different-id")); !errors.Is(errSwap, ErrAccountConflict) {
 					t.Fatalf("account swap: %v", errSwap)
 				}
-				renewed := credential(id, "same-id")
 				renewed.Metadata["access_token"] = "replacement"
 				if errRenew := complete(owner, "renew", id, renewed); errRenew != nil {
 					t.Fatal(errRenew)
@@ -591,8 +612,12 @@ func TestPrivateProviderOwnership(t *testing.T) {
 					t.Fatalf("reauthorization did not preserve binding: %v", errRows)
 				}
 				if tc.field == "refresh_token" {
-					if rows[0].AccountID != "" {
-						t.Fatal("private grant exposed as an account ID")
+					if rows[0].AccountID != "" || rows[0].Auth.Metadata["refresh_token"] != "new-grant" ||
+						rows[0].Auth.Metadata["device_id"] != "new-device" || rows[0].Auth.PrivateGrantIdentity != privateIdentity(renewed) {
+						t.Fatal("private device grant was not replaced or was exposed as an account ID")
+					}
+					if errReuse := complete(other, "reuse", "", credential(id+"-other", "new-grant")); !errors.Is(errReuse, ErrAccountConflict) {
+						t.Fatalf("new grant was reused by another owner: %v", errReuse)
 					}
 					if _, _, _, errRotate := r.MutateAuth(ctx, id, "update", func(a *coreauth.Auth) bool {
 						a.Metadata["refresh_token"] = "rotated"
@@ -602,6 +627,9 @@ func TestPrivateProviderOwnership(t *testing.T) {
 					}
 					if _, errImport := r.UpsertAuth(ctx, credential(id+"-rotated", "rotated"), "upsert"); !errors.Is(errImport, ErrAccountConflict) {
 						t.Fatalf("public import of rotated grant: %v", errImport)
+					}
+					if _, errImport := r.UpsertAuth(ctx, credential(id+"-renewed", "new-grant"), "upsert"); !errors.Is(errImport, ErrAccountConflict) {
+						t.Fatalf("renewed grant lost its binding after refresh: %v", errImport)
 					}
 				}
 				assertPrivateScope(t, ctx, r, rows[0].Key.APIKey, id)

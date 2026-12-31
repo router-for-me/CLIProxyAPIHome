@@ -141,6 +141,7 @@ func (h *Handler) authFileEntries(ctx context.Context, auths []*coreauth.Auth, q
 		if includeOwnership {
 			proxy := proxies[auth.ID]
 			entry["ownership"] = proxy.Ownership
+			entry["supports_reauthorization"] = auth.OwnerUserID == nil && cluster.SupportsOAuthReauthorization(auth)
 			entry["effective_proxy_id"] = proxy.EffectiveProxyID
 			if proxy.EffectiveProxyID != "" || auth.OwnerUserID != nil {
 				entry["proxy_name"] = proxy.ProxyName

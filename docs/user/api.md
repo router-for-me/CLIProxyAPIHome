@@ -768,11 +768,15 @@ Check `status` when polling. For a new login, `credential_id` is an empty string
 
 ### POST `/credentials/:id/reauthorize`
 
-**Renewal** uses `POST /credentials/:id/reauthorize` with `{}`. Home selects the original provider and requires a matching identity. Renewal preserves the credential ID, owner, enabled state, key and exit. It clears obsolete authentication errors while preserving independent quota and execution cooldowns.
+Use `supports_reauthorization` from the credential list or detail response to decide whether to offer a new sign-in on the existing credential. This field is independent of `service_available`.
 
-Meta identifies the account by the email returned by the provider. Neither Kimi flow supplies a stable account ID. Home can detect reuse of the same grant but cannot match independent grants to an account. Normal token refresh preserves the binding. To sign in to Kimi again, add a new credential and use its new dedicated key.
+**Renewal** uses `POST /credentials/:id/reauthorize` with `{}`. Home selects the original provider and preserves the credential ID, owner, enabled state, dedicated key and exit. It clears obsolete authentication errors while preserving independent quota and execution cooldowns. Follow the same browser callback or device polling steps as for the initial login.
 
-A different grant cannot overwrite the original credential.
+**Kimi and Kimi AI** support a new device login on the original domain. A credential cannot switch between `kimi.com` and `kimi.ai`. Send `{}` to use the stored domain. If the body includes `domain` or `channel`, each must match the original credential. Open the full `url` and check the account before granting access.
+
+Neither Kimi provider supplies a stable account ID, so Home cannot confirm that both logins belong to the same account. On success the existing dedicated key will use the account you just authorized. Home rejects reuse of a grant bound to another credential.
+
+Other providers still require the same account and any recorded email and organization must match. Meta identifies the account by the email returned by the provider. If the grant or assigned proxy changes while you sign in, restart from the credential list. A failed or cancelled attempt leaves the stored credential and its key intact.
 
 ### GET `/credentials` and `/credentials/:id`
 
@@ -782,6 +786,7 @@ A different grant cannot overwrite the original credential.
 {
   "id":"b35c8a12-8f6c-484b-90b8-4ecfa08500be","name":"owner@example.org",
   "provider":"codex","account_id":"account-1","status":"active","disabled":false,
+  "supports_reauthorization":true,
   "service_available":true,"created_at":"2026-12-28T10:07:00Z","last_refreshed_at":null,
   "api_key_id":24,"key_type":"dedicated","masked_key":"••••abcd",
   "quota":{"status":"healthy","freshness":"fresh","observed_at":"2026-12-28T10:09:00Z",
@@ -800,6 +805,7 @@ List and detail responses share the same fields. Timestamps use RFC 3339. Use `d
 | --- | --- | --- |
 | `status` | string | Credential state. One of `unknown`, `active`, `pending`, `refreshing`, `error`, `disabled`. |
 | `disabled` | boolean | Whether someone explicitly disabled the credential. |
+| `supports_reauthorization` | boolean | Whether this credential supports signing in again in place. |
 | `service_available` | boolean | True when the assigned proxy is available and its URL matches, the dedicated key exists and the credential passes the overall scheduling check. A cooldown can temporarily block an enabled credential. Model, group, concurrency and billing restrictions still apply at request time. |
 | `quota.status` | string | `healthy`, `low`, `exhausted`, `unknown`, `error` (collection error) or `unsupported`. |
 | `quota.freshness` | string | `never` for no observation, `fresh` for a current snapshot or `stale` for expired or invalidated data. |
@@ -829,11 +835,12 @@ Use the HTTP status and the response's `error` field. All 5xx responses here use
 
 | HTTP | `error` | Client action |
 | --- | --- | --- |
+| 400 | `reauthorization_unsupported` | The credential does not support renewal or lacks identity information required by the provider. |
 | 400 | `unsupported_provider` | Reload the provider list from `/capabilities`. |
 | 400 | `invalid_callback`, `oauth_denied` | Check the redirect and state for invalid callbacks. After a denial, start a new login to retry. |
 | 400 | `disabled_required` | Supply a boolean `disabled` when changing the enabled state. |
 | 404 | `not_found` | The resource is missing, inaccessible or expired. Refresh the credential list. |
-| 409 | `account_conflict` | The account is already linked or the renewal identity differs. |
+| 409 | `account_conflict` | The account is already linked, the identity differs, or the original grant changed during sign-in. |
 | 409 | `oauth_session_inactive` | The session changed state. Check its status and restart after a terminal failure. |
 | 429 | `oauth_session_limit` | Each user can have four active logins including renewals. Wait for one to finish or cancel it. |
 | 500 | `credential_operation_failed` | The operation failed. Read the current state before retrying a write. |
