@@ -3,7 +3,9 @@ package cluster
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -336,9 +338,72 @@ func isClusterCredentialConfigKey(key string) bool {
 	}
 }
 
+// ErrConfigAuthLoad distinguishes credential projection failures from config read failures.
+var ErrConfigAuthLoad = errors.New("load configuration credentials")
+
+// LoadV8ConfigRoot reads settings, ordinary API keys, lifecycle and provider
+// credentials from one snapshot without initializing or locking lifecycle state.
+func (r *Repository) LoadV8ConfigRoot(ctx context.Context) (map[string]any, error) {
+	db, errDB := r.database()
+	if errDB != nil {
+		return nil, errDB
+	}
+	ctx = contextOrBackground(ctx)
+	var opts *sql.TxOptions
+	if r.DialectName() == "postgres" {
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	var root map[string]any
+	errTransaction := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var errRead error
+		root, errRead = NewRepository(tx).loadV8ConfigRoot(ctx, nil)
+		return errRead
+	}, opts)
+	return root, errTransaction
+}
+
+// loadV8ConfigRoot runs inside the caller's transaction. A mutation already
+// holds the current lifecycle record when checking its precondition.
+func (r *Repository) loadV8ConfigRoot(ctx context.Context, lifecycle *LifecycleConfigRecord) (map[string]any, error) {
+	snapshot, errSnapshot := r.LoadConfigSnapshot(ctx)
+	if errSnapshot != nil {
+		return nil, errSnapshot
+	}
+	root, errRoot := ConfigRootFromSnapshot(snapshot)
+	if errRoot != nil {
+		return nil, errRoot
+	}
+	if lifecycle == nil {
+		root["credential-concurrency"], errRoot = r.LifecycleConfig(ctx)
+	} else {
+		root["credential-concurrency"], errRoot = lifecycleConfigFromRecord(*lifecycle)
+	}
+	if errRoot != nil {
+		return nil, errRoot
+	}
+	auths, errAuths := r.ListAuths(ctx)
+	if errAuths != nil {
+		return nil, fmt.Errorf("%w: %w", ErrConfigAuthLoad, errAuths)
+	}
+	if errApply := ApplyV8CredentialConfigToRoot(root, auths); errApply != nil {
+		return nil, fmt.Errorf("%w: %w", ErrConfigAuthLoad, errApply)
+	}
+	return root, nil
+}
+
 // MutateConfigSnapshot applies a management edit to the current database view in one transaction.
-// The callback must only transform its input; network and runtime reloads happen after commit.
 func (r *Repository) MutateConfigSnapshot(ctx context.Context, nodeHeartbeatTimeout time.Duration, mutate func(map[string]any) (map[string]any, error)) error {
+	return r.MutateConfigSnapshotWithReadback(ctx, nodeHeartbeatTimeout, mutate, nil)
+}
+
+// MutateConfigSnapshotWithReadback optionally observes the reconciled snapshot
+// before releasing the write locks, so a later writer cannot supply our ETag.
+// Both callbacks run inside the transaction. Reload runtime state only after commit.
+func (r *Repository) MutateConfigSnapshotWithReadback(
+	ctx context.Context, nodeHeartbeatTimeout time.Duration,
+	mutate func(map[string]any) (map[string]any, error),
+	readback func(map[string]any) error,
+) error {
 	if mutate == nil {
 		return fmt.Errorf("config mutation callback is nil")
 	}
@@ -370,29 +435,24 @@ func (r *Repository) MutateConfigSnapshot(ctx context.Context, nodeHeartbeatTime
 			return errLock
 		}
 		txRepo := NewRepository(tx)
-		snapshot, errSnapshot := txRepo.LoadConfigSnapshot(ctx)
-		if errSnapshot != nil {
-			return errSnapshot
-		}
-		root, errRoot := ConfigRootFromSnapshot(snapshot)
+		root, errRoot := txRepo.loadV8ConfigRoot(ctx, &lifecycle)
 		if errRoot != nil {
 			return errRoot
-		}
-		root["credential-concurrency"], errRoot = lifecycleConfigFromRecord(lifecycle)
-		if errRoot != nil {
-			return errRoot
-		}
-		auths, errAuths := txRepo.ListAuths(ctx)
-		if errAuths != nil {
-			return errAuths
-		}
-		if errApply := ApplyV8CredentialConfigToRoot(root, auths); errApply != nil {
-			return errApply
 		}
 		values, errMutate := mutate(root)
 		if errMutate != nil {
 			return errMutate
 		}
-		return r.replaceConfigSnapshotWithLockedActivationGateTx(ctx, tx, nodeHeartbeatTimeout, gate, values)
+		if errReplace := r.replaceConfigSnapshotWithLockedActivationGateTx(ctx, tx, nodeHeartbeatTimeout, gate, values); errReplace != nil {
+			return errReplace
+		}
+		if readback == nil {
+			return nil
+		}
+		saved, errSaved := txRepo.loadV8ConfigRoot(ctx, nil)
+		if errSaved != nil {
+			return errSaved
+		}
+		return readback(saved)
 	})
 }

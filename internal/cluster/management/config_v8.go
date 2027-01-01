@@ -1,9 +1,10 @@
 package management
 
 import (
-	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
@@ -27,18 +28,13 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	}
 	yamlRequest := strings.HasSuffix(c.FullPath(), "/config.yaml")
 	if c.Request.Method == http.MethodGet {
-		stored, err := h.configV8Root(ctx)
+		stored, err := h.repo.LoadV8ConfigRoot(ctx)
 		if err != nil {
-			respondError(c, http.StatusInternalServerError, "config_load_failed", err)
-			return
-		}
-		auths, errAuths := h.repo.ListAuths(ctx)
-		if errAuths != nil {
-			respondError(c, http.StatusInternalServerError, "auth_load_failed", errAuths)
-			return
-		}
-		if errApply := cluster.ApplyV8CredentialConfigToRoot(stored, auths); errApply != nil {
-			respondError(c, http.StatusInternalServerError, "auth_load_failed", errApply)
+			code := "config_load_failed"
+			if errors.Is(err, cluster.ErrConfigAuthLoad) {
+				code = "auth_load_failed"
+			}
+			respondError(c, http.StatusInternalServerError, code, err)
 			return
 		}
 		doc, data, err := configV8Document(stored)
@@ -63,6 +59,7 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 			return
 		}
 		c.Header("Cache-Control", "no-store")
+		c.Header("ETag", configV8ETag(data))
 		if yamlRequest {
 			c.Data(http.StatusOK, "application/yaml; charset=utf-8", data)
 			return
@@ -99,19 +96,37 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 			return
 		}
 	}
+	ifMatch := c.Request.Header.Values("If-Match")
+	var etag string
 	credentialsChanged := false
-	err := h.repo.MutateConfigSnapshot(ctx, h.heartbeatTimeout, func(stored map[string]any) (map[string]any, error) {
-		doc, _, errDocument := configV8Document(stored)
+	mutate := func(stored map[string]any) (map[string]any, error) {
+		doc, data, errDocument := configV8Document(stored)
 		if errDocument != nil {
 			return nil, &configV8ResponseError{http.StatusInternalServerError, gin.H{"error": "invalid_config", "message": errDocument.Error()}}
+		}
+		etag = configV8ETag(data)
+		if !configV8IfMatch(ifMatch, etag) {
+			return nil, &configV8ResponseError{http.StatusPreconditionFailed, gin.H{"error": "precondition_failed"}}
 		}
 		values, changed, errUpdate := updateConfigV8Document(doc, parts, update, c.Request.Method, yamlRequest)
 		credentialsChanged = changed
 		return values, errUpdate
-	})
+	}
+	readback := func(saved map[string]any) error {
+		data, errData := configV8YAML(saved)
+		if errData != nil {
+			return errData
+		}
+		etag = configV8ETag(data)
+		return nil
+	}
+	err := h.repo.MutateConfigSnapshotWithReadback(ctx, h.heartbeatTimeout, mutate, readback)
 	if err != nil {
 		var responseError *configV8ResponseError
 		if errors.As(err, &responseError) {
+			if responseError.status == http.StatusPreconditionFailed {
+				c.Header("ETag", etag)
+			}
 			c.JSON(responseError.status, responseError.body)
 		} else {
 			respondConfigWriteError(c, err)
@@ -128,38 +143,56 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 			return
 		}
 	}
+	c.Header("ETag", etag)
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "config-version": 8})
 }
 
-// configV8Root reads committed configuration without initializing or locking lifecycle state.
-func (h *Handler) configV8Root(ctx context.Context) (map[string]any, error) {
-	if h == nil || h.repo == nil {
-		return nil, errors.New("cluster management repository is nil")
+// All paths share the version of the full YAML export, before JSON redaction.
+func configV8ETag(data []byte) string {
+	return fmt.Sprintf(`"%x"`, sha256.Sum256(data))
+}
+
+// Match CPA's strong comparison. Only the entire field can be a wildcard.
+// Repeated lines form one list, and quoted commas belong to the tag.
+func configV8IfMatch(values []string, current string) bool {
+	if len(values) == 0 {
+		return true
 	}
-	snapshot, errSnapshot := h.repo.LoadConfigSnapshot(ctx)
-	if errSnapshot != nil {
-		return nil, errSnapshot
+	field := strings.TrimSpace(strings.Join(values, ","))
+	if field == "*" {
+		return true
 	}
-	root, errRoot := cluster.ConfigRootFromSnapshot(snapshot)
-	if errRoot != nil {
-		return nil, errRoot
+	start := 0
+	quoted := false
+	for i, ch := range field {
+		switch ch {
+		case '"':
+			quoted = !quoted
+		case ',':
+			if !quoted {
+				if strings.TrimSpace(field[start:i]) == current {
+					return true
+				}
+				start = i + 1
+			}
+		}
 	}
-	lifecycleConfig, errLifecycle := h.repo.LifecycleConfig(ctx)
-	if errLifecycle != nil {
-		return nil, errLifecycle
+	return strings.TrimSpace(field[start:]) == current
+}
+
+func configV8YAML(stored map[string]any) ([]byte, error) {
+	config.ApplyHomeRuntimeScalars(stored)
+	data, err := yaml.Marshal(stored)
+	if err != nil {
+		return nil, err
 	}
-	root["credential-concurrency"] = lifecycleConfig
-	return root, nil
+	data, _, err = config.NormalizeConfigLayout(data, true)
+	return data, err
 }
 
 // configV8Document produces the same normalized view for reads and transactional edits.
 func configV8Document(stored map[string]any) (*yaml.Node, []byte, error) {
-	config.ApplyHomeRuntimeScalars(stored)
-	data, err := yaml.Marshal(stored)
-	if err != nil {
-		return nil, nil, err
-	}
-	data, _, err = config.NormalizeConfigLayout(data, true)
+	data, err := configV8YAML(stored)
 	if err != nil {
 		return nil, nil, err
 	}
