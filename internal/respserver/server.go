@@ -35,6 +35,7 @@ type clusterHandler interface {
 	SubscribeMembership(context.Context, string, string, int, int64, bool, string) (cluster.ConnectionLifetime, error)
 	RefreshCPALiveness(context.Context, cluster.ConnectionLifetime) error
 	UpdateClientCount(context.Context, int) error
+	ClusterNodes(context.Context, cluster.HomeSet) ([]byte, cluster.HomeSet, error)
 	Handle(context.Context, []string, string) ([]byte, error)
 	RequestClientCertificate(context.Context, string, string, []byte) ([]byte, error)
 }
@@ -232,16 +233,19 @@ func (s *Server) startSubscriptionUpdates(ctx context.Context, tracked *TrackedC
 				select {
 				case <-runCtx.Done():
 					return
-				case payload := <-updates:
+				case update := <-updates:
 					if runCtx.Err() != nil {
 						return
 					}
-					if len(payload) > 0 {
-						if errSend := writer.WriteDispatchReply(subscriptionMessage(clusterSubscriptionChannel, payload)); errSend != nil {
+					if len(update.payload) > 0 {
+						if errSend := writer.WriteDispatchReply(subscriptionMessage(clusterSubscriptionChannel, update.payload)); errSend != nil {
 							log.Warnf("failed to publish cluster update to subscriber: %v", errSend)
 							cancel()
 							return
 						}
+					}
+					if !update.checkRebalance {
+						continue
 					}
 					if errSend := s.writeRebalanceInstruction(runCtx, tracked.Lifetime(), writer); errSend != nil {
 						log.Debugf("failed to publish rebalance instruction: %v", errSend)

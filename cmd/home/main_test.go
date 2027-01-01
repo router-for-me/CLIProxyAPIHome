@@ -288,7 +288,7 @@ func TestRunExportUsesConfiguredHeartbeatTimeout(t *testing.T) {
 	}
 }
 
-func TestRunInitializesCoordinatorBeforeListen(t *testing.T) {
+func TestRunBindsBeforeAdvertisingHome(t *testing.T) {
 	db, errOpen := cluster.OpenSQLite(context.Background(), filepath.Join(t.TempDir(), "home.db"))
 	if errOpen != nil {
 		t.Fatal(errOpen)
@@ -310,8 +310,27 @@ func TestRunInitializesCoordinatorBeforeListen(t *testing.T) {
 		HeartbeatTimeout: 20 * time.Second,
 	})
 
-	if errInitialize := initializeCoordinatorBeforeListen(context.Background(), coordinator); errInitialize != nil {
+	listener, errInitialize := initializeAndListen(t.Context(), coordinator, "127.0.0.1:0")
+	if errInitialize != nil {
 		t.Fatal(errInitialize)
+	}
+	defer func() {
+		if errClose := listener.Close(); errClose != nil {
+			t.Error(errClose)
+		}
+	}()
+	current, _ := coordinator.HomeIncarnation()
+	conflict := cluster.NewCoordinator(repo, cluster.NodeIdentity{IP: current.IP, Port: current.Port}, cluster.CoordinatorOptions{})
+	if duplicate, errBind := initializeAndListen(t.Context(), conflict, listener.Addr().String()); errBind == nil {
+		_ = duplicate.Close()
+		t.Fatal("second Home bound the occupied port")
+	}
+	if errHeartbeat := coordinator.UpdateClientCount(t.Context(), 1); errHeartbeat != nil {
+		t.Fatal(errHeartbeat)
+	}
+	nodes, errList := repo.ListLiveClusterNodes(t.Context(), time.Time{})
+	if errList != nil || len(nodes) != 1 || !nodes[0].StartedAt.Equal(current.StartedAt) || nodes[0].ClientCount != 1 {
+		t.Fatalf("failed bind replaced the original Home: %v", errList)
 	}
 	var count int64
 	if errCount := db.Model(&cluster.HomeProcessIncarnationRecord{}).Where("state = ?", cluster.HomeIncarnationActive).Count(&count).Error; errCount != nil {

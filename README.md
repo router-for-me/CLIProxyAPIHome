@@ -110,7 +110,11 @@ In cluster mode, the Management API operates directly on database data. The defa
 
 RESP password authentication has been removed. Home RESP access only accepts mTLS-authenticated clients; CPA should connect with `-home-jwt` or configured TLS material. `allow-host` is only an IP allowlist and is not a password mechanism.
 
-For rolling upgrades, give each CPA its own client certificate, leave cluster discovery enabled, and verify that every CPA can reach each Home at its advertised address. Restart one Home at a time. Before stopping the next Home, confirm that the restarted node appears in `CLUSTER NODES`, allow a fresh node list to reach the CPAs (normally broadcast every 30 seconds), and verify a request through each CPA.
+With PostgreSQL, each Home uses one dedicated connection outside the pool for `LISTEN`. If you use a database proxy, this connection needs session pooling. When a Home starts serving, retires, or is fenced, a notification prompts peers to read the current node list and push changes to their subscribed CPAs. Home batches changes for 100 ms and keeps the full 30-second broadcast on its original schedule.
+
+After a listener reconnects, Home refreshes the node list. Regular election checks (every 5 seconds by default) also detect changes from older Homes that do not send notifications. If a Home crashes, peers detect the loss after its heartbeat expires (20 seconds by default).
+
+For rolling upgrades, give each CPA its own client certificate, leave cluster discovery enabled, and verify that every CPA can reach each Home at its advertised address. Restart one Home at a time. Before stopping the next Home, confirm that the restarted node appears in `CLUSTER NODES`, allow the refreshed list to reach the CPAs, and verify a request through each CPA.
 
 If a CPA logs `connection refused`, check the address in the failed dial. It can still point to the previous Home. An `active membership` error means Home received the subscription but the certificate still has an owner. Check for a shared certificate. If a dispatch lost its reply during shutdown, allow the cluster to reclaim the previous membership safely.
 

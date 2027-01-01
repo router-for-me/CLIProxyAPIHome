@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -21,6 +22,7 @@ type clusterBroadcastTestHandler struct {
 	updateErr    error
 	queryErr     error
 	queryStarted chan struct{}
+	onQuery      func(int64)
 	rebalances   chan cluster.ConnectionLifetime
 }
 
@@ -45,14 +47,17 @@ func (h *clusterBroadcastTestHandler) RebalanceInstruction(_ context.Context, li
 	return nil, nil
 }
 
-func (h *clusterBroadcastTestHandler) Handle(ctx context.Context, _ []string, _ string) ([]byte, error) {
+func (h *clusterBroadcastTestHandler) ClusterNodes(ctx context.Context, _ cluster.HomeSet) ([]byte, cluster.HomeSet, error) {
 	query := h.nodeQueries.Add(1)
+	if h.onQuery != nil {
+		h.onQuery(query)
+	}
 	if h.queryStarted != nil {
 		close(h.queryStarted)
 		<-ctx.Done()
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
-	return []byte(fmt.Sprintf(`{"snapshot":%d}`, query)), h.queryErr
+	return []byte(fmt.Sprintf(`{"snapshot":%d}`, query)), nil, h.queryErr
 }
 
 // Inject ticks to exercise the production loop without wall-clock ordering.
@@ -63,7 +68,8 @@ func newClusterBroadcastTestServer(t *testing.T, handler *clusterBroadcastTestHa
 	ctx, cancel := context.WithCancel(context.Background())
 	broadcast := &clusterSubscriptionBroadcast{
 		cancel:      cancel,
-		subscribers: make(map[chan []byte]struct{}),
+		subscribers: make(map[chan clusterSubscriptionUpdate]struct{}),
+		changes:     make(chan struct{}, 1),
 	}
 	server.clusterBroadcast = broadcast
 	ticks := make(chan time.Time)
@@ -88,11 +94,11 @@ func tickClusterBroadcast(t *testing.T, ticks chan<- time.Time) {
 	}
 }
 
-func readClusterBroadcast(t *testing.T, updates <-chan []byte) []byte {
+func readClusterBroadcast(t *testing.T, updates <-chan clusterSubscriptionUpdate) []byte {
 	t.Helper()
 	select {
-	case payload := <-updates:
-		return payload
+	case update := <-updates:
+		return update.payload
 	case <-time.After(respPipeDeadline):
 		t.Fatal("cluster broadcast did not publish update")
 		return nil
@@ -102,7 +108,7 @@ func readClusterBroadcast(t *testing.T, updates <-chan []byte) []byte {
 func TestClusterBroadcastSharesClientCountAndNodeRefresh(t *testing.T) {
 	handler := &clusterBroadcastTestHandler{}
 	server, ticks, _, _ := newClusterBroadcastTestServer(t, handler)
-	updates := make([]<-chan []byte, 32)
+	updates := make([]<-chan clusterSubscriptionUpdate, 32)
 	for i := range updates {
 		var unsubscribe func()
 		updates[i], unsubscribe = server.subscribeClusterUpdates()
@@ -202,8 +208,8 @@ func TestClusterBroadcastLastSubscriberCancelsPendingRefresh(t *testing.T) {
 		t.Fatal("last subscriber did not stop the shared refresh")
 	}
 	select {
-	case payload := <-last:
-		t.Fatalf("canceled query published payload %q", payload)
+	case update := <-last:
+		t.Fatalf("canceled query published payload %q", update.payload)
 	default:
 	}
 }
@@ -280,4 +286,142 @@ func TestClusterBroadcastRestartsAfterLastSubscriber(t *testing.T) {
 	if first == second || second == nil || server.clusterBroadcast != second {
 		t.Fatal("stale unsubscribe stopped the new broadcast")
 	}
+}
+
+func TestClusterBroadcastDebounceAndPeriodicFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		handler := &clusterBroadcastTestHandler{}
+		server := New("", nil)
+		server.SetClusterHandler(handler)
+		server.RequestClusterUpdate() // No subscribers, no database work.
+		started := time.Now()
+		first, stopFirst := server.subscribeClusterUpdates()
+		defer stopFirst()
+		second, stopSecond := server.subscribeClusterUpdates()
+		defer stopSecond()
+		synctest.Wait()
+
+		server.RequestClusterUpdate()
+		synctest.Wait()
+		<-time.After(99 * time.Millisecond)
+		for range 50 {
+			server.RequestClusterUpdate()
+		}
+		synctest.Wait()
+		if handler.nodeQueries.Load() != 0 {
+			t.Fatal("node query ran before the 100ms debounce window elapsed")
+		}
+		<-time.After(time.Millisecond)
+		synctest.Wait()
+		if handler.nodeQueries.Load() != 1 || handler.countUpdates.Load() != 0 {
+			t.Fatal("burst should trigger one shared read and no count write")
+		}
+		for _, updates := range []<-chan clusterSubscriptionUpdate{first, second} {
+			update := <-updates
+			if string(update.payload) != `{"snapshot":1}` || update.checkRebalance {
+				t.Fatalf("unexpected proactive update: %+v", update)
+			}
+		}
+
+		// A late notification must neither shift nor duplicate the 30s tick.
+		<-time.After(time.Until(started.Add(30*time.Second - 50*time.Millisecond)))
+		server.RequestClusterUpdate()
+		synctest.Wait()
+		<-time.After(50 * time.Millisecond)
+		synctest.Wait()
+		update := <-first
+		if !update.checkRebalance || string(update.payload) != `{"snapshot":2}` || handler.countUpdates.Load() != 1 {
+			t.Fatalf("original periodic tick lost: %+v", update)
+		}
+		<-time.After(clusterChangeDebounce)
+		synctest.Wait()
+		if handler.nodeQueries.Load() != 2 {
+			t.Fatal("tick did not consume the pending change")
+		}
+		// Keep the periodic rebalance check if a slow subscriber sees a
+		// newer proactive snapshot before consuming the periodic one.
+		server.RequestClusterUpdate()
+		synctest.Wait()
+		<-time.After(clusterChangeDebounce)
+		synctest.Wait()
+		if next := <-second; !next.checkRebalance || string(next.payload) != `{"snapshot":3}` {
+			t.Fatalf("lost pending periodic work: %+v", next)
+		}
+		if next := <-first; next.checkRebalance || string(next.payload) != `{"snapshot":3}` {
+			t.Fatalf("unexpected proactive rebalance: %+v", next)
+		}
+	})
+}
+
+func TestClusterBroadcastChangeDuringRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		handler := &clusterBroadcastTestHandler{}
+		server, _, _, _ := newClusterBroadcastTestServer(t, handler)
+		handler.onQuery = func(query int64) {
+			if query == 1 {
+				server.RequestClusterUpdate()
+			}
+		}
+		updates, stop := server.subscribeClusterUpdates()
+		defer stop()
+		server.RequestClusterUpdate()
+		for i := 1; i <= 2; i++ {
+			synctest.Wait()
+			<-time.After(clusterChangeDebounce)
+			synctest.Wait()
+			if got := string(readClusterBroadcast(t, updates)); got != fmt.Sprintf(`{"snapshot":%d}`, i) {
+				t.Fatalf("refresh %d got %s", i, got)
+			}
+		}
+		server.RequestClusterUpdate()
+		synctest.Wait()
+		stop()
+		<-time.After(clusterChangeDebounce)
+		synctest.Wait()
+		if handler.nodeQueries.Load() != 2 {
+			t.Fatal("pending change ran after the last subscriber left")
+		}
+	})
+}
+
+func TestClusterBroadcastChangeDoesNotTriggerRebalance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		handler := &clusterBroadcastTestHandler{rebalances: make(chan cluster.ConnectionLifetime, 2)}
+		server, ticks, _, _ := newClusterBroadcastTestServer(t, handler)
+		conn := newSubscriptionTestConn()
+		lifetime := cluster.ConnectionLifetime{Fingerprint: "subscriber", ConnectedAt: time.Now(), Subscription: true}
+		tracked, errAccept := server.fingerprints.Accept(t.Context(), conn, lifetime)
+		if errAccept != nil {
+			t.Fatal(errAccept)
+		}
+		defer func() {
+			if errClose := tracked.Close(); errClose != nil {
+				t.Error(errClose)
+			}
+		}()
+		cancel := server.startSubscriptionUpdates(tracked.Context(), tracked, newSafeWriter(conn), nil)
+		defer cancel()
+
+		server.RequestClusterUpdate()
+		synctest.Wait()
+		<-time.After(clusterChangeDebounce)
+		synctest.Wait()
+		if !strings.Contains(conn.Output(), `{"snapshot":1}`) || len(handler.rebalances) != 0 {
+			t.Fatalf("change output=%q rebalances=%d", conn.Output(), len(handler.rebalances))
+		}
+		handler.queryErr = errors.New("read failed")
+		server.RequestClusterUpdate()
+		synctest.Wait()
+		<-time.After(clusterChangeDebounce)
+		synctest.Wait()
+		if strings.Contains(conn.Output(), `{"snapshot":2}`) || len(handler.rebalances) != 0 {
+			t.Fatal("failed change read sent an update or requested a rebalance")
+		}
+		handler.queryErr = nil
+		tickClusterBroadcast(t, ticks)
+		synctest.Wait()
+		if !strings.Contains(conn.Output(), `{"snapshot":3}`) || len(handler.rebalances) != 1 {
+			t.Fatal("periodic broadcast or rebalance did not recover")
+		}
+	})
 }
