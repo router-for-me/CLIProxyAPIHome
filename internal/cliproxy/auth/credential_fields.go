@@ -10,6 +10,16 @@ import (
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 )
 
+// CodexAccountID accepts the account field spellings found in older OAuth files.
+func (a *Auth) CodexAccountID() string {
+	for _, field := range []string{"account_id", "accountId", "chatgpt_account_id", "chatgptAccountId"} {
+		if value, ok := a.Metadata[field].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
 // ApplyOAuthFileMetadata projects the SDK file fields without replacing
 // Home identity, plugin storage, runtime state or database versions.
 func (a *Auth) ApplyOAuthFileMetadata(metadata map[string]any, plugin bool) error {

@@ -14,7 +14,27 @@ import (
 	"github.com/router-for-me/CLIProxyAPIHome/internal/auth/oautherror"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/logging"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
 )
+
+// CheckPrivateProxy verifies the live credential binding before a Home-initiated
+// refresh, model lookup or secondary grant can contact an upstream provider.
+func (m *Manager) CheckPrivateProxy(ctx context.Context, a *Auth) error {
+	if !a.RequiresPoolProxy() {
+		return nil
+	}
+	if m != nil && proxyutil.ValidSOCKS5(a.ProxyURL) {
+		m.mu.RLock()
+		guard, ok := m.fullResolver.(interface {
+			CheckPrivateProxy(context.Context, *Auth) error
+		})
+		m.mu.RUnlock()
+		if ok && guard.CheckPrivateProxy(ctx, a) == nil {
+			return nil
+		}
+	}
+	return errors.New("credential service temporarily unavailable")
+}
 
 // refreshCredential adapts an SDK acquisition to Home transport and diagnostics.
 // A nil credential and nil error mean that no grant was consumed.
@@ -22,9 +42,15 @@ func refreshCredential(ctx context.Context, cfg *config.Config, auth *Auth, rt h
 	if auth == nil || auth.AuthKind() == AuthKindAPIKey {
 		return nil, nil
 	}
+	if auth.RequiresPoolProxy() && (rt == nil || !proxyutil.ValidSOCKS5(auth.ProxyURL)) {
+		return nil, errors.New("credential service temporarily unavailable")
+	}
 	var client *http.Client
 	if rt != nil {
 		client = &http.Client{Transport: rt, Timeout: 30 * time.Second}
+		if auth.RequiresPoolProxy() {
+			client.CheckRedirect = proxyutil.SameOriginRedirectPolicy(nil)
+		}
 	}
 	projected := auth.policyCredential()
 	antigravity := strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity")

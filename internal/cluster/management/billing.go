@@ -41,11 +41,12 @@ type billingModelPriceRequest struct {
 }
 
 type billingSettingsRequest struct {
-	ModelSource         *string `json:"model_source"`
-	ServiceTierSource   *string `json:"service_tier_source"`
-	ReportTimezone      *string `json:"report_timezone"`
-	AllowUnpricedModels *bool   `json:"allow_unpriced_models"`
-	PublicModelPricing  *bool   `json:"public_model_pricing"`
+	ModelSource              *string `json:"model_source"`
+	ServiceTierSource        *string `json:"service_tier_source"`
+	ReportTimezone           *string `json:"report_timezone"`
+	AllowUnpricedModels      *bool   `json:"allow_unpriced_models"`
+	PublicModelPricing       *bool   `json:"public_model_pricing"`
+	ChargePrivateCredentials *bool   `json:"charge_private_credentials"`
 }
 
 type billingBalanceRequest struct {
@@ -280,13 +281,18 @@ func (h *Handler) UpdateBillingSettings(c *gin.Context) {
 	ctx, cancel := h.requestContext(c)
 	defer cancel()
 	settings, errSettings := h.repo.UpdateBillingSettings(ctx, cluster.BillingSettingsPatch{
-		ModelSource:         body.ModelSource,
-		ServiceTierSource:   body.ServiceTierSource,
-		ReportTimezone:      body.ReportTimezone,
-		AllowUnpricedModels: body.AllowUnpricedModels,
-		PublicModelPricing:  body.PublicModelPricing,
+		ModelSource:              body.ModelSource,
+		ServiceTierSource:        body.ServiceTierSource,
+		ReportTimezone:           body.ReportTimezone,
+		AllowUnpricedModels:      body.AllowUnpricedModels,
+		PublicModelPricing:       body.PublicModelPricing,
+		ChargePrivateCredentials: body.ChargePrivateCredentials,
 	})
 	if errSettings != nil {
+		if errors.Is(errSettings, cluster.ErrBillingSettingsConflict) {
+			respondError(c, http.StatusConflict, "billing_settings_conflict", errSettings)
+			return
+		}
 		if strings.Contains(errSettings.Error(), "model_source") || strings.Contains(errSettings.Error(), "service_tier_source") || strings.Contains(errSettings.Error(), "report_timezone") {
 			respondError(c, http.StatusBadRequest, "invalid_body", errSettings)
 			return
@@ -556,15 +562,18 @@ func billingChargeResponse(record *cluster.BillingChargeRecord, admin bool) gin.
 		return gin.H{}
 	}
 	response := gin.H{
-		"id":            record.ID,
-		"created_at":    record.CreatedAt,
-		"provider":      record.Provider,
-		"model":         record.Model,
-		"input_tokens":  record.InputTokens,
-		"output_tokens": record.OutputTokens,
-		"cache_tokens":  record.CacheTokens,
-		"amount":        record.Amount,
-		"balance_after": record.BalanceAfter,
+		"id":             record.ID,
+		"created_at":     record.CreatedAt,
+		"provider":       record.Provider,
+		"model":          record.Model,
+		"input_tokens":   record.InputTokens,
+		"output_tokens":  record.OutputTokens,
+		"cache_tokens":   record.CacheTokens,
+		"amount":         record.Amount,
+		"billing_scope":  record.BillingScope,
+		"key_type":       record.KeyType,
+		"debited_amount": record.DebitedAmount(),
+		"balance_after":  record.BalanceAfter,
 	}
 	if admin {
 		response["user_id"] = record.UserID
@@ -577,6 +586,9 @@ func billingChargeResponse(record *cluster.BillingChargeRecord, admin bool) gin.
 		response["balance_before"] = record.BalanceBefore
 		response["matched_price_rule"] = record.MatchedPriceRule
 		response["cost_diagnostic"] = record.CostDiagnostic
+		if record.CostDiagnosticInferred {
+			response["cost_diagnostic_inferred"] = true
+		}
 		response["base_amount"] = record.BaseAmount
 		response["billing_multiplier"] = record.BillingMultiplier
 		response["auth_index"] = record.AuthIndex
@@ -609,6 +621,10 @@ func billingOverviewResponse(overview cluster.BillingOverview) gin.H {
 			"timezone":        overview.Range.Timezone,
 		},
 		"total_charge_amount":   overview.TotalChargeAmount,
+		"total_usage_amount":    overview.TotalUsageAmount,
+		"public_usage_amount":   overview.PublicUsageAmount,
+		"private_usage_amount":  overview.PrivateUsageAmount,
+		"debited_amount":        overview.DebitedAmount,
 		"total_recharge_amount": overview.TotalRechargeAmount,
 		"total_deduct_amount":   overview.TotalDeductAmount,
 		"total_balance":         overview.TotalBalance,

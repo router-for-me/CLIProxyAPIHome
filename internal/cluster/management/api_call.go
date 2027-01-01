@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -78,6 +80,22 @@ func (h *Handler) APICall(c *gin.Context) {
 		return
 	}
 
+	var transport http.RoundTripper
+	if auth.RequiresPoolProxy() {
+		if errProxy := h.repo.CheckPrivateProxy(ctx, auth); errProxy != nil {
+			respondError(c, http.StatusServiceUnavailable, "credential_unavailable", nil)
+			return
+		}
+		tr, mode, errBuild := proxyutil.BuildHTTPTransport(auth.ProxyURL)
+		if errBuild != nil || mode != proxyutil.ModeProxy || tr == nil {
+			respondError(c, http.StatusServiceUnavailable, "credential_unavailable", nil)
+			return
+		}
+		defer tr.CloseIdleConnections()
+		transport = tr
+	} else {
+		transport = h.apiCallTransport(auth)
+	}
 	requiresToken := apiCallHeadersNeedToken(reqHeaders) || strings.Contains(body.Data, "$TOKEN$")
 	if requiresToken {
 		if authIndex == "" || auth == nil {
@@ -124,10 +142,14 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	httpClient := &http.Client{
 		Timeout:   defaultAPICallTimeout,
-		Transport: h.apiCallTransport(auth),
+		Transport: transport,
 	}
 	if requiresToken {
 		httpClient.CheckRedirect = proxyutil.SameOriginRedirectPolicy(nil)
+	}
+	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") &&
+		antigravityhttp.ApplyAccountTrack(req, sdkauth.AntigravityAccountTrack(auth.Metadata)) {
+		httpClient.CheckRedirect = antigravityhttp.AccountTrackRedirectPolicy(httpClient.CheckRedirect)
 	}
 	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
@@ -226,7 +248,7 @@ func (h *Handler) apiCallTransport(auth *coreauth.Auth) http.RoundTripper {
 	for _, proxyStr := range proxyCandidates {
 		transport, _, errBuild := proxyutil.BuildHTTPTransport(proxyStr)
 		if errBuild != nil {
-			log.WithError(errBuild).Debug("cluster management APICall proxy transport failed")
+			log.Debug("cluster management APICall proxy transport failed")
 			continue
 		}
 		if transport != nil {

@@ -31,6 +31,23 @@ func (p publicationTestPlugin) ModelsForAuth(context.Context, *cpaauth.Auth) sdk
 
 func (p publicationTestPlugin) ModelsForProvider(string) []sdkpluginhost.ModelInfo { return p.static }
 
+func TestPrivateCodexUsesBuiltInCatalog(t *testing.T) {
+	owner := uint(7)
+	rt := &Runtime{cfg: &config.Config{}, coreManager: coreauth.NewManager(nil, nil, nil)}
+	t.Cleanup(rt.coreManager.Shutdown)
+	a := &coreauth.Auth{ID: t.Name(), Provider: "codex", Status: coreauth.StatusActive, OwnerUserID: &owner}
+	reg := registry.GetGlobalRegistry()
+	t.Cleanup(func() { reg.UnregisterClient(a.ID) })
+	rt.publishModelsForAuth(a, publicationTestPlugin{
+		beforeResult: func() { t.Fatal("private credential sent to plugin discovery") },
+		static:       []sdkpluginhost.ModelInfo{{ID: "plugin-only"}},
+	})
+	models := reg.GetModelsForClient(a.ID)
+	if len(models) == 0 || slices.ContainsFunc(models, func(m *ModelInfo) bool { return m.ID == "plugin-only" }) {
+		t.Fatal("private Codex catalog should contain only built-in models")
+	}
+}
+
 func TestPluginModelAuthUpdatePublication(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.ForceModelPrefix = true

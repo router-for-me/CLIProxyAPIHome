@@ -18,44 +18,69 @@ permissions:
 env:
   GH_REPO: ${{ github.repository }}
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-  PANEL_REPOSITORY: router-for-me/Home-Management-Center
 
 jobs:
   build-management-panel:
     name: build embedded management panel
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
     steps:
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@v6
         with:
-          bun-version: '1.3.0'
-      - name: Check panel repository token
+          repository: router-for-me/Home-Management-Center
+          token: ${{ secrets.HOME_MANAGEMENT_CENTER_TOKEN }}
+          ref: ${{ vars.HOME_MANAGEMENT_CENTER_COMMIT || 'main' }}
+          persist-credentials: false
+      - name: Record the panel revision
+        id: resolve
         env:
-          PANEL_REPOSITORY_TOKEN: ${{ secrets.HOME_MANAGEMENT_CENTER_TOKEN }}
+          PIN: ${{ vars.HOME_MANAGEMENT_CENTER_COMMIT }}
         run: |
           set -euo pipefail
-          if [[ -z "${PANEL_REPOSITORY_TOKEN}" ]]; then
-            echo "HOME_MANAGEMENT_CENTER_TOKEN secret is required to read ${PANEL_REPOSITORY}" >&2
+          commit=$(git rev-parse HEAD)
+          if [[ -n "$PIN" && "$PIN" != "$commit" ]]; then
+            echo "HOME_MANAGEMENT_CENTER_COMMIT must be a full commit SHA" >&2
             exit 1
           fi
-      - name: Build embedded management panel
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.10'
+      - name: Test and verify embedded assets
         env:
-          GH_TOKEN: ${{ secrets.HOME_MANAGEMENT_CENTER_TOKEN }}
+          PANEL_COMMIT: ${{ steps.resolve.outputs.commit }}
         run: |
           set -euo pipefail
-          gh repo clone "${PANEL_REPOSITORY}" /tmp/home-management-center -- --depth 1
-          cd /tmp/home-management-center
           bun install --frozen-lockfile
+          bun test tests/billing tests/management-extra-capabilities.test.ts tests/management-operation-races.test.tsx
           bun run build:embedded
-          rm -rf "${GITHUB_WORKSPACE}/internal/managementasset/static"
-          mkdir -p "${GITHUB_WORKSPACE}/internal/managementasset/static"
-          touch "${GITHUB_WORKSPACE}/internal/managementasset/static/.gitkeep"
-          cp -R dist/. "${GITHUB_WORKSPACE}/internal/managementasset/static/"
-          test -s "${GITHUB_WORKSPACE}/internal/managementasset/static/management.html"
+          cd dist
+          jq -e --arg commit "$PANEL_COMMIT" '
+            .git.commit == $commit and .git.dirty == false and .buildTarget == "embedded"
+            and (.files | length > 0)' panel-manifest.json
+          for entry in index.html management.html user.html; do test -s "$entry"; done
+          jq -r '.files[] | "\(.sha256)  \(.path)"' panel-manifest.json | sha256sum --quiet -c -
+          echo "Embedded Home Management Center $PANEL_COMMIT" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: management-panel-static
-          path: internal/managementasset/static/**
+          path: dist/
           if-no-files-found: error
+
+  docker-image:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build-management-panel
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      panel_commit: ${{ needs.build-management-panel.outputs.commit }}
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   prepare-release:
     needs: build-management-panel
@@ -69,6 +94,7 @@ jobs:
       - name: Prepare release notes and draft
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PANEL_COMMIT: ${{ needs.build-management-panel.outputs.commit }}
         run: |
           set -euo pipefail
           release_notes_file="$(mktemp)"
@@ -84,11 +110,6 @@ jobs:
 
           - `CLIProxyAPIHome_<version>_linux_<arch>.tar.gz` is the default Linux build. It supports dynamic library plugins and is built against a GLIBC 2.17 baseline.
           - `CLIProxyAPIHome_<version>_linux_<arch>_no-plugin.tar.gz` is the portable Linux build for musl-based or older systems such as OpenWrt. It does not support dynamic library plugins.
-
-          ## FreeBSD release assets
-
-          - `CLIProxyAPIHome_<version>_freebsd_amd64.tar.gz` is the FreeBSD amd64 build. It supports dynamic library plugins.
-          - `CLIProxyAPIHome_<version>_freebsd_aarch64_no-plugin.tar.gz` is the FreeBSD arm64 build. It is built without CGO and does not support dynamic library plugins.
 
           <!-- cliproxyapi-home-release-assets:end -->
           EOF
@@ -126,6 +147,10 @@ jobs:
           } > "$changelog_notes_file"
 
           {
+            printf 'Embedded Home Management Center revision `%s`.\n\n' "$PANEL_COMMIT"
+            if git grep -q '"billing_unpriced_dispatch"' HEAD -- internal/cluster/management/usage_observability.go; then
+              printf '%s\n\n' 'Upgrade all Home scheduling nodes to this release before restricting unpriced models. Check billing_unpriced_dispatch on every node. The transaction_details switch also requires Debug on each logging node.'
+            fi
             cat "$release_notes_file"
             printf '\n'
             cat "$changelog_notes_file"
@@ -239,7 +264,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: release-archive-${{ matrix.target }}
           path: dist/CLIProxyAPIHome_*
           if-no-files-found: error
       - name: Upload release assets
@@ -352,7 +377,7 @@ jobs:
           tar -C "$archive_dir" -czf "dist/$archive_name" cli-proxy-api LICENSE README.md README_CN.md config.example.yaml
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: release-archive-${{ matrix.target }}
           path: dist/CLIProxyAPIHome_*
           if-no-files-found: error
       - name: Upload release assets
@@ -450,143 +475,7 @@ jobs:
           tar -C "$archive_dir" -czf "dist/$archive_name" cli-proxy-api LICENSE README.md README_CN.md config.example.yaml
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
-          path: dist/CLIProxyAPIHome_*
-          if-no-files-found: error
-      - name: Upload release assets
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          assets=(dist/CLIProxyAPIHome_*.tar.gz)
-          if [[ ${#assets[@]} -eq 0 ]]; then
-            printf 'expected archive assets, found %s\n' "${#assets[@]}" >&2
-            printf '%s\n' "${assets[@]}" >&2
-            exit 1
-          fi
-          gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-
-  build-freebsd:
-    name: build ${{ matrix.target }}
-    needs: prepare-release
-    runs-on: ubuntu-latest
-    env:
-      TARGET: ${{ matrix.target }}
-      GOARCH: ${{ matrix.goarch }}
-      ASSET_ARCH: ${{ matrix.asset_arch }}
-      ASSET_SUFFIX: ${{ matrix.asset_suffix }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: freebsd-amd64
-            goarch: amd64
-            asset_arch: amd64
-            asset_suffix: ''
-            cgo_enabled: true
-          - target: freebsd-arm64-no-plugin
-            goarch: arm64
-            asset_arch: aarch64
-            asset_suffix: _no-plugin
-            cgo_enabled: false
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
-          fetch-depth: 0
-      - name: Refresh models catalog
-        run: |
-          git fetch --depth 1 https://github.com/router-for-me/models.git main
-          git show FETCH_HEAD:models.json > internal/registry/models/models.json
-      - name: Fetch tags
-        run: git fetch --force --tags
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: go-freebsd-${{ matrix.goarch }}-${{ hashFiles('go.sum') }}
-          restore-keys: |
-            go-freebsd-${{ matrix.goarch }}-
-            go-freebsd-
-      - uses: actions/download-artifact@v4
-        with:
-          name: management-panel-static
-          path: internal/managementasset/static
-      - name: Generate Build Metadata
-        run: |
-          set -euo pipefail
-          release_version="${RELEASE_TAG#v}"
-          commit="$(git rev-parse --short HEAD)"
-          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          echo "RELEASE_VERSION=$release_version" >> "$GITHUB_ENV"
-          echo "COMMIT=$commit" >> "$GITHUB_ENV"
-          echo "BUILD_DATE=$build_date" >> "$GITHUB_ENV"
-      - name: Prepare FreeBSD output
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf "dist/${TARGET}"
-      - name: Install FreeBSD cross-build dependencies
-        if: ${{ matrix.cgo_enabled }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y clang lld curl xz-utils
-      - name: Build FreeBSD binary with CGO
-        if: ${{ matrix.cgo_enabled }}
-        timeout-minutes: 45
-        shell: bash
-        env:
-          FREEBSD_BASE_SHA256: e38b5cf756d60086a6c2f736eff19cc7685f7e2313e31d14342fc8df57200a92
-        run: |
-          set -euo pipefail
-          sysroot_dir="${RUNNER_TEMP}/freebsd-${GOARCH}-14.3"
-          base_archive="${RUNNER_TEMP}/freebsd-${GOARCH}-base.txz"
-          curl -fL --retry 3 \
-            https://archive.freebsd.org/old-releases/amd64/14.3-RELEASE/base.txz \
-            -o "$base_archive"
-          printf '%s  %s\n' "$FREEBSD_BASE_SHA256" "$base_archive" | sha256sum --check
-          mkdir -p "$sysroot_dir" "dist/${TARGET}/bin"
-          tar --no-same-owner -xJf "$base_archive" -C "$sysroot_dir" ./lib ./usr/include ./usr/lib
-
-          CGO_ENABLED=1 GOOS=freebsd GOARCH="$GOARCH" \
-            CC="clang --target=x86_64-unknown-freebsd14.3 --sysroot=${sysroot_dir}" \
-            CGO_LDFLAGS=-fuse-ld=lld \
-            go build -buildvcs=false \
-              -ldflags="-s -w -X main.Version=${RELEASE_VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${BUILD_DATE}" \
-              -o "dist/${TARGET}/bin/cli-proxy-api" ./cmd/home/
-      - name: Build FreeBSD no-plugin binary
-        if: ${{ !matrix.cgo_enabled }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "dist/${TARGET}/bin"
-          CGO_ENABLED=0 GOOS=freebsd GOARCH="$GOARCH" go build -buildvcs=false \
-            -ldflags="-s -w -X main.Version=${RELEASE_VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${BUILD_DATE}" \
-            -o "dist/${TARGET}/bin/cli-proxy-api" ./cmd/home/
-      - name: Package FreeBSD archive
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          archive_dir="dist/${TARGET}/archive"
-          archive_name="CLIProxyAPIHome_${RELEASE_VERSION}_freebsd_${ASSET_ARCH}${ASSET_SUFFIX}.tar.gz"
-          mkdir -p "$archive_dir"
-
-          echo "Packaging ${archive_name}"
-          cp "dist/${TARGET}/bin/cli-proxy-api" "$archive_dir/cli-proxy-api"
-          cp LICENSE README.md README_CN.md config.example.yaml "$archive_dir/"
-          tar -C "$archive_dir" -czf "dist/$archive_name" cli-proxy-api LICENSE README.md README_CN.md config.example.yaml
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target }}
+          name: release-archive-${{ matrix.target }}
           path: dist/CLIProxyAPIHome_*
           if-no-files-found: error
       - name: Upload release assets
@@ -610,10 +499,10 @@ jobs:
       - build-hosted
       - build-linux-glibc
       - build-linux-no-plugin
-      - build-freebsd
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-archive-*
           path: dist
           merge-multiple: true
       - name: Verify archives and publish release
@@ -625,8 +514,8 @@ jobs:
           cd dist
           shopt -s nullglob
           archives=(CLIProxyAPIHome_*.tar.gz CLIProxyAPIHome_*.zip)
-          if [[ ${#archives[@]} -ne 10 ]]; then
-            printf 'Expected 10 release archives, found %s\n' "${#archives[@]}" >&2
+          if [[ ${#archives[@]} -ne 8 ]]; then
+            printf 'Expected 8 release archives, found %s\n' "${#archives[@]}" >&2
             exit 1
           fi
           sha256sum "${archives[@]}" | sort -k2 > checksums.txt

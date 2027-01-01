@@ -70,7 +70,11 @@ func (c *Collector) probeAntigravityCloudCode(ctx context.Context, auth *coreaut
 	if token == "" {
 		return nil, 0, nil, &probeError{code: "AUTH_TOKEN_UNAVAILABLE", message: "Credential access token is unavailable.", retryable: true}
 	}
-	probe := sdkgrant.AntigravityCloudCodeProbeRequest{AccessToken: token, ProjectID: project, UserAgent: userAgent}
+	probe := sdkgrant.AntigravityCloudCodeProbeRequest{
+		AccessToken: token, ProjectID: project, UserAgent: userAgent,
+		AccountTrack: sdkgrant.AntigravityAccountTrack(auth.Metadata),
+		AdminBaseURL: sdk.AntigravityAdminModelBaseURL(auth.AntigravityCredential()),
+	}
 	req, errReq := probe.NewRequest(ctx, path, endpoint)
 	if errReq != nil {
 		return nil, 0, nil, &probeError{code: "PROBE_REQUEST_INVALID", message: "Antigravity quota request could not be created."}
@@ -1263,7 +1267,7 @@ func (c *Collector) ensureAntigravityAICodeAccessToken(ctx context.Context, auth
 		return "", &probeError{code: "TOS_VIOLATION_SKIPPED", message: "Antigravity AICode token refresh skipped due to TOS_VIOLATION.", retryable: false}, false
 	}
 	refreshToken := sdk.AntigravityRefreshGrant(auth.AntigravityCredential())
-	if refreshToken == "" {
+	if refreshToken == "" || sdk.AntigravityAICodeScope(auth.Metadata).BlocksAICode() {
 		return "", nil, true
 	}
 	now := c.options.Now().UTC()
@@ -1287,7 +1291,7 @@ func (c *Collector) ensureAntigravityAICodeAccessToken(ctx context.Context, auth
 			tokenUA = sdk.ResolveAntigravityUserAgent(auth.AntigravityCredential(), platform)
 		}
 	}
-	req, errReq := sdkgrant.NewAntigravityAICodeGrantRequest(ctx, c.options.AntigravityOAuthTokenURL, refreshToken, tokenUA)
+	req, errReq := sdkgrant.NewAntigravityAICodeGrantRequestForMetadata(ctx, c.options.AntigravityOAuthTokenURL, refreshToken, tokenUA, auth.Metadata)
 	if errReq != nil {
 		return "", &probeError{code: "PROBE_REQUEST_INVALID", message: "Antigravity token request could not be created."}, false
 	}

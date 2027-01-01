@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -333,7 +335,7 @@ func (c *Collector) TriggerCollection(ctx context.Context, credentialIDs map[str
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	auths, errAuths := c.repo.ListAuths(ctx)
+	auths, errAuths := c.repo.ListAuths(ctx, slices.Collect(maps.Keys(credentialIDs))...)
 	if errAuths != nil {
 		return 0, errAuths
 	}
@@ -342,11 +344,6 @@ func (c *Collector) TriggerCollection(ctx context.Context, credentialIDs map[str
 	for _, auth := range auths {
 		if !c.quotaProbeEligible(auth) {
 			continue
-		}
-		if len(credentialIDs) > 0 {
-			if _, ok := credentialIDs[strings.TrimSpace(auth.ID)]; !ok {
-				continue
-			}
 		}
 		if len(providers) > 0 {
 			if _, ok := providers[normalizedQuotaProvider(auth.Provider)]; !ok {
@@ -456,6 +453,10 @@ func (c *Collector) collectCredential(ctx context.Context, auth *coreauth.Auth, 
 		return
 	}
 	auth = resolved
+	if errProxy := c.repo.CheckPrivateProxy(ctx, auth); errProxy != nil {
+		c.failProbe(ctx, auth.ID, &probeError{code: "PROBE_TRANSPORT_INVALID", message: "Credential service unavailable.", retryable: true})
+		return
+	}
 	result, errProbe := c.probeCredential(ctx, auth)
 	if errProbe != nil {
 		c.failProbe(ctx, auth.ID, errProbe)
@@ -570,7 +571,7 @@ func (c *Collector) probeCredential(ctx context.Context, auth *coreauth.Auth) (p
 
 func (c *Collector) probeCodex(ctx context.Context, auth *coreauth.Auth) (probeResult, *probeError) {
 	headers := http.Header{"Content-Type": []string{"application/json"}, "User-Agent": []string{codexUserAgent}}
-	if accountID := quotaMetadataString(auth.Metadata, "account_id", "accountId", "chatgpt_account_id", "chatgptAccountId"); accountID != "" {
+	if accountID := auth.CodexAccountID(); accountID != "" {
 		headers.Set("Chatgpt-Account-Id", accountID)
 	}
 	body, _, errRequest := c.probeRequest(ctx, auth, http.MethodGet, c.options.CodexUsageURL, nil, headers)
@@ -961,6 +962,9 @@ func normalizedQuotaProvider(provider string) string {
 }
 
 func quotaHTTPClient(auth *coreauth.Auth, globalProxyURL string, timeout time.Duration) (*http.Client, error) {
+	if auth.RequiresPoolProxy() && !proxyutil.ValidSOCKS5(auth.ProxyURL) {
+		return nil, cluster.ErrProxyUnavailable
+	}
 	client := &http.Client{Timeout: timeout}
 	proxyURL := strings.TrimSpace(globalProxyURL)
 	if auth != nil && strings.TrimSpace(auth.ProxyURL) != "" {

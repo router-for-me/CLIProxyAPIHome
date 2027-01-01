@@ -7,6 +7,8 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	cpaauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	sdkpluginhost "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginhost"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
@@ -79,8 +81,11 @@ func modelInfosFromAuthMetadata(a *coreauth.Auth, key string) []*ModelInfo {
 		model.ConfigDisplayName = strings.TrimSpace(stringFromMetadataValue(item["config_display_name"]))
 		model.ForceMapping = boolFromMetadataValue(item["force_mapping"])
 		// Recompute endpoint support even when an older credential snapshot contains a declaration.
-		preset := registry.LookupStaticModelInfoByChannel(model.Name, a.Provider)
-		model.SupportsDecisions = !openAICompat && preset != nil && preset.SupportsDecisions
+		if openAICompat {
+			model.SupportsDecisions = false
+		} else {
+			modelconfig.ApplyCatalogCapabilities(&model, a.Provider)
+		}
 		out = append(out, &model)
 	}
 	return out
@@ -296,6 +301,10 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 	if allowConfigModels {
 		configModels = modelInfosFromAuthMetadata(a, homeConfigModelsMetadataKey)
 	}
+	if a.OwnerUserID != nil {
+		// Private accounts use the built-in catalog without plugin discovery.
+		plugins = nil
+	}
 	if plugins != nil {
 		expectedEpoch := registry.GetGlobalRegistry().ClientRegistrationEpoch(a.ID)
 		result := plugins.ModelsForAuth(context.Background(), homeAuthToPluginAuth(a))
@@ -336,16 +345,34 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 			}
 		}
 	case "vertex":
-		models = registry.GetGeminiVertexModels()
-		if len(configModels) > 0 {
+		entry := cpaauth.ResolveCatalogAPIKeyConfig(keys.VertexCompatAPIKey, identity)
+		switch {
+		case len(configModels) > 0:
 			models = configModels
-		} else if entry := cpaauth.ResolveCatalogAPIKeyConfig(keys.VertexCompatAPIKey, identity); entry != nil {
-			if len(entry.Models) > 0 {
-				models = buildVertexCompatConfigModels(entry)
+			modelconfig.ApplyVertexCapabilities(models, entry)
+		case entry != nil && len(entry.Models) > 0:
+			models = buildVertexCompatConfigModels(entry)
+		default:
+			models = registry.GetGeminiVertexModels()
+			if entry == nil && authKind != "apikey" {
+				aliases := cpaauth.OAuthModelAliasesForAuth(a.Attributes, cfg.OAuthModelAlias["vertex"])
+				base := make([]*metadata.ModelInfo, len(models))
+				for i, model := range models {
+					base[i] = model.SDKModel()
+				}
+				expanded := publication.AppendVertexServiceAccountModels(base, a.Attributes, a.Metadata, aliases, time.Now().Unix(), func(name string) *metadata.ThinkingSupport {
+					if preset := registry.LookupStaticModelInfoByChannel(name, "vertex"); preset != nil {
+						return preset.Thinking
+					}
+					return nil
+				})
+				for _, extra := range expanded[len(base):] {
+					models = append(models, registry.ModelFromSDK(extra))
+				}
 			}
-			if authKind == "apikey" {
-				excluded = entry.ExcludedModels
-			}
+		}
+		if entry != nil && authKind == "apikey" {
+			excluded = entry.ExcludedModels
 		}
 	case "antigravity":
 		expectedKey := r.antigravityCapabilityKey(a)
@@ -361,7 +388,7 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 			r.asyncProbeAntigravityCapabilities(context.Background(), a, provider)
 			return
 		}
-		models = applyAntigravityFetchedModelCapabilities(registry.GetAntigravityModels(), hints)
+		models, _ = hints.buildCatalog(registry.GetAntigravityModels(), publication.AntigravityOptions{Business: isAntigravityBusinessAuth(a)})
 	case "claude":
 		models = registry.GetClaudeModels()
 		if len(configModels) > 0 {
@@ -454,7 +481,7 @@ func (r *Runtime) publishModelsForAuth(a *coreauth.Auth, plugins modelPluginSour
 					if modelID == "" {
 						modelID = m.Name
 					}
-					thinking := modelconfig.NormalizeThinkingSupport(m.Thinking)
+					thinking := metadata.NormalizeThinkingSupport(m.Thinking)
 					if thinking == nil && !m.Image {
 						thinking = &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}}
 					}
@@ -592,26 +619,11 @@ func applyExcludedModels(models []*ModelInfo, excluded []string) []*ModelInfo {
 
 	filtered := make([]*ModelInfo, 0, len(models))
 	for _, model := range models {
-		if model != nil && !matchesExcludedModel(patterns, model.ID, model.SourceModelID) {
+		if model != nil && !publication.MatchesExcludedModel(patterns, model.ID, model.SourceModelID) {
 			filtered = append(filtered, model)
 		}
 	}
 	return filtered
-}
-
-// matchesExcludedModel checks normalized exclusion patterns against both names of a route.
-func matchesExcludedModel(patterns []string, publicID, sourceID string) bool {
-	if len(patterns) == 0 {
-		return false
-	}
-	publicID = strings.ToLower(strings.TrimSpace(publicID))
-	sourceID = strings.ToLower(strings.TrimSpace(sourceID))
-	for _, pattern := range patterns {
-		if matchWildcard(pattern, publicID) || (sourceID != "" && sourceID != publicID && matchWildcard(pattern, sourceID)) {
-			return true
-		}
-	}
-	return false
 }
 
 // applyModelPrefixes applies credential prefixes to published models.
@@ -678,47 +690,6 @@ func applyModelPrefixes(models []*ModelInfo, prefix string, forceModelPrefix boo
 		addModel(&clone)
 	}
 	return out
-}
-
-// matchWildcard handles a match wildcard.
-func matchWildcard(pattern, value string) bool {
-	// Keep validation before state changes so failures leave existing data intact.
-	if pattern == "" {
-		return false
-	}
-
-	if !strings.Contains(pattern, "*") {
-		return pattern == value
-	}
-
-	parts := strings.Split(pattern, "*")
-	if prefix := parts[0]; prefix != "" {
-		if !strings.HasPrefix(value, prefix) {
-			return false
-		}
-		value = value[len(prefix):]
-	}
-
-	if suffix := parts[len(parts)-1]; suffix != "" {
-		if !strings.HasSuffix(value, suffix) {
-			return false
-		}
-		value = value[:len(value)-len(suffix)]
-	}
-
-	for i := 1; i < len(parts)-1; i++ {
-		segment := parts[i]
-		if segment == "" {
-			continue
-		}
-		idx := strings.Index(value, segment)
-		if idx < 0 {
-			return false
-		}
-		value = value[idx+len(segment):]
-	}
-
-	return true
 }
 
 type modelEntry interface {
@@ -801,7 +772,9 @@ func buildVertexCompatConfigModels(entry *config.VertexCompatKey) []*ModelInfo {
 	if entry == nil {
 		return nil
 	}
-	return buildConfigModels(entry.Models, "google", "vertex")
+	models := buildConfigModels(entry.Models, "google", "vertex")
+	modelconfig.ApplyVertexCapabilities(models, entry)
+	return models
 }
 
 // buildGeminiConfigModels builds a gemini config models.

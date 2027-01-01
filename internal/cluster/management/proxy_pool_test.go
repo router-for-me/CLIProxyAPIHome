@@ -142,6 +142,50 @@ func TestProxyPoolCreateOmittedEnabledDefaultsTrue(t *testing.T) {
 	if !stored.Enabled {
 		t.Fatal("stored Enabled = false, want true")
 	}
+	if stored.MaxUsers != 0 {
+		t.Fatalf("HTTP proxy max_users = %d, want 0", stored.MaxUsers)
+	}
+}
+
+func TestProxyPoolDefaultMaxUsers(t *testing.T) {
+	t.Parallel()
+
+	handler, closeRepo := newBillingManagementTestHandler(t)
+	defer closeRepo()
+	const path = "/v8/management/proxy/proxy-pools"
+	router := gin.New()
+	router.POST(path, handler.CreateProxyPoolItem)
+	router.POST(path+"/import", handler.ImportProxyPoolItems)
+	for _, req := range []struct{ target, body string }{
+		{path, `{"name":"default","proxy_url":"socks5://192.0.2.1:1080"}`},
+		{path, `{"name":"paused","proxy_url":"socks5h://192.0.2.2:1080","max_users":0}`},
+		{path + "/import", `{"lines":["socks5h://192.0.2.3:1080","socks5://192.0.2.4:1080"]}`},
+		{path + "/import", `{"lines":["socks5://192.0.2.5:1080"],"max_users":0}`},
+	} {
+		resp := performUserManagementRequest(t, router, http.MethodPost, req.target, req.body)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("POST %s status = %d, want 200", req.target, resp.Code)
+		}
+	}
+	records, errList := handler.repo.ListProxyPoolItems(t.Context())
+	if errList != nil {
+		t.Fatal(errList)
+	}
+	want := map[string]int{
+		"socks5://192.0.2.1:1080":  4,
+		"socks5h://192.0.2.2:1080": 0,
+		"socks5h://192.0.2.3:1080": 4,
+		"socks5://192.0.2.4:1080":  4,
+		"socks5://192.0.2.5:1080":  0,
+	}
+	if len(records) != len(want) {
+		t.Fatalf("stored proxies = %d, want %d", len(records), len(want))
+	}
+	for _, record := range records {
+		if capacity, ok := want[record.ProxyURL]; !ok || record.MaxUsers != capacity {
+			t.Errorf("unexpected capacity for %s: max_users = %d", record.ProxyURL, record.MaxUsers)
+		}
+	}
 }
 
 func TestProxyPoolPatchEnabledPreservesExistingFields(t *testing.T) {

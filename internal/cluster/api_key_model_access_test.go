@@ -24,7 +24,7 @@ func newModelAccessCatalogRepository(tb testing.TB, modelCount int) *Repository 
 			tb.Error(errClose)
 		}
 	})
-	if errMigrate := db.AutoMigrate(&APIKeyRecord{}, &ChannelGroupRecord{}, &ChannelGroupDetailRecord{}, &ModelGroupRecord{}, &ModelGroupDetailRecord{}); errMigrate != nil {
+	if errMigrate := db.AutoMigrate(&AuthRecord{}, &UserRecord{}, &APIKeyRecord{}, &ChannelGroupRecord{}, &ChannelGroupDetailRecord{}, &ModelGroupRecord{}, &ModelGroupDetailRecord{}); errMigrate != nil {
 		tb.Fatal(errMigrate)
 	}
 	if errCreate := db.Create(&ModelGroupRecord{ID: 1, GroupName: "catalog"}).Error; errCreate != nil {

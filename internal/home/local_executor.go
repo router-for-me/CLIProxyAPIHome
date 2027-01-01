@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	homeerrors "github.com/router-for-me/CLIProxyAPIHome/internal/errors"
@@ -93,7 +94,7 @@ func (r *Runtime) LocalExecutorRoutes(ctx context.Context, requestedModel string
 			if _, exists := reserved[strings.ToLower(public)]; exists || (requestedModel != "" && requestedModel != public) {
 				continue
 			}
-			if _, exists := routes[public]; exists || matchesExcludedModel(excluded, public, model.ID) {
+			if _, exists := routes[public]; exists || publication.MatchesExcludedModel(excluded, public, model.ID) {
 				continue
 			}
 			model.SourceModelID = model.ID
@@ -116,7 +117,15 @@ func (r *Runtime) AdmitLocalExecutor(ctx context.Context, apiKey, model string, 
 		return false, errAllowed
 	}
 	if !coreauth.NewModelAccess(authIDs, modelIDs, nil).Allows("", model) {
-		return false, nil
+		// The public credential allowlist also excludes all private accounts.
+		// A credential-free executor only needs the original channel/model policy.
+		if _, ok := r.clusterAdapter.(apiKeyModelAccessStore); !ok {
+			return false, nil
+		}
+		policy, errAccess := r.ModelAccessForAPIKey(ctx, apiKey)
+		if errAccess != nil || !policy.Allows("", model) {
+			return false, errAccess
+		}
 	}
 	checkPrice, errPolicy := r.dispatchPriceCheck(ctx, apiKey, model)
 	if errPolicy != nil {

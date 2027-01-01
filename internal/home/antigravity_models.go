@@ -12,7 +12,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +20,7 @@ import (
 	moegojson "github.com/MoeForge/moego/json"
 	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	agauth "github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
@@ -349,22 +349,11 @@ func isCrossRouteAICodePersistedHints(persisted antigravityModelCapabilityHints,
 	return isAICodeActive || persisted.hasAICodeMetadata()
 }
 
-func hasExplicitAntigravityAICodeScopeDenial(auth *coreauth.Auth) bool {
-	if auth == nil {
-		return false
-	}
-	if value, exists := auth.Metadata["aicode_scope_granted"]; exists {
-		granted, _ := value.(bool)
-		return !granted
-	}
-	return false
-}
-
 func antigravityCatalogKnownDenied(auth *coreauth.Auth, cfg *config.Config, mode string) bool {
 	if auth == nil || (mode != config.AntigravityAICodeEndpointModeAuto && mode != config.AntigravityAICodeEndpointModeV1Alpha) {
 		return false
 	}
-	if skipAntigravityAICodeProbeForTOS(auth, cfg) || hasExplicitAntigravityAICodeScopeDenial(auth) {
+	if skipAntigravityAICodeProbeForTOS(auth, cfg) || sdk.AntigravityCatalogScopeDenied(auth.AntigravityCredential(), mode) {
 		return true
 	}
 	refreshToken := sdk.AntigravityRefreshGrant(auth.AntigravityCredential())
@@ -535,7 +524,7 @@ func evictAntigravityAICodeTokenIfMatches(credKey, rejectedSHA256 string, now ti
 }
 
 func ensureAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshToken, proxyURL string) (string, time.Time, antigravityAICodeHTTPStatus, error) {
-	return ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx, credKey, refreshToken, proxyURL, "", false, "")
+	return ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx, credKey, refreshToken, proxyURL, "", nil, false, "")
 }
 
 type aicodeTokenFlightResult struct {
@@ -546,7 +535,7 @@ type aicodeTokenFlightResult struct {
 	mintedFresh bool
 }
 
-func ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx context.Context, credKey, refreshToken, proxyURL, userAgent string, forceRefresh bool, rejectedAICodeTokenSHA256 string) (string, time.Time, antigravityAICodeHTTPStatus, error) {
+func ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx context.Context, credKey, refreshToken, proxyURL, userAgent string, metadata map[string]any, forceRefresh bool, rejectedAICodeTokenSHA256 string) (string, time.Time, antigravityAICodeHTTPStatus, error) {
 	rejectedSHA256 := strings.ToLower(strings.TrimSpace(rejectedAICodeTokenSHA256))
 	hasValidRejected := forceRefresh && isValidAntigravitySHA256Hex(rejectedSHA256)
 
@@ -597,7 +586,7 @@ func ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx context.Context, cre
 			tokenCtx, cancelToken := context.WithTimeout(ctx, antigravityAICodeTokenRequestTimeout)
 			defer cancelToken()
 
-			httpReq, errReq := sdkgrant.NewAntigravityAICodeGrantRequest(tokenCtx, antigravityAICodeTokenEndpoint, refreshToken, userAgent)
+			httpReq, errReq := sdkgrant.NewAntigravityAICodeGrantRequestForMetadata(tokenCtx, antigravityAICodeTokenEndpoint, refreshToken, userAgent, metadata)
 			if errReq != nil {
 				return aicodeTokenFlightResult{status: antigravityAICodeHTTPStatusTransientError}, fmt.Errorf("create aicode token request: %w", errReq)
 			}
@@ -813,7 +802,7 @@ func (r *Runtime) MintAntigravityAICodeTokenWithForceRefresh(ctx context.Context
 		return AntigravityAICodeTokenResult{}, ErrAntigravityAICodePolicyDenied
 	}
 	refreshToken := sdk.AntigravityRefreshGrant(auth.AntigravityCredential())
-	if refreshToken == "" || hasExplicitAntigravityAICodeScopeDenial(auth) {
+	if refreshToken == "" || sdk.AntigravityAICodeScope(auth.Metadata).BlocksAICode() {
 		return AntigravityAICodeTokenResult{}, ErrAntigravityAICodeScopeInsufficient
 	}
 	credKey := antigravityAICodeProbeCredentialKey(auth, refreshToken)
@@ -821,12 +810,15 @@ func (r *Runtime) MintAntigravityAICodeTokenWithForceRefresh(ctx context.Context
 		return AntigravityAICodeTokenResult{}, ErrAntigravityAICodeScopeInsufficient
 	}
 
+	if errProxy := r.coreManager.CheckPrivateProxy(ctx, auth); errProxy != nil {
+		return AntigravityAICodeTokenResult{}, errProxy
+	}
 	proxyURL := r.antigravityModelFetchProxyURLWithConfig(auth, cfg)
 	var tokenUA string
 	if cfg != nil && cfg.Antigravity.UserAgentPlatform != "" {
 		tokenUA = auth.AntigravityUserAgent(cfg)
 	}
-	token, expiresAt, tokStatus, errTok := ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx, credKey, refreshToken, proxyURL, tokenUA, forceRefresh, rejectedAICodeTokenSHA256)
+	token, expiresAt, tokStatus, errTok := ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx, credKey, refreshToken, proxyURL, tokenUA, auth.Metadata, forceRefresh, rejectedAICodeTokenSHA256)
 	if errTok != nil || tokStatus != antigravityAICodeHTTPStatusSuccess {
 		switch tokStatus {
 		case antigravityAICodeHTTPStatusScopeInsufficient:
@@ -927,6 +919,9 @@ func (r *Runtime) antigravityCapabilityKeyForRoute(auth *coreauth.Auth, endpoint
 	}
 	baseKey := fmt.Sprintf("%q/%d/%q/%q/%q/%q/%q", identity, max(auth.CredentialIdentityVersion, 1), grantFP,
 		antigravityProjectID(auth), strings.TrimRight(strings.TrimSpace(endpoint), "/"), strings.TrimSpace(proxy), strings.TrimSpace(userAgent))
+	if track := sdkgrant.AntigravityAccountTrack(auth.Metadata); track != "" {
+		baseKey += "|track=" + track
+	}
 	if authMode := sdk.AntigravityAuthMode(credential); authMode != "" {
 		baseKey += fmt.Sprintf("|auth_mode=%q", authMode)
 	}
@@ -1528,7 +1523,7 @@ func (r *Runtime) lookupVerifiedPriorAICodeMetadata(ctx context.Context, auth *c
 }
 
 func (r *Runtime) probeAntigravityAICodeControlPlane(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, mode, proxyURL, userAgent string) (*sdkgrant.AICodeConfigResponse, *sdkgrant.AICodeLicensesResponse, string, antigravityAICodeProbeOutcome, antigravityAICodeLicenseOutcome) {
-	if skipAntigravityAICodeProbeForTOS(auth, cfg) || hasExplicitAntigravityAICodeScopeDenial(auth) {
+	if skipAntigravityAICodeProbeForTOS(auth, cfg) || sdk.AntigravityCatalogScopeDenied(auth.AntigravityCredential(), mode) {
 		return nil, nil, "", antigravityAICodeProbeStrictDenial, antigravityAICodeLicenseNotAttempted
 	}
 	if auth == nil {
@@ -1551,7 +1546,7 @@ func (r *Runtime) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	if cfg != nil && cfg.Antigravity.UserAgentPlatform != "" {
 		tokenUA = userAgent
 	}
-	aicodeToken, _, tokStatus, errTok := ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx, credKey, refreshToken, proxyURL, tokenUA, false, "")
+	aicodeToken, _, tokStatus, errTok := ensureAntigravityAICodeAccessTokenWithForceRefresh(ctx, credKey, refreshToken, proxyURL, tokenUA, auth.Metadata, false, "")
 	if errTok != nil || tokStatus != antigravityAICodeHTTPStatusSuccess || aicodeToken == "" {
 		if tokStatus == antigravityAICodeHTTPStatusScopeInsufficient {
 			return nil, nil, "", antigravityAICodeProbeScopeCooldown, antigravityAICodeLicenseNotAttempted
@@ -1649,6 +1644,9 @@ func (r *Runtime) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 func (r *Runtime) probeAntigravityModelCatalog(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, aicodeMode string, baseURLs []string, proxyURL, accessToken, userAgent, cacheKey, routeFP, snapshotRouteFP string) (antigravityModelCapabilityHints, antigravityProbeStatus, bool) {
 	if antigravityCatalogKnownDenied(auth, cfg, aicodeMode) {
 		return antigravityModelCapabilityHints{}, antigravityProbeStatusAuthError, true
+	}
+	if auth.RequiresPoolProxy() && (r == nil || auth.ProxyURL != proxyURL || r.coreManager.CheckPrivateProxy(ctx, auth) != nil) {
+		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError, false
 	}
 	aicodeTargetURL, _ := resolveAntigravityAICodeProbeBaseURL(auth.AntigravityCredential())
 	v1internalURLs := sdk.FilterAntigravityNonAICodeBaseURLs(baseURLs, aicodeTargetURL, antigravityModelBaseURLDaily)
@@ -2005,8 +2003,6 @@ func (r *Runtime) fetchAntigravityModelCapabilityHintsWithStatus(ctx context.Con
 				}
 			}
 			hints.ModelEnums = nil
-			hints.ThinkingGroups = nil
-			hints.ThinkingWebSearch = nil
 			current.aicodeUnconfirmed = enumEnabled && hints.hasAICodeMetadata()
 			current.aicodeMetadataRevoked = suppressAICodeMetadata
 			current.hydratedFromPersisted = false
@@ -2191,164 +2187,6 @@ func (r *Runtime) antigravityModelFetchProxyURLWithConfig(auth *coreauth.Auth, c
 	return ""
 }
 
-func applyAntigravityFetchedModelCapabilities(models []*ModelInfo, hints antigravityModelCapabilityHints) []*ModelInfo {
-	if len(models) == 0 || len(hints.WebSearchModelIDs) == 0 {
-		return models
-	}
-	for _, model := range models {
-		if model == nil {
-			continue
-		}
-		modelID := sdkgrant.NormalizeAntigravityModelID(model.ID)
-		if _, ok := hints.WebSearchModelIDs[modelID]; !ok {
-			continue
-		}
-		if model.NativeCapabilities != nil && model.NativeCapabilities.WebSearch != nil && !*model.NativeCapabilities.WebSearch {
-			continue
-		}
-		var capabilities registry.NativeCapabilities
-		if model.NativeCapabilities != nil {
-			capabilities = *model.NativeCapabilities
-		}
-		enabled := true
-		capabilities.WebSearch = &enabled
-		model.NativeCapabilities = &capabilities
-	}
-	return models
-}
-
-func filterAntigravityModels(models []*ModelInfo, hints antigravityModelCapabilityHints) []*ModelInfo {
-	filtered := make([]*ModelInfo, 0, len(models))
-	for _, model := range models {
-		if model != nil {
-			if _, ok := hints.ModelIDs[sdkgrant.NormalizeAntigravityModelID(model.ID)]; ok {
-				filtered = append(filtered, model)
-			}
-		}
-	}
-	return filtered
-}
-
-func cloneAntigravityModelInfo(src *ModelInfo) *ModelInfo {
-	if src == nil {
-		return nil
-	}
-	cp := *src
-	cp.Providers = slices.Clone(src.Providers)
-	cp.SupportedGenerationMethods = slices.Clone(src.SupportedGenerationMethods)
-	cp.SupportedParameters = slices.Clone(src.SupportedParameters)
-	cp.SupportedInputModalities = slices.Clone(src.SupportedInputModalities)
-	cp.SupportedOutputModalities = slices.Clone(src.SupportedOutputModalities)
-	if src.Thinking != nil {
-		thinkingCopy := *src.Thinking
-		thinkingCopy.Levels = slices.Clone(src.Thinking.Levels)
-		thinkingCopy.Modes = slices.Clone(src.Thinking.Modes)
-		cp.Thinking = &thinkingCopy
-	}
-	if src.NativeCapabilities != nil {
-		capsCopy := *src.NativeCapabilities
-		if src.NativeCapabilities.WebSearch != nil {
-			ws := *src.NativeCapabilities.WebSearch
-			capsCopy.WebSearch = &ws
-		}
-		cp.NativeCapabilities = &capsCopy
-	}
-	return &cp
-}
-
-func cloneAntigravityModelInfos(models []*ModelInfo) []*ModelInfo {
-	out := make([]*ModelInfo, 0, len(models))
-	for _, model := range models {
-		if cloned := cloneAntigravityModelInfo(model); cloned != nil {
-			out = append(out, cloned)
-		}
-	}
-	return out
-}
-
-func setAntigravityModelWebSearch(model *ModelInfo, enabled bool) {
-	if model == nil || !enabled {
-		return
-	}
-	if model.NativeCapabilities != nil && model.NativeCapabilities.WebSearch != nil && !*model.NativeCapabilities.WebSearch {
-		return
-	}
-	var capabilities registry.NativeCapabilities
-	if model.NativeCapabilities != nil {
-		capabilities = *model.NativeCapabilities
-	}
-	ws := true
-	capabilities.WebSearch = &ws
-	model.NativeCapabilities = &capabilities
-}
-
-func synthesizeAntigravityDeprecatedModelInfos(models, staticModels []*ModelInfo, hints antigravityModelCapabilityHints, excluded []string, business bool) []*ModelInfo {
-	if hints.ModelIDs == nil || len(hints.DeprecatedModelReroutes) == 0 {
-		return models
-	}
-	byID := make(map[string]*ModelInfo, len(models))
-	for _, m := range models {
-		if m != nil {
-			byID[sdkgrant.NormalizeAntigravityModelID(m.ID)] = m
-		}
-	}
-	staticByID := make(map[string]*ModelInfo, len(staticModels))
-	for _, m := range staticModels {
-		if m != nil {
-			staticByID[sdkgrant.NormalizeAntigravityModelID(m.ID)] = m
-		}
-	}
-	oldIDs := make([]string, 0, len(hints.DeprecatedModelReroutes))
-	for oldID := range hints.DeprecatedModelReroutes {
-		oldIDs = append(oldIDs, oldID)
-	}
-	slices.Sort(oldIDs)
-	for _, oldID := range oldIDs {
-		normOld := sdkgrant.NormalizeAntigravityModelID(oldID)
-		if normOld == "" || (!business && isAntigravityBusinessModel(normOld)) || antigravityCatalogModelExcluded(normOld, excluded) {
-			continue
-		}
-		if _, alreadyPresent := byID[normOld]; alreadyPresent {
-			continue
-		}
-		targetID, _, ok := hints.ResolveDeprecatedModel(normOld)
-		if !ok || targetID == "" {
-			continue
-		}
-		normTarget := sdkgrant.NormalizeAntigravityModelID(targetID)
-		if _, targetAvailable := hints.ModelIDs[normTarget]; !targetAvailable || antigravityCatalogModelExcluded(normTarget, excluded) {
-			continue
-		}
-		if _, listed := hints.CatalogModels[normTarget]; isAntigravityBusinessModel(normTarget) && (!business || !listed) {
-			continue
-		}
-		_, wsTarget := hints.WebSearchModelIDs[normTarget]
-		_, wsOld := hints.WebSearchModelIDs[normOld]
-		hasWS := wsTarget || wsOld
-		var created *ModelInfo
-		if base := byID[normTarget]; base != nil {
-			created = cloneAntigravityModelInfo(base)
-		} else if staticTarget := staticByID[normTarget]; staticTarget != nil {
-			created = cloneAntigravityModelInfo(staticTarget)
-		} else if staticOld := staticByID[normOld]; staticOld != nil {
-			created = cloneAntigravityModelInfo(staticOld)
-		} else {
-			continue
-		}
-		created.ID = normOld
-		created.Description = ""
-		created.Name = normOld
-		created.SourceModelID = normTarget
-		if created.DisplayName != "" {
-			created.DisplayName = normOld
-		}
-		setAntigravityModelWebSearch(created, hasWS)
-		models = append(models, created)
-		byID[normOld] = created
-	}
-	return models
-}
-
 func (r *Runtime) antigravityModelsForHints(auth *coreauth.Auth, hints antigravityModelCapabilityHints) []*ModelInfo {
 	r.cfgMu.RLock()
 	cfg := r.cfg
@@ -2368,30 +2206,27 @@ func (r *Runtime) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 			excluded = strings.Split(val, ",")
 		}
 	}
-	business := isAntigravityBusinessAuth(auth)
-	staticModels := registry.GetAntigravityModels()
-	baseModels := staticModels
-	var candidateModels []*ModelInfo
-	if hints.ModelIDs != nil {
-		baseModels = filterAntigravityModels(staticModels, hints)
-		baseModels = slices.DeleteFunc(baseModels, func(model *ModelInfo) bool {
-			id := sdkgrant.NormalizeAntigravityModelID(model.ID)
-			_, listed := hints.CatalogModels[id]
-			return isAntigravityBusinessModel(id) && (!business || !listed)
-		})
-		baseModels = appendDistinctModels(baseModels, hints.publicCatalogModels(business))
-		candidateModels = cloneAntigravityModelInfos(baseModels)
-		candidateModels = synthesizeAntigravityDeprecatedModelInfos(candidateModels, staticModels, hints, nil, business)
-		baseModels = synthesizeAntigravityDeprecatedModelInfos(baseModels, staticModels, hints, excluded, business)
-	} else {
-		candidateModels = cloneAntigravityModelInfos(baseModels)
+	// Reserve explicit alias targets during family synthesis. Home applies the
+	// actual aliases once, after plugin models join the catalog, for force-mapping.
+	var reserved []config.OAuthModelAlias
+	if channel := sdk.OAuthModelAliasChannel("antigravity", authKind); channel != "" {
+		var attrs map[string]string
+		if auth != nil {
+			attrs = auth.Attributes
+		}
+		for _, alias := range sdk.OAuthModelAliasesForAuth(attrs, cfg.OAuthModelAlias[channel]) {
+			if !strings.EqualFold(alias.Name, alias.Alias) {
+				reserved = append(reserved, config.OAuthModelAlias{Alias: alias.Alias})
+			}
+		}
 	}
-	baseModels = applyAntigravityFetchedModelCapabilities(baseModels, hints)
-	baseModels = appendDistinctModels(baseModels, r.pluginModelsForProvider("antigravity"))
+	baseModels, candidateModels := hints.buildCatalog(registry.GetAntigravityModels(), publication.AntigravityOptions{
+		Business: isAntigravityBusinessAuth(auth), Excluded: excluded, Aliases: reserved,
+	})
+	plugins := r.pluginModelsForProvider("antigravity")
+	baseModels = appendDistinctModels(baseModels, plugins)
 	models, _ := applyOAuthModelConfig(cfg, "antigravity", authKind, baseModels, excluded, auth)
-	candidateModels = applyAntigravityFetchedModelCapabilities(candidateModels, hints)
-	candidateModels = appendDistinctModels(candidateModels, r.pluginModelsForProvider("antigravity"))
-	_, candidates := applyOAuthModelConfig(cfg, "antigravity", authKind, candidateModels, nil, auth)
+	candidates := applyOAuthSettings(cfg, "antigravity", authKind, appendDistinctModels(candidateModels, plugins))
 	var prefix string
 	if auth != nil {
 		prefix = auth.Prefix
@@ -2417,7 +2252,8 @@ func antigravityAuthModelSettingsEqual(a, b *coreauth.Auth) bool {
 		// Legacy tokenless projections use the same model settings as OAuth.
 		(a.AuthKind() == coreauth.AuthKindAPIKey) == (b.AuthKind() == coreauth.AuthKindAPIKey) &&
 		sdk.AntigravityAuthMode(a.AntigravityCredential()) == sdk.AntigravityAuthMode(b.AntigravityCredential()) &&
-		hasExplicitAntigravityAICodeScopeDenial(a) == hasExplicitAntigravityAICodeScopeDenial(b) &&
+		sdk.AntigravityAICodeScope(a.Metadata) == sdk.AntigravityAICodeScope(b.Metadata) &&
+		sdkgrant.AntigravityAccountTrack(a.Metadata) == sdkgrant.AntigravityAccountTrack(b.Metadata) &&
 		maps.Equal(a.Attributes, b.Attributes)
 }
 

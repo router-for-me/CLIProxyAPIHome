@@ -213,6 +213,8 @@ func concurrencyModelLimits(state cluster.CredentialConcurrencyState) map[string
 
 func respondConcurrencyPolicyError(c *gin.Context, errValue error) {
 	switch {
+	case errors.Is(errValue, cluster.ErrProxyCapacity):
+		respondError(c, http.StatusConflict, "proxy_unavailable", nil)
 	case errors.Is(errValue, cluster.ErrConcurrencyCredentialNotFound):
 		respondError(c, http.StatusNotFound, "not_found", errValue)
 	case errors.Is(errValue, cluster.ErrCredentialVersionConflict):

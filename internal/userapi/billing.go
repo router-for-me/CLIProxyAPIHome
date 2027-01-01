@@ -36,6 +36,7 @@ func (h *Handler) CurrentUserBillingOverview(c *gin.Context) {
 		From:        from,
 		ToExclusive: to,
 		UserID:      &user.ID,
+		UserReport:  true,
 	})
 	if errOverview != nil {
 		respondError(c, http.StatusInternalServerError, "billing_overview_load_failed", errOverview)
@@ -94,10 +95,14 @@ func currentUserBillingOverviewResponse(user *cluster.UserRecord, overview clust
 		currentBalance = user.Credits
 	}
 	return gin.H{
-		"current_balance": currentBalance,
-		"today_spend":     overview.TotalChargeAmount,
-		"month_spend":     overview.TotalChargeAmount,
-		"top_models":      currentUserBillingTopItemsResponse(overview.TopModels),
+		"current_balance":      currentBalance,
+		"total_usage_amount":   overview.TotalUsageAmount,
+		"public_usage_amount":  overview.PublicUsageAmount,
+		"private_usage_amount": overview.PrivateUsageAmount,
+		"debited_amount":       overview.DebitedAmount,
+		"today_spend":          overview.TotalChargeAmount,
+		"month_spend":          overview.TotalChargeAmount,
+		"top_models":           currentUserBillingTopItemsResponse(overview.TopModels),
 	}
 }
 
@@ -119,15 +124,18 @@ func currentUserBillingChargeResponse(record *cluster.BillingChargeRecord) gin.H
 		return gin.H{}
 	}
 	return gin.H{
-		"id":            record.ID,
-		"created_at":    record.CreatedAt,
-		"provider":      record.Provider,
-		"model":         record.Model,
-		"input_tokens":  record.InputTokens,
-		"output_tokens": record.OutputTokens,
-		"amount":        record.Amount,
-		"balance_after": record.BalanceAfter,
-		"request_id":    record.RequestID,
+		"id":             record.ID,
+		"created_at":     record.CreatedAt,
+		"provider":       record.Provider,
+		"model":          record.Model,
+		"input_tokens":   record.InputTokens,
+		"output_tokens":  record.OutputTokens,
+		"amount":         record.Amount,
+		"billing_scope":  record.BillingScope,
+		"key_type":       record.KeyType,
+		"debited_amount": record.DebitedAmount(),
+		"balance_after":  record.BalanceAfter,
+		"request_id":     record.RequestID,
 	}
 }
 

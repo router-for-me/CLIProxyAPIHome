@@ -166,10 +166,17 @@ func (r *Repository) ReconcileProviderAuths(ctx context.Context, key string, nex
 		checker = ConcurrencyCredentialReferenceChecker{}
 	}
 	return withConcurrencyTransaction(ctx, db, func(tx *gorm.DB) error {
+		batchCtx, checkCapacity, errCapacity := beginPublicProxyEdit(ctx, tx, true)
+		if errCapacity != nil {
+			return errCapacity
+		}
 		if _, errGate := lockConcurrencyActivationGate(tx); errGate != nil {
 			return errGate
 		}
-		return mapCredentialConcurrencyOrphan(r.reconcileProviderAuthsWithLockedActivationGateTx(ctx, tx, key, next, checker))
+		if errReconcile := r.reconcileProviderAuthsWithLockedActivationGateTx(batchCtx, tx, key, next, checker); errReconcile != nil {
+			return mapCredentialConcurrencyOrphan(errReconcile)
+		}
+		return checkCapacity()
 	})
 }
 

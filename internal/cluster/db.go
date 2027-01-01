@@ -301,6 +301,9 @@ func runCustomMigrations(db *gorm.DB) error {
 		{name: "migrate_billing_overview_indexes", run: migrateBillingOverviewIndexes},
 		{name: "migrate_billing_import_indexes", run: migrateBillingImportIndexes},
 		{name: "migrate_certificate_fingerprints", run: migrateCertificateFingerprints},
+		{name: "migrate_proxy_health", run: func(tx *gorm.DB) error {
+			return tx.Exec("UPDATE proxy_pool SET health_status = last_test_result WHERE health_status = 'untested' AND last_test_result IN ('passed','failed') AND consecutive_failures = 0").Error
+		}},
 		{name: "migrate_api_key_channels", run: migrateAPIKeyChannels},
 		{name: "migrate_api_key_model_groups", run: migrateAPIKeyModelGroups},
 		{name: "migrate_model_group_detail_channels", run: migrateModelGroupDetailChannels},

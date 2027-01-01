@@ -178,6 +178,7 @@ type DispatchResponsePreparer func(*DispatchResult) (unaccounted []byte, account
 
 // DispatchConcurrencyContext carries the request's entry protocol and admission context.
 type DispatchConcurrencyContext struct {
+	callerAPIKey       string
 	EntryProtocol      string
 	Stream             bool
 	RequestID          string
@@ -284,7 +285,7 @@ func NewRuntime(cfg *config.Config) (*Runtime, error) {
 	coreManager.SetRoundTripperProvider(newDefaultRoundTripperProvider())
 	coreManager.SetConfig(cfg)
 	coreManager.SetOAuthModelAlias(cfg.OAuthModelAlias)
-	pluginHost := newPluginHostForRuntime(cfg)
+	pluginHost := newPluginHostForRuntime()
 
 	accessManager := access.NewManager()
 
@@ -1014,6 +1015,7 @@ func (r *Runtime) dispatchForAPIKey(ctx context.Context, reqModel string, header
 		return nil, errPolicy
 	}
 	opts.CheckTarget = checkPrice
+	concurrencyCtx.callerAPIKey = apiKey
 	result, errDispatch := r.dispatchWithOptions(ctx, reqModel, opts, concurrencyCtx)
 	return result, r.withModelAliasHint(ctx, errDispatch, reqModel, apiKey)
 }
@@ -1179,6 +1181,25 @@ func (r *Runtime) dispatchWithOptions(ctx context.Context, reqModel string, opts
 		}
 
 		auth := decision.Auth
+		if auth.OwnerUserID != nil {
+			verifier, ok := r.clusterAdapter.(interface {
+				VerifyPrivateDispatch(context.Context, string, *coreauth.Auth) error
+			})
+			if !ok || concurrencyCtx.callerAPIKey == "" {
+				return nil, &coreauth.Error{Code: "auth_unavailable", Message: "Credential unavailable", HTTPStatus: http.StatusServiceUnavailable}
+			}
+			if errVerify := verifier.VerifyPrivateDispatch(ctx, concurrencyCtx.callerAPIKey, auth); errVerify != nil {
+				return nil, errVerify
+			}
+		} else if guard, ok := r.clusterAdapter.(interface {
+			VerifyPublicDispatch(context.Context, *coreauth.Auth) error
+		}); ok {
+			if errVerify := guard.VerifyPublicDispatch(ctx, auth); errVerify != nil {
+				return nil, errVerify
+			}
+		} else if auth.PoolProxyID != "" {
+			return nil, &coreauth.Error{Code: "auth_unavailable", Message: "Credential unavailable", HTTPStatus: http.StatusServiceUnavailable}
+		}
 		upstreamModel := strings.TrimSpace(decision.UpstreamModel)
 		if upstreamModel == "" {
 			upstreamModel = strings.TrimSpace(reqModel)

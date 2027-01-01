@@ -14,7 +14,6 @@ import (
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
-	"github.com/router-for-me/CLIProxyAPIHome/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 )
 
@@ -71,25 +70,6 @@ func performOAuthStatusRequest(t *testing.T, handler http.Handler, state string)
 	return body
 }
 
-func TestDeviceFlowAuthView(t *testing.T) {
-	url, code, errView := deviceFlowAuthView("https://auth.example/complete", "https://auth.example/verify", "ABCD")
-	if errView != nil || url != "https://auth.example/complete" || code != "ABCD" {
-		t.Fatalf("complete URI view = %q %q %v", url, code, errView)
-	}
-
-	url, code, errView = deviceFlowAuthView("", "https://auth.example/verify", "ABCD")
-	if errView != nil || url != "https://auth.example/verify" || code != "ABCD" {
-		t.Fatalf("verification URI view = %q %q %v", url, code, errView)
-	}
-
-	if _, _, errView = deviceFlowAuthView("", "https://auth.example/verify", ""); errView == nil {
-		t.Fatal("expected error when verification URI has no user code")
-	}
-	if _, _, errView = deviceFlowAuthView("", "", "ABCD"); errView == nil {
-		t.Fatal("expected error when both verification URLs are empty")
-	}
-}
-
 func TestOAuthAuthorizationURLMatchesStoredSession(t *testing.T) {
 	db, cleanup := openManagementLogTestDB(t)
 	defer cleanup()
@@ -134,7 +114,7 @@ func TestOAuthAuthorizationURLMatchesStoredSession(t *testing.T) {
 	}
 }
 
-func TestRequestAntigravityTokenUsesPKCES256AndAllSixScopes(t *testing.T) {
+func TestRequestAntigravityTokenUsesUnifiedOAuthAndPKCES256(t *testing.T) {
 	db, cleanup := openManagementLogTestDB(t)
 	defer cleanup()
 
@@ -173,18 +153,8 @@ func TestRequestAntigravityTokenUsesPKCES256AndAllSixScopes(t *testing.T) {
 	if challenge == "" {
 		t.Fatal("code_challenge missing from Antigravity auth URL")
 	}
-	scopes := strings.Fields(query.Get("scope"))
-	if len(scopes) != 6 {
-		t.Fatalf("antigravity scope count = %d (%v), want 6", len(scopes), scopes)
-	}
-	hasAICodeScope := false
-	for _, scope := range scopes {
-		if scope == antigravity.AICodeScope {
-			hasAICodeScope = true
-		}
-	}
-	if !hasAICodeScope {
-		t.Fatalf("antigravity auth URL scopes = %v, missing %q", scopes, antigravity.AICodeScope)
+	if got := query.Get("scope"); got != "https://www.googleapis.com/auth/flexible-api" {
+		t.Fatalf("unexpected Unified OAuth scope: %q", got)
 	}
 
 	// Verify code_verifier is persisted in OAuth session and matches S256 challenge.
@@ -195,6 +165,9 @@ func TestRequestAntigravityTokenUsesPKCES256AndAllSixScopes(t *testing.T) {
 	sessionData, errData := cluster.OAuthSessionData(sessionRecord)
 	if errData != nil {
 		t.Fatalf("OAuthSessionData() error = %v", errData)
+	}
+	if sessionData["oauth_client"] != "unified" {
+		t.Fatal("session did not preserve the Unified OAuth client")
 	}
 	verifier := stringFromAny(sessionData["code_verifier"])
 	if verifier == "" {
@@ -209,7 +182,8 @@ func TestRequestAntigravityTokenUsesPKCES256AndAllSixScopes(t *testing.T) {
 	// Verify token exchange passes code_verifier in form body.
 	previousTransport := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = previousTransport })
-	var gotVerifier string
+	var gotVerifier, projectTrack string
+	var scopedRefresh bool
 	http.DefaultTransport = antigravityLoginTransport(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.String() {
 		case "https://oauth2.googleapis.com/token":
@@ -221,7 +195,12 @@ func TestRequestAntigravityTokenUsesPKCES256AndAllSixScopes(t *testing.T) {
 			if errParse != nil {
 				return nil, errParse
 			}
-			gotVerifier = form.Get("code_verifier")
+			switch form.Get("grant_type") {
+			case "authorization_code":
+				gotVerifier = form.Get("code_verifier")
+			case "refresh_token":
+				scopedRefresh = len(strings.Fields(form.Get("scope"))) == 6 && strings.Contains(form.Get("scope"), "https://www.googleapis.com/auth/aicode")
+			}
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     make(http.Header),
@@ -236,6 +215,7 @@ func TestRequestAntigravityTokenUsesPKCES256AndAllSixScopes(t *testing.T) {
 				Request:    req,
 			}, nil
 		case "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist":
+			projectTrack = req.Header.Get("X-Aicode-Account-Track")
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     make(http.Header),
@@ -252,8 +232,15 @@ func TestRequestAntigravityTokenUsesPKCES256AndAllSixScopes(t *testing.T) {
 		}
 	})
 
-	if errExchange := handler.exchangeBrowserCallback(context.Background(), "antigravity", payload.State, "auth-code-123", sessionData); errExchange != nil {
+	if errExchange := handler.exchangeBrowserCallback(context.Background(), sessionRecord, "auth-code-123", sessionData); errExchange != nil {
 		t.Fatalf("exchangeBrowserCallback() error = %v", errExchange)
+	}
+	if !scopedRefresh || projectTrack != "consumer" {
+		t.Fatalf("scoped refresh = %v, project track = %q", scopedRefresh, projectTrack)
+	}
+	stored, errList := repo.ListAuths(t.Context())
+	if errList != nil || len(stored) != 1 || stored[0].Metadata["oauth_client"] != "unified" || stored[0].Metadata["aicode_scope_granted"] != true {
+		t.Fatalf("Unified login metadata was not persisted: count=%d err=%v", len(stored), errList)
 	}
 	if gotVerifier != verifier {
 		t.Fatal("token exchange used a different PKCE verifier")
@@ -281,7 +268,7 @@ func TestAntigravityCallbackRejectsUnverifiedIdentity(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	})
-	if err := h.exchangeBrowserCallback(t.Context(), "antigravity", "fixture-state", "code", map[string]any{"code_verifier": "verifier"}); err == nil {
+	if err := h.exchangeBrowserCallback(t.Context(), &cluster.OAuthSessionRecord{Provider: "antigravity", State: "fixture-state"}, "code", map[string]any{"code_verifier": "verifier"}); err == nil {
 		t.Fatal("stored an unverified login")
 	}
 	if !checkedIdentity {

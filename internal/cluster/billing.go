@@ -24,6 +24,9 @@ const (
 	BillingBalanceTypeRecharge = "recharge"
 	BillingBalanceTypeDeduct   = "deduct"
 
+	BillingScopeStandard = "standard"
+	BillingScopePrivate  = "private"
+
 	BillingPriceSourceManual  = "manual"
 	BillingPriceSourceDefault = "default"
 	BillingPriceSourceSync    = "sync"
@@ -35,6 +38,8 @@ const (
 	BillingModelSourceResponse       = "response"
 	BillingReportTimezoneUTC         = "UTC"
 	billingSettingsKVKey             = "billing.settings"
+
+	privateBillingPolicyLockKey int64 = 749327842680272319
 
 	billingIDRandomBytes    = 12
 	billingOverviewTopLimit = 10
@@ -55,6 +60,7 @@ const (
 var (
 	ErrBillingDuplicateModelPrice = errors.New("billing model price already exists")
 	ErrBillingInvalidModelPrice   = errors.New("invalid billing model price")
+	ErrBillingSettingsConflict    = errors.New("billing settings changed during update")
 )
 
 type BillingModelPriceRecord struct {
@@ -99,23 +105,25 @@ type BillingBalanceRecord struct {
 func (BillingBalanceRecord) TableName() string { return "billing_balance_record" }
 
 type BillingChargeRecord struct {
-	ID            string  `gorm:"column:id;primaryKey;index:idx_billing_charge_time_order,priority:2,sort:desc"`
-	UsageID       uint    `gorm:"column:usage_id;not null;uniqueIndex"`
-	PayloadHash   string  `gorm:"column:payload_hash;not null;uniqueIndex"`
-	UserID        *uint   `gorm:"column:user_id;index:idx_billing_charge_user_time,priority:1"`
-	APIKeyID      *uint   `gorm:"column:api_key_id;index"`
-	APIKeyLabel   string  `gorm:"column:api_key_label"`
-	APIKeyMasked  string  `gorm:"column:api_key_masked"`
-	Provider      string  `gorm:"column:provider;index:idx_billing_charge_provider_model_time,priority:1"`
-	Model         string  `gorm:"column:model;index:idx_billing_charge_provider_model_time,priority:2"`
-	OriginalModel string  `gorm:"column:original_model"`
-	ActualModel   string  `gorm:"column:actual_model"`
-	RequestID     string  `gorm:"column:request_id;index"`
-	Endpoint      string  `gorm:"column:endpoint;index"`
-	InputTokens   int64   `gorm:"column:input_tokens;not null;default:0"`
-	OutputTokens  int64   `gorm:"column:output_tokens;not null;default:0"`
-	CacheTokens   int64   `gorm:"column:cache_tokens;not null;default:0"`
-	Amount        float64 `gorm:"column:amount;not null;default:0"`
+	ID            string     `gorm:"column:id;primaryKey;index:idx_billing_charge_time_order,priority:2,sort:desc"`
+	UsageID       uint       `gorm:"column:usage_id;not null;uniqueIndex"`
+	PayloadHash   string     `gorm:"column:payload_hash;not null;uniqueIndex"`
+	UserID        *uint      `gorm:"column:user_id;index:idx_billing_charge_user_time,priority:1"`
+	APIKeyID      *uint      `gorm:"column:api_key_id;index"`
+	APIKeyLabel   string     `gorm:"column:api_key_label"`
+	APIKeyMasked  string     `gorm:"column:api_key_masked"`
+	KeyType       APIKeyType `gorm:"column:key_type;size:16;not null;default:''"`
+	BillingScope  string     `gorm:"column:billing_scope;size:16;not null;default:standard"`
+	Provider      string     `gorm:"column:provider;index:idx_billing_charge_provider_model_time,priority:1"`
+	Model         string     `gorm:"column:model;index:idx_billing_charge_provider_model_time,priority:2"`
+	OriginalModel string     `gorm:"column:original_model"`
+	ActualModel   string     `gorm:"column:actual_model"`
+	RequestID     string     `gorm:"column:request_id;index"`
+	Endpoint      string     `gorm:"column:endpoint;index"`
+	InputTokens   int64      `gorm:"column:input_tokens;not null;default:0"`
+	OutputTokens  int64      `gorm:"column:output_tokens;not null;default:0"`
+	CacheTokens   int64      `gorm:"column:cache_tokens;not null;default:0"`
+	Amount        float64    `gorm:"column:amount;not null;default:0"`
 	// BaseAmount is the list value before the user billing multiplier; summing it
 	// by AuthIndex values credential output independently of customer discounts.
 	BaseAmount        float64 `gorm:"column:base_amount;not null;default:0"`
@@ -127,6 +135,8 @@ type BillingChargeRecord struct {
 	CostDiagnostic    string  `gorm:"column:cost_diagnostic;not null;default:'';index"`
 	PriceSnapshot     JSONB   `gorm:"column:price_snapshot;not null"`
 	RequestSummary    string  `gorm:"column:request_summary;type:text"`
+	// Set only when projecting a legacy charge for display.
+	CostDiagnosticInferred bool `gorm:"-" json:"-"`
 	// Display-only cache split filled by ListBillingCharges from the linked usage
 	// row's v2 token accounting; nil when the split is unknown.
 	CacheReadTokens  *int64 `gorm:"-"`
@@ -142,6 +152,11 @@ type BillingChargeRecord struct {
 }
 
 func (BillingChargeRecord) TableName() string { return "billing_charge" }
+
+// DebitedAmount returns the actual debit, including zero for unlimited accounts.
+func (c *BillingChargeRecord) DebitedAmount() float64 {
+	return billingRoundAmount(c.BalanceBefore - c.BalanceAfter)
+}
 
 type BillingModelPriceUpdate struct {
 	Provider                   string
@@ -198,11 +213,17 @@ type BillingOverviewQuery struct {
 	UserID      *uint
 	Provider    string
 	Model       string
+	// UserReport ranks models by usage and omits admin-only aggregations.
+	UserReport bool
 }
 
 type BillingOverview struct {
 	Range               BillingRange
 	TotalChargeAmount   float64
+	TotalUsageAmount    float64
+	PrivateUsageAmount  float64
+	PublicUsageAmount   float64
+	DebitedAmount       float64
 	TotalRechargeAmount float64
 	TotalDeductAmount   float64
 	TotalBalance        float64
@@ -265,6 +286,7 @@ type BillingChargeQuery struct {
 	UserID      *uint
 	Provider    string
 	Model       string
+	rankByUsage bool
 	// AuthIndex filters charges by the serving credential.
 	AuthIndex string
 	// CostDiagnostic filters charges by diagnostic; "any" matches every non-empty diagnostic.
@@ -302,9 +324,10 @@ type BillingPriceSnapshot struct {
 	ResponseTierFallback       bool               `json:"response_tier_fallback"`
 	OutboundServiceTier        string             `json:"outbound_service_tier,omitempty"`
 	// FailedRequest marks a failed request billed for consumed tokens only.
-	FailedRequest  bool   `json:"failed_request,omitempty"`
-	FailStatusCode int    `json:"fail_status_code,omitempty"`
-	CostDiagnostic string `json:"cost_diagnostic,omitempty"`
+	FailedRequest            bool   `json:"failed_request,omitempty"`
+	FailStatusCode           int    `json:"fail_status_code,omitempty"`
+	CostDiagnostic           string `json:"cost_diagnostic,omitempty"`
+	chargePrivateCredentials bool
 }
 
 type BillingSettings struct {
@@ -317,21 +340,36 @@ type BillingSettings struct {
 	// PublicModelPricing exposes model price ladders and availability metrics on
 	// the unauthenticated public catalog endpoint (/user/models) when enabled.
 	PublicModelPricing bool `json:"public_model_pricing"`
+	// Private credentials are metered at list price without consuming credits by default.
+	ChargePrivateCredentials bool `json:"charge_private_credentials"`
+	privateBillingChanges    []time.Time
+}
+
+// CPA timestamps usage at request start. Rewind only changes after that instant
+// so a delayed report or long stream keeps the policy it started under.
+func (s BillingSettings) chargePrivateAt(at time.Time) bool {
+	charge := s.ChargePrivateCredentials
+	for i := len(s.privateBillingChanges) - 1; i >= 0 && at.Before(s.privateBillingChanges[i]); i-- {
+		charge = !charge
+	}
+	return charge
 }
 
 // Legacy rows persisted false even though dispatch never enforced the gate.
 type storedBillingSettings struct {
 	BillingSettings
-	UnpricedPolicySet   *bool `json:"unpriced_policy_set"`
-	AllowUnpricedModels *bool `json:"allow_unpriced_models"`
+	PrivateBillingChanges []time.Time `json:"private_billing_changes,omitempty"`
+	UnpricedPolicySet     *bool       `json:"unpriced_policy_set"`
+	AllowUnpricedModels   *bool       `json:"allow_unpriced_models"`
 }
 
 type BillingSettingsPatch struct {
-	ModelSource         *string
-	ServiceTierSource   *string
-	ReportTimezone      *string
-	AllowUnpricedModels *bool
-	PublicModelPricing  *bool
+	ModelSource              *string
+	ServiceTierSource        *string
+	ReportTimezone           *string
+	AllowUnpricedModels      *bool
+	PublicModelPricing       *bool
+	ChargePrivateCredentials *bool
 }
 
 func (r *Repository) GetBillingSettings(ctx context.Context) (BillingSettings, error) {
@@ -343,7 +381,11 @@ func (r *Repository) GetBillingSettings(ctx context.Context) (BillingSettings, e
 }
 
 func (r *Repository) UpdateBillingSettings(ctx context.Context, patch BillingSettingsPatch) (BillingSettings, error) {
-	settings, errSettings := r.GetBillingSettings(ctx)
+	previous, found, errGet := r.KVGet(ctx, billingSettingsKVKey)
+	if errGet != nil {
+		return BillingSettings{}, errGet
+	}
+	settings, errSettings := decodeBillingSettings(previous)
 	if errSettings != nil {
 		return BillingSettings{}, errSettings
 	}
@@ -374,16 +416,46 @@ func (r *Repository) UpdateBillingSettings(ctx context.Context, patch BillingSet
 	if patch.PublicModelPricing != nil {
 		settings.PublicModelPricing = *patch.PublicModelPricing
 	}
+	if patch.ChargePrivateCredentials == nil || *patch.ChargePrivateCredentials == settings.ChargePrivateCredentials {
+		return r.saveBillingSettings(ctx, settings, previous, found)
+	}
+
+	// Establish the boundary only after earlier settlements have finished. Hold
+	// the lock through commit so later settlements cannot read the old policy.
+	db, errDB := r.database()
+	if errDB != nil {
+		return BillingSettings{}, errDB
+	}
+	errTransaction := db.WithContext(contextOrBackground(ctx)).Transaction(func(tx *gorm.DB) error {
+		if errLock := lockPrivateBillingPolicy(tx, true); errLock != nil {
+			return errLock
+		}
+		settings.ChargePrivateCredentials = *patch.ChargePrivateCredentials
+		settings.privateBillingChanges = append(settings.privateBillingChanges, time.Now().UTC())
+		_, errSave := NewRepository(tx).saveBillingSettings(ctx, settings, previous, found)
+		return errSave
+	})
+	if errTransaction != nil {
+		return BillingSettings{}, errTransaction
+	}
+	return settings, nil
+}
+
+func (r *Repository) saveBillingSettings(ctx context.Context, settings BillingSettings, previous []byte, found bool) (BillingSettings, error) {
 	raw, errMarshal := json.Marshal(storedBillingSettings{
-		BillingSettings:     settings,
-		UnpricedPolicySet:   new(true),
-		AllowUnpricedModels: &settings.AllowUnpricedModels,
+		BillingSettings:       settings,
+		PrivateBillingChanges: settings.privateBillingChanges,
+		UnpricedPolicySet:     new(true),
+		AllowUnpricedModels:   &settings.AllowUnpricedModels,
 	})
 	if errMarshal != nil {
 		return BillingSettings{}, errMarshal
 	}
-	if _, errSet := r.KVSet(ctx, billingSettingsKVKey, raw, 0, KVSetModeAlways); errSet != nil {
+	// A concurrent settings edit must not silently discard a billing transition.
+	if swapped, errSet := r.KVCompareAndSwap(ctx, billingSettingsKVKey, previous, found, raw, 0); errSet != nil {
 		return BillingSettings{}, errSet
+	} else if !swapped {
+		return BillingSettings{}, ErrBillingSettingsConflict
 	}
 	return settings, nil
 }
@@ -585,6 +657,10 @@ func (r *Repository) ListBillingCharges(ctx context.Context, query BillingCharge
 	records := make([]BillingChargeRecord, len(rows))
 	for index, row := range rows {
 		records[index] = row.BillingChargeRecord
+		if row.CostDiagnostic == "" && row.MatchedPriceRule == "default:zero" && row.Amount == 0 {
+			records[index].CostDiagnostic = BillingCostDiagnosticUnpricedModel
+			records[index].CostDiagnosticInferred = true
+		}
 		records[index].InputTokens = row.DisplayInputTokens
 		records[index].OutputTokens = row.DisplayOutputTokens
 		records[index].CacheReadTokens = row.DisplayCacheReadTokens
@@ -623,19 +699,41 @@ func (r *Repository) BillingOverview(ctx context.Context, query BillingOverviewQ
 
 	chargeQuery := billingChargeQueryFromOverview(query)
 	var chargeTotals struct {
-		TotalChargeAmount float64
-		RequestCount      int64
-		InputTokens       int64
-		OutputTokens      int64
-		CacheTokens       int64
-		ActiveUserCount   int64
-		MinCreatedAt      sql.NullString `gorm:"column:min_created_at"`
-		MaxCreatedAt      sql.NullString `gorm:"column:max_created_at"`
+		TotalChargeAmount  float64
+		TotalUsageAmount   float64
+		PrivateUsageAmount float64
+		DebitedAmount      float64
+		RequestCount       int64
+		InputTokens        int64
+		OutputTokens       int64
+		CacheTokens        int64
+		ActiveUserCount    int64
+		MinCreatedAt       sql.NullString `gorm:"column:min_created_at"`
+		MaxCreatedAt       sql.NullString `gorm:"column:max_created_at"`
 	}
 	if errScan := billingOverviewTotalsQuery(db.WithContext(ctx), chargeQuery).Scan(&chargeTotals).Error; errScan != nil {
 		return BillingOverview{}, errScan
 	}
 
+	overview := BillingOverview{
+		Range:              billingRange(query.From, query.ToExclusive, query.Timezone),
+		TotalChargeAmount:  chargeTotals.TotalChargeAmount,
+		TotalUsageAmount:   billingRoundAmount(chargeTotals.TotalUsageAmount),
+		PrivateUsageAmount: billingRoundAmount(chargeTotals.PrivateUsageAmount),
+		PublicUsageAmount:  billingRoundAmount(chargeTotals.TotalUsageAmount - chargeTotals.PrivateUsageAmount),
+		DebitedAmount:      billingRoundAmount(chargeTotals.DebitedAmount),
+		RequestCount:       chargeTotals.RequestCount,
+		InputTokens:        chargeTotals.InputTokens,
+		OutputTokens:       chargeTotals.OutputTokens,
+		CacheTokens:        chargeTotals.CacheTokens,
+		ActiveUserCount:    chargeTotals.ActiveUserCount,
+	}
+	if query.UserReport {
+		chargeQuery.rankByUsage = true
+		models, errModels := billingTopModels(ctx, db, chargeQuery)
+		overview.TopModels = models
+		return overview, errModels
+	}
 	var totalBalance float64
 	balanceScope := billingUserBalanceQueryScope(db.WithContext(ctx).Model(&UserRecord{}), query)
 	if errBalance := balanceScope.Select(`COALESCE(SUM("user"."credits"), 0)`).Scan(&totalBalance).Error; errBalance != nil {
@@ -662,22 +760,14 @@ func (r *Repository) BillingOverview(ctx context.Context, query BillingOverviewQ
 		return BillingOverview{}, errLedger
 	}
 
-	return BillingOverview{
-		Range:               billingRange(query.From, query.ToExclusive, query.Timezone),
-		TotalChargeAmount:   chargeTotals.TotalChargeAmount,
-		TotalRechargeAmount: ledgerTotals.RechargeAmount,
-		TotalDeductAmount:   ledgerTotals.DeductAmount,
-		TotalBalance:        totalBalance,
-		RequestCount:        chargeTotals.RequestCount,
-		InputTokens:         chargeTotals.InputTokens,
-		OutputTokens:        chargeTotals.OutputTokens,
-		CacheTokens:         chargeTotals.CacheTokens,
-		ActiveUserCount:     chargeTotals.ActiveUserCount,
-		DailyTrend:          dailyTrend,
-		TopUsers:            topUsers,
-		TopModels:           topModels,
-		TopProviders:        topProviders,
-	}, nil
+	overview.TotalRechargeAmount = ledgerTotals.RechargeAmount
+	overview.TotalDeductAmount = ledgerTotals.DeductAmount
+	overview.TotalBalance = totalBalance
+	overview.DailyTrend = dailyTrend
+	overview.TopUsers = topUsers
+	overview.TopModels = topModels
+	overview.TopProviders = topProviders
+	return overview, nil
 }
 
 func (r *Repository) ListBillingBalanceRecords(ctx context.Context, query BillingBalanceQuery) (BillingBalanceResult, error) {
@@ -806,6 +896,12 @@ func (r *Repository) createBillingChargeForUsageTx(ctx context.Context, tx *gorm
 	if errAPIKey != nil {
 		return errAPIKey
 	}
+	if apiKey != nil && apiKey.IsPrivate() && tx.Dialector.Name() == "postgres" {
+		// Read settings in a separate statement after waiting for a policy commit.
+		if errLock := lockPrivateBillingPolicy(tx, false); errLock != nil {
+			return errLock
+		}
+	}
 	price, snapshot, errSnapshot := billingPriceSnapshotForUsage(ctx, tx, usage)
 	if errSnapshot != nil {
 		return errSnapshot
@@ -822,10 +918,16 @@ func (r *Repository) createBillingChargeForUsageTx(ctx context.Context, tx *gorm
 	}
 
 	var userID *uint
+	var keyType APIKeyType
+	scope := BillingScopeStandard
 	if apiKey != nil {
 		userID = normalizeOptionalUserID(apiKey.UserID)
+		keyType = apiKey.KeyType()
+		if userID != nil && apiKey.IsPrivate() && !snapshot.chargePrivateCredentials {
+			scope = BillingScopePrivate
+		}
 	}
-	if userID != nil {
+	if userID != nil && scope == BillingScopeStandard {
 		multiplier, errMultiplier := billingUserMultiplierTx(ctx, tx, *userID)
 		if errMultiplier != nil {
 			return errMultiplier
@@ -852,6 +954,8 @@ func (r *Repository) createBillingChargeForUsageTx(ctx context.Context, tx *gorm
 		APIKeyID:               billingAPIKeyID(apiKey),
 		APIKeyLabel:            billingAPIKeyLabel(apiKey),
 		APIKeyMasked:           maskBillingAPIKey(usage.APIKey),
+		KeyType:                keyType,
+		BillingScope:           scope,
 		Provider:               strings.ToLower(strings.TrimSpace(usage.Provider)),
 		Model:                  strings.TrimSpace(usage.Model),
 		OriginalModel:          firstNonEmptyBillingString(usage.Alias, usage.Model),
@@ -888,12 +992,16 @@ func (r *Repository) createBillingChargeForUsageTx(ctx context.Context, tx *gorm
 		return nil
 	}
 
-	// Open first_use period windows on the first billable charge (not on dispatch probes).
-	if errOpen := openUserFirstUseWindowsOnChargeTx(ctx, tx, *userID, charge.CreatedAt); errOpen != nil {
-		return errOpen
+	// Independent usage keeps its list value, without opening a window or moving credits.
+	delta := 0.0
+	if scope == BillingScopeStandard {
+		if errOpen := openUserFirstUseWindowsOnChargeTx(ctx, tx, *userID, charge.CreatedAt); errOpen != nil {
+			return errOpen
+		}
+		delta = -amount
 	}
 
-	balanceBefore, balanceAfter, errCredits := billingApplyUserCreditDeltaTx(ctx, tx, *userID, -amount)
+	balanceBefore, balanceAfter, errCredits := billingApplyUserCreditDeltaTx(ctx, tx, *userID, delta)
 	if errCredits != nil {
 		return errCredits
 	}
@@ -1126,10 +1234,15 @@ func billingChargeQueryScope(scope *gorm.DB, query BillingChargeQuery) *gorm.DB 
 	if authIndex := strings.TrimSpace(query.AuthIndex); authIndex != "" {
 		scope = scope.Where(`"billing_charge"."auth_index" = ?`, authIndex)
 	}
+	// Older snapshots have an empty diagnostic. Apply the same inference as
+	// ListBillingCharges before counting and paging, without rewriting the ledger.
+	const legacyUnpriced = `("billing_charge"."cost_diagnostic" = '' AND "billing_charge"."matched_price_rule" = 'default:zero' AND "billing_charge"."amount" = 0)`
 	switch diagnostic := strings.ToLower(strings.TrimSpace(query.CostDiagnostic)); diagnostic {
 	case "":
 	case "any":
-		scope = scope.Where(`"billing_charge"."cost_diagnostic" <> ''`)
+		scope = scope.Where(`("billing_charge"."cost_diagnostic" <> '' OR ` + legacyUnpriced + `)`)
+	case BillingCostDiagnosticUnpricedModel:
+		scope = scope.Where(`("billing_charge"."cost_diagnostic" = ? OR `+legacyUnpriced+`)`, diagnostic)
 	default:
 		scope = scope.Where(`"billing_charge"."cost_diagnostic" = ?`, diagnostic)
 	}
@@ -1219,7 +1332,7 @@ func billingDailyTrend(ctx context.Context, db *gorm.DB, query BillingChargeQuer
 		RequestCount int64
 	}
 	if errScan := scope.Select(fmt.Sprintf(
-		`%s AS date, COALESCE(SUM("billing_charge"."amount"), 0) AS charge_amount, COUNT(*) AS request_count`,
+		`%s AS date, `+billingChargeSumSQL+` AS charge_amount, COUNT(*) AS request_count`,
 		dateExpr,
 	), dateArgs...).Group("date").Order("date ASC").Scan(&rows).Error; errScan != nil {
 		return nil, errScan
@@ -1246,7 +1359,7 @@ func billingTopUsers(ctx context.Context, db *gorm.DB, query BillingChargeQuery)
 		Amount       float64
 		RequestCount int64
 	}
-	if errScan := scope.Select(`"billing_charge"."user_id" AS user_id, COALESCE(SUM("billing_charge"."amount"), 0) AS amount, COUNT(*) AS request_count`).
+	if errScan := scope.Select(`"billing_charge"."user_id" AS user_id, ` + billingChargeSumSQL + ` AS amount, COUNT(*) AS request_count`).
 		Group(`"billing_charge"."user_id"`).
 		Order("amount DESC, request_count DESC, user_id ASC").
 		Limit(billingOverviewTopLimit).
@@ -1289,7 +1402,11 @@ func billingTopModels(ctx context.Context, db *gorm.DB, query BillingChargeQuery
 		Amount       float64
 		RequestCount int64
 	}
-	if errScan := scope.Select(`"billing_charge"."provider" AS provider, "billing_charge"."model" AS model, COALESCE(SUM("billing_charge"."amount"), 0) AS amount, COUNT(*) AS request_count`).
+	sum := billingChargeSumSQL
+	if query.rankByUsage {
+		sum = `COALESCE(SUM("billing_charge"."amount"), 0)`
+	}
+	if errScan := scope.Select(`"billing_charge"."provider" AS provider, "billing_charge"."model" AS model, ` + sum + ` AS amount, COUNT(*) AS request_count`).
 		Group(`"billing_charge"."provider", "billing_charge"."model"`).
 		Order("amount DESC, request_count DESC, provider ASC, model ASC").
 		Limit(billingOverviewTopLimit).
@@ -1324,7 +1441,7 @@ func billingTopProviders(ctx context.Context, db *gorm.DB, query BillingChargeQu
 		Amount       float64
 		RequestCount int64
 	}
-	if errScan := scope.Select(`"billing_charge"."provider" AS provider, COALESCE(SUM("billing_charge"."amount"), 0) AS amount, COUNT(*) AS request_count`).
+	if errScan := scope.Select(`"billing_charge"."provider" AS provider, ` + billingChargeSumSQL + ` AS amount, COUNT(*) AS request_count`).
 		Group(`"billing_charge"."provider"`).
 		Order("amount DESC, request_count DESC, provider ASC").
 		Limit(billingOverviewTopLimit).
@@ -1514,19 +1631,21 @@ func billingPriceSnapshotForUsage(ctx context.Context, tx *gorm.DB, usage *Usage
 	}
 	if price == nil {
 		return nil, BillingPriceSnapshot{
-			Provider:             provider,
-			Model:                model,
-			ContextInputTokens:   contextInputTokens,
-			ModelSource:          settings.ModelSource,
-			RequestedServiceTier: requestedTier,
-			ResponseServiceTier:  responseTierRaw,
-			ServiceTierSource:    settings.ServiceTierSource,
-			EffectiveServiceTier: effectiveTier,
-			ResponseTierFallback: responseFallback,
-			OutboundServiceTier:  outboundTierRaw,
+			chargePrivateCredentials: settings.chargePrivateAt(usage.Timestamp),
+			Provider:                 provider,
+			Model:                    model,
+			ContextInputTokens:       contextInputTokens,
+			ModelSource:              settings.ModelSource,
+			RequestedServiceTier:     requestedTier,
+			ResponseServiceTier:      responseTierRaw,
+			ServiceTierSource:        settings.ServiceTierSource,
+			EffectiveServiceTier:     effectiveTier,
+			ResponseTierFallback:     responseFallback,
+			OutboundServiceTier:      outboundTierRaw,
 		}, nil
 	}
 	return price, BillingPriceSnapshot{
+		chargePrivateCredentials:   settings.chargePrivateAt(usage.Timestamp),
 		Provider:                   price.Provider,
 		Model:                      price.Model,
 		InputPricePerMillion:       price.InputPricePerMillion,
@@ -1994,8 +2113,8 @@ func (r *Repository) DispatchPriceCheck(ctx context.Context, apiKey, alias strin
 	if normalizeOptionalUserID(record.UserID) == nil {
 		return nil, nil
 	}
-	settings, errSettings := billingSettingsFromDB(ctx, db)
-	if errSettings != nil || settings.AllowUnpricedModels {
+	settings, errSettings := dispatchBillingSettings(ctx, db, record.IsPrivate())
+	if errSettings != nil || settings.AllowUnpricedModels || (record.IsPrivate() && !settings.ChargePrivateCredentials) {
 		return nil, errSettings
 	}
 	return func(provider, model string) (bool, error) {
@@ -2010,7 +2129,49 @@ func billingMatchedPriceRule(record *BillingModelPriceRecord) string {
 	return fmt.Sprintf("%s:%s:%s:%d", record.Provider, record.Model, record.ServiceTier, record.MinInputTokens)
 }
 
+func lockPrivateBillingPolicy(tx *gorm.DB, exclusive bool) error {
+	if tx.Dialector.Name() == "sqlite" {
+		// Reserve the writer lock without changing data. Settlement already
+		// holds it from inserting usage.
+		return tx.Exec("UPDATE kv_store SET version = version WHERE 1 = 0").Error
+	}
+	// A row lock alone cannot protect the first settings insert.
+	if exclusive {
+		return tx.Exec("SELECT pg_advisory_xact_lock(?)", privateBillingPolicyLockKey).Error
+	}
+	return tx.Exec("SELECT pg_advisory_xact_lock_shared(?)", privateBillingPolicyLockKey).Error
+}
+
+func dispatchBillingSettings(ctx context.Context, db *gorm.DB, private bool) (BillingSettings, error) {
+	if !private {
+		return billingSettingsFromDB(ctx, db)
+	}
+	// Wait for any pending transition before taking the settings snapshot.
+	// Release the lock before evaluating limits or looking up model prices.
+	var settings BillingSettings
+	errTransaction := db.WithContext(contextOrBackground(ctx)).Transaction(func(tx *gorm.DB) error {
+		if errLock := lockPrivateBillingPolicy(tx, false); errLock != nil {
+			return errLock
+		}
+		var errSettings error
+		settings, errSettings = billingSettingsFromDB(ctx, tx)
+		return errSettings
+	})
+	return settings, errTransaction
+}
+
 func billingSettingsFromDB(ctx context.Context, db *gorm.DB) (BillingSettings, error) {
+	if db == nil {
+		return BillingSettings{}, fmt.Errorf("database connection is nil")
+	}
+	record := KVRecord{}
+	if errFind := db.WithContext(contextOrBackground(ctx)).Where("key = ?", billingSettingsKVKey).Limit(1).Find(&record).Error; errFind != nil {
+		return BillingSettings{}, errFind
+	}
+	return decodeBillingSettings(record.Value)
+}
+
+func decodeBillingSettings(value []byte) (BillingSettings, error) {
 	defaults := BillingSettings{
 		ModelSource:         BillingModelSourceRequest,
 		ServiceTierSource:   BillingServiceTierSourceRequest,
@@ -2018,27 +2179,20 @@ func billingSettingsFromDB(ctx context.Context, db *gorm.DB) (BillingSettings, e
 		AllowUnpricedModels: true,
 	}
 	settings := defaults
-	if db == nil {
-		return settings, fmt.Errorf("database connection is nil")
-	}
-	record := KVRecord{}
-	result := db.WithContext(contextOrBackground(ctx)).Where("key = ?", billingSettingsKVKey).Limit(1).Find(&record)
-	if result.Error != nil {
-		return settings, result.Error
-	}
-	if result.RowsAffected == 0 {
+	if value == nil {
 		return settings, nil
 	}
 	// Missing policy markers identify legacy rows. Explicit nulls must not
 	// silently leave the permissive default in place.
 	stored := &storedBillingSettings{BillingSettings: defaults, UnpricedPolicySet: new(false)}
-	if errUnmarshal := json.Unmarshal(record.Value, &stored); errUnmarshal != nil {
+	if errUnmarshal := json.Unmarshal(value, &stored); errUnmarshal != nil {
 		return BillingSettings{}, fmt.Errorf("decode billing settings: %w", errUnmarshal)
 	}
 	if stored == nil || stored.UnpricedPolicySet == nil || (*stored.UnpricedPolicySet && stored.AllowUnpricedModels == nil) {
 		return BillingSettings{}, fmt.Errorf("decode billing settings: invalid unpriced model policy")
 	}
 	settings = stored.BillingSettings
+	settings.privateBillingChanges = stored.PrivateBillingChanges
 	if *stored.UnpricedPolicySet {
 		settings.AllowUnpricedModels = *stored.AllowUnpricedModels
 	}

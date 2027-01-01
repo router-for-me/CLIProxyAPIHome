@@ -6,6 +6,28 @@ import (
 	"testing"
 )
 
+func TestPluginModelCatalogProviderScope(t *testing.T) {
+	reg := &ModelRegistry{models: make(map[string]*ModelRegistration), clientModels: make(map[string][]string),
+		clientModelInfos: make(map[string]map[string]*ModelInfo), clientProviders: make(map[string]string), mutex: &sync.RWMutex{}}
+	reg.RegisterClient("a", "one", []*ModelInfo{{ID: "shared", ContextLength: 100, Thinking: &ThinkingSupport{Levels: []string{"high"}}}})
+	reg.RegisterClient("b", "two", []*ModelInfo{{ID: "shared", ContextLength: 200}})
+	models, err := reg.PluginModelCatalog(t.Context(), "One")
+	if err != nil || len(models) != 1 || models[0].Info.ContextLength != 100 {
+		t.Fatalf("wrong provider catalog: %v, %v", models, err)
+	}
+	models[0].Info.Thinking.Levels[0] = "mutated"
+	if reg.GetModelInfo("shared", "one").Thinking.Levels[0] != "high" {
+		t.Fatal("plugin catalog aliases live registry")
+	}
+	reg.SuspendClientModel("a", "shared", "disabled")
+	if suspended, errSuspended := reg.PluginModelCatalog(t.Context(), "one"); errSuspended != nil || len(suspended) != 0 {
+		t.Fatal("a different provider kept a suspended model visible")
+	}
+	if missing, errMissing := reg.PluginModelCatalog(t.Context(), "unknown"); errMissing != nil || len(missing) != 0 {
+		t.Fatal("unregistered provider received models")
+	}
+}
+
 func TestGetAvailableModelDefinitionsIncludesBillingProviders(t *testing.T) {
 	modelRegistry := &ModelRegistry{
 		models:           make(map[string]*ModelRegistration),

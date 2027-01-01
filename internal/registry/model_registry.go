@@ -12,18 +12,13 @@ import (
 	"time"
 
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 	misc "github.com/router-for-me/CLIProxyAPIHome/internal/misc"
 	log "github.com/sirupsen/logrus"
 )
 
 // NativeCapabilities preserves tri-state capabilities from the model catalog.
-type NativeCapabilities struct {
-	WebSearch *bool `json:"web_search,omitempty"`
-	// ToolSearch is computed per Claude route for the CPA models payload: true
-	// only when every credential behind the route supports Anthropic native
-	// tool search for the model. It is not part of the static catalog.
-	ToolSearch *bool `json:"tool_search,omitempty"`
-}
+type NativeCapabilities = metadata.NativeCapabilities
 
 // ModelInfo represents information about an available model
 type ModelInfo struct {
@@ -97,23 +92,7 @@ type ModelInfo struct {
 
 // ThinkingSupport describes a model family's supported internal reasoning budget range.
 // Values are interpreted in provider-native token units.
-type ThinkingSupport struct {
-	// Min is the minimum allowed thinking budget (inclusive).
-	Min int `json:"min,omitempty" yaml:"min,omitempty"`
-	// Max is the maximum allowed thinking budget (inclusive).
-	Max int `json:"max,omitempty" yaml:"max,omitempty"`
-	// ZeroAllowed indicates whether 0 is a valid value (to disable thinking).
-	ZeroAllowed bool `json:"zero_allowed,omitempty" yaml:"zero-allowed,omitempty"`
-	// DynamicAllowed indicates whether -1 is a valid value (dynamic thinking budget).
-	DynamicAllowed bool `json:"dynamic_allowed,omitempty" yaml:"dynamic-allowed,omitempty"`
-	// DisableType is the provider-specific setting for explicitly disabling thinking.
-	DisableType string `json:"disable_type,omitempty" yaml:"disable-type,omitempty"`
-	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
-	// When set, the model uses level-based reasoning instead of token budgets.
-	Levels []string `json:"levels,omitempty" yaml:"levels,omitempty"`
-	// Modes declares client work modes, not ordered reasoning effort levels.
-	Modes []string `json:"modes,omitempty" yaml:"modes,omitempty"`
-}
+type ThinkingSupport = metadata.ThinkingSupport
 
 // ModelRegistration tracks a model's availability
 type ModelRegistration struct {
@@ -157,6 +136,9 @@ type ModelRegistry struct {
 	clientProviders map[string]string
 	// clientEpochs tracks monotonic registration/unregistration epochs per client ID.
 	clientEpochs map[string]uint64
+	// Catalogs use publication order across clients, independent of their IDs.
+	publicationSeq    uint64
+	clientPublication map[string]uint64
 	// mutex ensures thread-safe access to the registry
 	mutex *sync.RWMutex
 }
@@ -312,7 +294,9 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 		if _, exists := newModels[model.ID]; exists {
 			continue
 		}
-		newModels[model.ID] = model
+		// All registry views share this immutable snapshot so withdrawal can
+		// identify the publishing client by pointer. Readers receive copies.
+		newModels[model.ID] = cloneModelInfo(model)
 		uniqueModelIDs = append(uniqueModelIDs, model.ID)
 	}
 
@@ -330,6 +314,11 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 		r.clientEpochs = make(map[string]uint64)
 	}
 	r.clientEpochs[clientID]++
+	if r.clientPublication == nil {
+		r.clientPublication = make(map[string]uint64)
+	}
+	r.publicationSeq++
+	r.clientPublication[clientID] = r.publicationSeq
 
 	now := time.Now()
 
@@ -344,12 +333,7 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 			r.addModelRegistration(modelID, provider, model, now)
 		}
 		r.clientModels[clientID] = append([]string(nil), rawModelIDs...)
-		// Store client's own model infos
-		clientInfos := make(map[string]*ModelInfo, len(newModels))
-		for id, m := range newModels {
-			clientInfos[id] = cloneModelInfo(m)
-		}
-		r.clientModelInfos[clientID] = clientInfos
+		r.clientModelInfos[clientID] = newModels
 		if provider != "" {
 			r.clientProviders[clientID] = provider
 		} else {
@@ -402,6 +386,7 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 						}
 					} else {
 						reg.Providers[oldProvider] = count - toRemove
+						r.restoreModelInfoLocked(id, clientID, oldProvider)
 					}
 				}
 			}
@@ -418,6 +403,7 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 		for i := 0; i < oldCount; i++ {
 			r.removeModelRegistration(id, oldProvider, now)
 		}
+		r.restoreModelInfoLocked(id, clientID, oldProvider)
 	}
 
 	for id, oldCount := range oldCounts {
@@ -452,12 +438,12 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 	for _, id := range uniqueModelIDs {
 		model := newModels[id]
 		if reg, ok := r.models[id]; ok {
-			reg.Info = cloneModelInfo(model)
+			reg.Info = model
 			if provider != "" {
 				if reg.InfoByProvider == nil {
 					reg.InfoByProvider = make(map[string]*ModelInfo)
 				}
-				reg.InfoByProvider[provider] = cloneModelInfo(model)
+				reg.InfoByProvider[provider] = model
 			}
 			reg.LastUpdated = now
 			// Preserve scheduling state for unchanged bindings. The auth manager
@@ -489,12 +475,7 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 	if len(rawModelIDs) > 0 {
 		r.clientModels[clientID] = append([]string(nil), rawModelIDs...)
 	}
-	// Update client's own model infos
-	clientInfos := make(map[string]*ModelInfo, len(newModels))
-	for id, m := range newModels {
-		clientInfos[id] = cloneModelInfo(m)
-	}
-	r.clientModelInfos[clientID] = clientInfos
+	r.clientModelInfos[clientID] = newModels
 	if provider != "" {
 		r.clientProviders[clientID] = provider
 	} else {
@@ -519,7 +500,7 @@ func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *Mo
 	if existing, exists := r.models[modelID]; exists {
 		existing.Count++
 		existing.LastUpdated = now
-		existing.Info = cloneModelInfo(model)
+		existing.Info = model
 		if existing.SuspendedClients == nil {
 			existing.SuspendedClients = make(map[string]string)
 		}
@@ -531,14 +512,14 @@ func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *Mo
 				existing.Providers = make(map[string]int)
 			}
 			existing.Providers[provider]++
-			existing.InfoByProvider[provider] = cloneModelInfo(model)
+			existing.InfoByProvider[provider] = model
 		}
 		log.Debugf("Incremented count for model %s, now %d clients", modelID, existing.Count)
 		return
 	}
 
 	registration := &ModelRegistration{
-		Info:                 cloneModelInfo(model),
+		Info:                 model,
 		InfoByProvider:       make(map[string]*ModelInfo),
 		Count:                1,
 		LastUpdated:          now,
@@ -547,10 +528,39 @@ func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *Mo
 	}
 	if provider != "" {
 		registration.Providers = map[string]int{provider: 1}
-		registration.InfoByProvider[provider] = cloneModelInfo(model)
+		registration.InfoByProvider[provider] = model
 	}
 	r.models[modelID] = registration
 	log.Debugf("Registered new model %s from provider %s", modelID, provider)
+}
+
+// A withdrawn route can leave different latest publishers for the global
+// catalog and the old provider. The client's old bindings may still be indexed.
+func (r *ModelRegistry) restoreModelInfoLocked(modelID, clientID, provider string) {
+	reg := r.models[modelID]
+	if reg == nil {
+		return
+	}
+	withdrawn := r.clientModelInfos[clientID][modelID]
+	if reg.Info != withdrawn && reg.InfoByProvider[provider] != withdrawn {
+		return
+	}
+	var latest, latestForProvider uint64
+	for other, seq := range r.clientPublication {
+		if other == clientID || (seq <= latest && seq <= latestForProvider) {
+			continue
+		}
+		info := r.clientModelInfos[other][modelID]
+		if info == nil {
+			continue
+		}
+		if seq > latest {
+			latest, reg.Info = seq, info
+		}
+		if provider != "" && seq > latestForProvider && r.clientProviders[other] == provider {
+			latestForProvider, reg.InfoByProvider[provider] = seq, info
+		}
+	}
 }
 
 // removeModelRegistration removes a model registration.
@@ -597,6 +607,9 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 			webSearch := *capabilities.WebSearch
 			capabilities.WebSearch = &webSearch
 		}
+		if capabilities.ToolSearch != nil {
+			capabilities.ToolSearch = new(*capabilities.ToolSearch)
+		}
 		copyModel.NativeCapabilities = &capabilities
 	}
 	if len(model.SupportedGenerationMethods) > 0 {
@@ -638,6 +651,7 @@ func (r *ModelRegistry) unregisterClientInternal(clientID string) {
 		r.clientEpochs = make(map[string]uint64)
 	}
 	r.clientEpochs[clientID]++
+	delete(r.clientPublication, clientID)
 	delete(r.clientModelCandidates, clientID)
 	models, exists := r.clientModels[clientID]
 	provider, hasProvider := r.clientProviders[clientID]
@@ -684,6 +698,9 @@ func (r *ModelRegistry) unregisterClientInternal(clientID string) {
 		}
 	}
 
+	for modelID := range r.clientModelInfos[clientID] {
+		r.restoreModelInfoLocked(modelID, clientID, provider)
+	}
 	delete(r.clientModels, clientID)
 	delete(r.clientModelInfos, clientID)
 	if hasProvider {
@@ -954,13 +971,15 @@ func (r *ModelRegistry) clientSupportsModelLocked(clientID, modelID string) bool
 
 // GetAvailableModelDefinitions returns registered model definitions with at least one available client.
 func (r *ModelRegistry) GetAvailableModelDefinitions() []*ModelInfo {
-	now := time.Now()
-
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
+	return availableModelDefinitions(r.models)
+}
 
-	models := make([]*ModelInfo, 0, len(r.models))
-	for _, registration := range r.models {
+func availableModelDefinitions(registrations map[string]*ModelRegistration) []*ModelInfo {
+	now := time.Now()
+	models := make([]*ModelInfo, 0, len(registrations))
+	for _, registration := range registrations {
 		available, _ := modelRegistrationAvailability(registration, now)
 		if !available || registration == nil || registration.Info == nil {
 			continue
@@ -971,6 +990,82 @@ func (r *ModelRegistry) GetAvailableModelDefinitions() []*ModelInfo {
 	}
 	sortModelInfosByID(models)
 	return models
+}
+
+// CatalogAccess distinguishes model-only grants from grants that restrict clients.
+type CatalogAccess interface {
+	ModelScope(modelID string) (allowed, filterClients bool)
+	Allows(clientID, modelID string) bool
+}
+
+// AvailableModelsFor keeps unrestricted registrations intact. Only models with
+// client restrictions need a separate view of metadata and availability.
+func (r *ModelRegistry) AvailableModelsFor(access CatalogAccess) []*ModelInfo {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+
+	type scopedRegistration struct {
+		ModelRegistration
+		publication uint64
+	}
+	selected := make(map[string]*ModelRegistration)
+	scoped := make(map[string]*scopedRegistration)
+	for id, reg := range r.models {
+		if reg == nil || strings.TrimSpace(id) == "" {
+			continue
+		}
+		allowed, filterClients := access.ModelScope(id)
+		if !allowed {
+			continue
+		}
+		if !filterClients {
+			selected[id] = reg
+			continue
+		}
+		// Materialize the view only when a matching client is found.
+		scoped[id] = nil
+	}
+	if len(scoped) == 0 {
+		return availableModelDefinitions(selected)
+	}
+
+	for clientID, infos := range r.clientModelInfos {
+		for _, id := range r.clientModels[clientID] {
+			info := infos[id]
+			view, filtered := scoped[id]
+			if !filtered || info == nil || !access.Allows(clientID, id) {
+				continue
+			}
+			if view == nil {
+				view = &scopedRegistration{}
+				view.Providers = make(map[string]int)
+				scoped[id] = view
+				selected[id] = &view.ModelRegistration
+			}
+			reg := r.models[id]
+			// Match global binding counts and metadata. Suspension only affects visibility.
+			view.Count++
+			if quota := reg.QuotaExceededClients[clientID]; quota != nil {
+				if view.QuotaExceededClients == nil {
+					view.QuotaExceededClients = make(map[string]*time.Time)
+				}
+				view.QuotaExceededClients[clientID] = quota
+			}
+			if reason, suspended := reg.SuspendedClients[clientID]; suspended {
+				if view.SuspendedClients == nil {
+					view.SuspendedClients = make(map[string]string)
+				}
+				view.SuspendedClients[clientID] = reason
+			}
+			if seq := r.clientPublication[clientID]; view.Info == nil || seq > view.publication {
+				view.Info, view.publication = info, seq
+			}
+			if provider := r.clientProviders[clientID]; provider != "" {
+				view.Providers[provider]++
+			}
+		}
+	}
+	return availableModelDefinitions(selected)
 }
 
 // modelRegistrationProviders returns stable billing provider identifiers for a model registration.

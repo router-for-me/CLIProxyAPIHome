@@ -26,6 +26,7 @@ func managementV8Routes(routes *RouteRegistry, sdk *cpasdkapi.Handler, home *clu
 		routes.Set(http.MethodPost, "/oauth/import", home.ImportOAuthV8)
 		routes.Set(http.MethodDelete, "/oauth/session", home.CancelAuthSession)
 		routes.Set(http.MethodPost, "/credentials/refresh", home.RefreshAuthFiles)
+		routes.Set(http.MethodPost, "/credentials/:credential_id/reauthorize", home.ReauthorizeCredentialV8)
 		routes.Set(http.MethodPost, "/routing/cooldown/reset", home.ResetQuota)
 		routes.Set(http.MethodGet, "/credentials/quota/providers", home.GetQuotaProviders)
 		routes.Set(http.MethodPost, "/credentials/quota/fetch", home.FetchCredentialQuota)

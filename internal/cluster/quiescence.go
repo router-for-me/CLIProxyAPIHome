@@ -46,7 +46,7 @@ func (r *Repository) BeginFingerprintCancellation(ctx context.Context, fingerpri
 		return 0, fmt.Errorf("CPA certificate fingerprint is required")
 	}
 
-	ctx, cancel := lifecycleTransactionContext(ctx)
+	ctx, cancel := membershipTransactionContext(ctx)
 	defer cancel()
 	var revision int64
 	errTransaction := observeClusterTransaction(ctx, db, "membership_cancel", func(tx *gorm.DB) error {
@@ -72,7 +72,7 @@ func (r *Repository) BeginFingerprintCancellationForLifetime(ctx context.Context
 		return 0, ErrMembershipNotActive
 	}
 
-	ctx, cancel := lifecycleTransactionContext(ctx)
+	ctx, cancel := membershipTransactionContext(ctx)
 	defer cancel()
 	var revision int64
 	errTransaction := observeClusterTransaction(ctx, db, "membership_cancel_lifetime", func(tx *gorm.DB) error {
@@ -188,12 +188,22 @@ func (r *Repository) CleanupStaleMemberships(ctx context.Context) error {
 	return errors.Join(cleanupErrors...)
 }
 
+// Only periodic sweeps may skip a busy membership. The next sweep rechecks
+// the exact lifetime; foreground operations still require a definite verdict.
+func sweepMembershipLock(tx *gorm.DB) clause.Locking {
+	lock := clause.Locking{Strength: "UPDATE"}
+	if tx.Dialector.Name() == "postgres" {
+		lock.Options = "SKIP LOCKED"
+	}
+	return lock
+}
+
 func (r *Repository) cleanupStaleMembership(ctx context.Context, fingerprint string, heartbeatTimeout time.Duration) error {
 	db, errDB := r.database()
 	if errDB != nil {
 		return errDB
 	}
-	ctx, cancel := lifecycleTransactionContext(ctx)
+	ctx, cancel := membershipTransactionContext(ctx)
 	defer cancel()
 	return observeClusterTransaction(ctx, db, "membership_cleanup", func(tx *gorm.DB) error {
 		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
@@ -204,12 +214,7 @@ func (r *Repository) cleanupStaleMembership(ctx context.Context, fingerprint str
 			return errNow
 		}
 		membership := CPANodeMembershipRecord{}
-		lock := clause.Locking{Strength: "UPDATE"}
-		if tx.Dialector.Name() == "postgres" {
-			// The next sweep rechecks busy memberships if they are still stale.
-			lock.Options = "SKIP LOCKED"
-		}
-		errLock := firstLifecycleRow(tx.Clauses(lock).Where("certificate_fingerprint = ? AND state = ? AND last_seen_at < ?", fingerprint, MembershipStateActive, now.Add(-heartbeatTimeout)), &membership)
+		errLock := firstLifecycleRow(tx.Clauses(sweepMembershipLock(tx)).Where("certificate_fingerprint = ? AND state = ? AND last_seen_at < ?", fingerprint, MembershipStateActive, now.Add(-heartbeatTimeout)), &membership)
 		if errors.Is(errLock, gorm.ErrRecordNotFound) {
 			return nil
 		}
@@ -234,7 +239,10 @@ func (r *Repository) AcknowledgeQuiescence(ctx context.Context, fingerprint stri
 	if fingerprint == "" || connectedAt.IsZero() || revision <= 0 || strings.TrimSpace(home.IP) == "" || home.Port <= 0 || home.StartedAt.IsZero() {
 		return ErrQuiescenceRevisionMismatch
 	}
-	ctx, cancel := lifecycleTransactionContext(ctx)
+	if pool := postgresHomeWritePool(db); pool != nil {
+		return acknowledgeQuiescencePostgres(ctx, db, pool, fingerprint, connectedAt, revision, home)
+	}
+	ctx, cancel := membershipTransactionContext(ctx)
 	defer cancel()
 	return observeClusterTransaction(ctx, db, "quiescence_ack", func(tx *gorm.DB) error {
 		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
@@ -261,11 +269,7 @@ func (r *Repository) AcknowledgeQuiescence(ctx context.Context, fingerprint stri
 		if errHome := verifyActiveHomeIncarnation(tx, home); errHome != nil {
 			return errHome
 		}
-		now, errNow := DatabaseNow(ctx, tx)
-		if errNow != nil {
-			return errNow
-		}
-		return tx.Model(&row).Updates(map[string]any{"status": QuiescenceStatusAcknowledged, "updated_at": now}).Error
+		return updateQuiescenceState(ctx, tx.Model(&row), "status", QuiescenceStatusAcknowledged)
 	})
 }
 
@@ -280,7 +284,7 @@ func (r *Repository) CompleteFingerprintCancellation(ctx context.Context, finger
 		return ErrQuiescenceRevisionMismatch
 	}
 	callerCtx := ctx
-	ctx, cancel := lifecycleTransactionContext(ctx)
+	ctx, cancel := membershipTransactionContext(ctx)
 	defer cancel()
 	errTransaction := runCancellationCompletion(ctx, db, "quiescence_complete", func(tx *gorm.DB) error {
 		return completeFingerprintCancellationTx(ctx, tx, fingerprint, revision, connectedAt)
@@ -323,7 +327,7 @@ func (r *Repository) recoverStaleMembershipQuiescence(ctx context.Context, finge
 		return errDB
 	}
 	callerCtx := ctx
-	ctx, cancel := lifecycleTransactionContext(ctx)
+	ctx, cancel := membershipTransactionContext(ctx)
 	defer cancel()
 	completed := false
 	errTransaction := runCancellationCompletion(ctx, db, "quiescence_recover", func(tx *gorm.DB) error {
@@ -336,12 +340,15 @@ func (r *Repository) recoverStaleMembershipQuiescence(ctx context.Context, finge
 			return errNow
 		}
 		membership := CPANodeMembershipRecord{}
-		errLock := firstLifecycleRow(tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("certificate_fingerprint = ? AND connected_at = ? AND cancel_revision = ? AND state = ?", fingerprint, connectedAt, revision, MembershipStateCanceling), &membership)
+		errLock := firstLifecycleRow(tx.Clauses(sweepMembershipLock(tx)).Where("certificate_fingerprint = ? AND connected_at = ? AND cancel_revision = ? AND state = ?", fingerprint, connectedAt, revision, MembershipStateCanceling), &membership)
 		if errors.Is(errLock, gorm.ErrRecordNotFound) {
 			return nil
 		}
 		if errLock != nil {
 			return errLock
+		}
+		if connectedAt.IsZero() || !membership.ConnectedAt.Equal(connectedAt) {
+			return ErrQuiescenceRevisionMismatch
 		}
 		recordQuiescenceLock(ctx, "membership")
 		var rows []CPANodeQuiescenceRecord
@@ -352,7 +359,8 @@ func (r *Repository) recoverStaleMembershipQuiescence(ctx context.Context, finge
 		if errRecover := resolveQuiescenceHomeEligibilityTx(ctx, tx, rows, lifecycle, now, "CPA fingerprint cancellation recovery"); errRecover != nil {
 			return errRecover
 		}
-		if errComplete := completeFingerprintCancellationTx(ctx, tx, membership.CertificateFingerprint, membership.CancelRevision, membership.ConnectedAt); errComplete != nil {
+		// The exact canceling lifetime is already locked and validated above.
+		if errComplete := closeLockedMembership(ctx, tx, membership); errComplete != nil {
 			if !errors.Is(errComplete, ErrFingerprintNotQuiescent) && !errors.Is(errComplete, ErrFingerprintQuiescenceSetIncomplete) {
 				return errComplete
 			}
@@ -373,7 +381,7 @@ func (r *Repository) cleanupClosedInFlightLifetime(ctx context.Context, fingerpr
 	cleanupCtx, cancel := context.WithTimeout(contextOrBackground(ctx), lifecycleTransactionBudget)
 	defer cancel()
 	if errCleanup := r.CleanupInFlightLifetime(cleanupCtx, fingerprint, connectedAt); errCleanup != nil {
-		log.WithError(errCleanup).Warn("failed to clean in-flight observation lifetime")
+		log.Warn("failed to clean in-flight observation lifetime")
 	}
 }
 
@@ -403,6 +411,11 @@ func completeFingerprintCancellationTx(ctx context.Context, tx *gorm.DB, fingerp
 	if connectedAt.IsZero() || membership.State != MembershipStateCanceling || membership.CancelRevision != revision || !membership.ConnectedAt.Equal(connectedAt) {
 		return ErrQuiescenceRevisionMismatch
 	}
+	return closeLockedMembership(ctx, tx, membership)
+}
+
+func closeLockedMembership(ctx context.Context, tx *gorm.DB, membership CPANodeMembershipRecord) error {
+	fingerprint, revision := membership.CertificateFingerprint, membership.CancelRevision
 	var rows []CPANodeQuiescenceRecord
 	if errRows := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("certificate_fingerprint = ? AND membership_connected_at = ? AND cancel_revision = ?", fingerprint, membership.ConnectedAt, revision).Order("home_ip, home_port, home_started_at").Find(&rows).Error; errRows != nil {
 		return errRows
@@ -421,11 +434,21 @@ func completeFingerprintCancellationTx(ctx context.Context, tx *gorm.DB, fingerp
 	if errDeleteCounters := DeleteFingerprintConcurrencyCountersTx(ctx, tx, fingerprint); errDeleteCounters != nil {
 		return errDeleteCounters
 	}
-	now, errNow := DatabaseNow(ctx, tx)
-	if errNow != nil {
-		return errNow
+	return updateQuiescenceState(ctx, tx.Model(&membership), "state", MembershipStateClosed)
+}
+
+// Sample the database clock after the locking reads without another PostgreSQL
+// round trip. SQLite needs a bound UTC time for its timestamp representation.
+func updateQuiescenceState(ctx context.Context, query *gorm.DB, column, value string) error {
+	var now any = gorm.Expr("clock_timestamp()")
+	if query.Dialector.Name() != "postgres" {
+		timestamp, errNow := DatabaseNow(ctx, query)
+		if errNow != nil {
+			return errNow
+		}
+		now = timestamp
 	}
-	return tx.Model(&membership).Updates(map[string]any{"state": MembershipStateClosed, "updated_at": now}).Error
+	return query.Updates(map[string]any{column: value, "updated_at": now}).Error
 }
 
 // RefreshCPALiveness records a subscription pong only while its Home and membership lifetime remain active.

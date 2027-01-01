@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 )
 
@@ -20,6 +21,11 @@ func TestPostgresTransactionTracerOnlyMeasuresStartupBegin(t *testing.T) {
 	}}
 	ctx := context.WithValue(t.Context(), postgresTransactionStartupKey{}, &startup)
 	tracer := postgresTransactionTracer{}
+	connectCtx := tracer.TraceConnectStart(ctx, pgx.TraceConnectStartData{})
+	tracer.TraceConnectEnd(connectCtx, pgx.TraceConnectEndData{})
+	if startup.connectDuration != time.Millisecond {
+		t.Fatalf("connect duration = %v", startup.connectDuration)
+	}
 	for _, statement := range []string{"SELECT 1", "commit", "rollback", "begin", "begin isolation level serializable", "begin; " + lifecycleTimeoutSQL} {
 		queryCtx := tracer.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: statement})
 		tracer.TraceQueryEnd(queryCtx, nil, pgx.TraceQueryEndData{Err: errors.New("begin failure")})
@@ -35,6 +41,24 @@ func TestPostgresTransactionTracerOnlyMeasuresStartupBegin(t *testing.T) {
 		t.Fatal("unobserved BEGIN context changed")
 	}
 	tracer.TraceQueryEnd(t.Context(), nil, pgx.TraceQueryEndData{})
+}
+
+func TestPostgresRetryClosedConnection(t *testing.T) {
+	dsn := os.Getenv("HOME_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("HOME_TEST_POSTGRES_DSN is not configured")
+	}
+	conn, errConnect := pgconn.Connect(t.Context(), dsn)
+	if errConnect != nil {
+		t.Fatal(errConnect)
+	}
+	if errClose := conn.Close(t.Context()); errClose != nil {
+		t.Fatal(errClose)
+	}
+	_, errExec := conn.Exec(t.Context(), "SELECT 1").ReadAll()
+	if !retryableCoordinatorError(errExec) {
+		t.Fatalf("closed pgx connection classified as permanent: %v", errExec)
+	}
 }
 
 func TestPostgresGateTransactionStartup(t *testing.T) {
@@ -67,13 +91,13 @@ func TestPostgresGateTransactionStartup(t *testing.T) {
 		}
 		// Advancing the test clock in the body must not affect startup timing.
 		clock = clock.Add(time.Hour)
-		return tx.Raw("SELECT 1").Scan(&result).Error
+		return tx.Raw("SELECT pg_backend_pid()").Scan(&result).Error
 	})
 	if errTransaction != nil {
 		t.Fatal(errTransaction)
 	}
-	if result != 1 {
-		t.Fatalf("transaction query result = %d, want 1", result)
+	if result == 0 || int(trace.backendPID) != result {
+		t.Fatalf("traced backend PID = %d, want %d", trace.backendPID, result)
 	}
 	if trace.beginDuration != time.Millisecond || trace.connectionAcquire != 2*time.Millisecond || trace.sqlCount != 1 {
 		t.Fatalf("startup included the body/commit or added SQL: %+v", trace)

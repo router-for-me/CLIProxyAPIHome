@@ -195,3 +195,58 @@ func TestBillingChargeQuantizesAndItemizesCost(t *testing.T) {
 		t.Fatalf("cost_breakdown = %+v", cost)
 	}
 }
+
+func TestLegacyChargeDiagnosticPagination(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		repo, closeRepo := newBillingTestRepository(t, t.Context())
+		defer closeRepo()
+		checkLegacyChargeDiagnosticPagination(t, repo)
+	})
+	t.Run("postgres", func(t *testing.T) {
+		checkLegacyChargeDiagnosticPagination(t, newPostgresQuiescenceRepository(t))
+	})
+}
+
+func checkLegacyChargeDiagnosticPagination(t *testing.T, repo *Repository) {
+	t.Helper()
+	rows := []BillingChargeRecord{
+		{ID: "legacy", MatchedPriceRule: "default:zero"},
+		{ID: "current", MatchedPriceRule: "default:zero", CostDiagnostic: BillingCostDiagnosticUnpricedModel},
+		{ID: "paid", MatchedPriceRule: "default:zero", Amount: 2},
+		{ID: "free", MatchedPriceRule: "openai:free:*:0", CostDiagnostic: BillingCostDiagnosticZeroPrice},
+		{ID: "unmarked", MatchedPriceRule: "openai:free:*:0"},
+	}
+	for i := range rows {
+		rows[i].UsageID = uint(i + 1)
+		rows[i].PayloadHash = rows[i].ID
+		rows[i].PriceSnapshot = JSONB(`{"legacy":true}`)
+		rows[i].BalanceAfter = 42
+		rows[i].Provider = "legacy-provider"
+	}
+	if err := repo.db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	for filter, want := range map[string]int64{"": 5, "any": 3, "unpriced_model": 2, "zero_price": 1} {
+		inferred := 0
+		for offset := 0; offset < int(want); offset++ {
+			got, err := repo.ListBillingCharges(t.Context(), BillingChargeQuery{Provider: "legacy-provider", CostDiagnostic: filter, Limit: 1, Offset: offset})
+			if err != nil || got.Total != want || len(got.Records) != 1 {
+				t.Fatalf("filter=%q offset=%d: %+v %v", filter, offset, got, err)
+			}
+			r := got.Records[0]
+			if r.CostDiagnosticInferred {
+				inferred++
+				if r.ID != "legacy" || r.CostDiagnostic != BillingCostDiagnosticUnpricedModel || r.BalanceAfter != 42 {
+					t.Fatalf("bad inference: %+v", r)
+				}
+			}
+		}
+		if (filter == "zero_price" && inferred != 0) || (filter != "zero_price" && inferred != 1) {
+			t.Fatalf("%s: inferred %d records", filter, inferred)
+		}
+	}
+	var stored BillingChargeRecord
+	if err := repo.db.Where("id = ?", "legacy").First(&stored).Error; err != nil || stored.CostDiagnostic != "" || stored.BalanceAfter != 42 || !strings.Contains(string(stored.PriceSnapshot), "legacy") {
+		t.Fatalf("ledger changed: %+v %v", stored, err)
+	}
+}

@@ -36,6 +36,14 @@ func (a *Auth) CopilotGrantFingerprint() string {
 
 // Auth encapsulates the runtime state and metadata associated with a single credential.
 type Auth struct {
+	// PoolProxyID is the Home-only binding. CPA receives the effective URL.
+	PoolProxyID string `json:"-"`
+	// OriginalProxyURL is the public credential's configured route before an override.
+	OriginalProxyURL string `json:"-"`
+	// OwnerUserID is supplied solely by Home storage and is never sent to CPA.
+	OwnerUserID *uint `json:"-"`
+	// PrivateGrantIdentity keeps a grant-only binding stable across token rotations.
+	PrivateGrantIdentity string `json:"-"`
 	// ID uniquely identifies the auth record across restarts.
 	ID string `json:"id"`
 	// Index is a stable runtime identifier derived from auth metadata (not persisted).
@@ -177,6 +185,8 @@ type ModelState struct {
 	// QuotaResetAt marks an operator reset so peers can merge it without
 	// discarding unrelated local execution errors.
 	QuotaResetAt time.Time `json:"quota_reset_at,omitzero"`
+	// QuotaResetFenceAt survives consumption of the model reset during reconciliation.
+	QuotaResetFenceAt time.Time `json:"quota_reset_fence_at,omitzero"`
 	// LastObservedAt is the event time of the newest usage result applied to
 	// this model. Older or replayed results are fenced by it.
 	LastObservedAt time.Time `json:"last_observed_at,omitzero"`
@@ -410,6 +420,12 @@ func (m *ModelState) Clone() *ModelState {
 	copyState := *m
 	copyState.LastError = cloneError(m.LastError)
 	return &copyState
+}
+
+// RequiresPoolProxy covers every private credential, including a suspended
+// one, and public credentials explicitly assigned by an administrator.
+func (a *Auth) RequiresPoolProxy() bool {
+	return a != nil && (a.OwnerUserID != nil || a.PoolProxyID != "")
 }
 
 // ProxyInfo handles a proxy info.

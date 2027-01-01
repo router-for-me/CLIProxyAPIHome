@@ -152,6 +152,7 @@ func TestBillingSettingsGetAndPatch(t *testing.T) {
 	getCtx.Request = httptest.NewRequest(http.MethodGet, "/billing/settings", nil)
 	handler.GetBillingSettings(getCtx)
 	if getResp.Code != http.StatusOK ||
+		!bytes.Contains(getResp.Body.Bytes(), []byte(`"charge_private_credentials":false`)) ||
 		!bytes.Contains(getResp.Body.Bytes(), []byte(`"model_source":"request"`)) ||
 		!bytes.Contains(getResp.Body.Bytes(), []byte(`"service_tier_source":"request"`)) ||
 		!bytes.Contains(getResp.Body.Bytes(), []byte(`"report_timezone":"UTC"`)) {
@@ -168,6 +169,23 @@ func TestBillingSettingsGetAndPatch(t *testing.T) {
 		!bytes.Contains(patchResp.Body.Bytes(), []byte(`"service_tier_source":"response"`)) ||
 		!bytes.Contains(patchResp.Body.Bytes(), []byte(`"report_timezone":"Asia/Shanghai"`)) {
 		t.Fatalf("PATCH status/body = %d %s", patchResp.Code, patchResp.Body.String())
+	}
+
+	for _, tc := range []struct{ body, want string }{
+		{`{"charge_private_credentials":true}`, `"charge_private_credentials":true`},
+		{`{"public_model_pricing":true}`, `"charge_private_credentials":true`},
+		{`{"charge_private_credentials":false}`, `"charge_private_credentials":false`},
+	} {
+		resp := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(resp)
+		c.Request = httptest.NewRequest(http.MethodPatch, "/billing/settings", bytes.NewBufferString(tc.body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		handler.UpdateBillingSettings(c)
+		if resp.Code != http.StatusOK || !bytes.Contains(resp.Body.Bytes(), []byte(tc.want)) ||
+			!bytes.Contains(resp.Body.Bytes(), []byte(`"report_timezone":"Asia/Shanghai"`)) ||
+			bytes.Contains(resp.Body.Bytes(), []byte("private_billing_changes")) {
+			t.Fatalf("PATCH %s = %d %s", tc.body, resp.Code, resp.Body.String())
+		}
 	}
 
 	invalidResp := httptest.NewRecorder()
@@ -1195,5 +1213,54 @@ func TestPreviewAndApplyBillingModelPriceImportOpenRouterAndLiteLLM(t *testing.T
 	}
 	if len(llPreview.Rows) != 2 || llPreview.Rows[0].Final.CacheWrite12h == nil || *llPreview.Rows[0].Final.CacheWrite12h != 5 || llPreview.Rows[0].Final.Reasoning == nil || *llPreview.Rows[0].Final.Reasoning != 15 || llPreview.Rows[0].Final.Image == nil || *llPreview.Rows[0].Final.Image != 0.04 || llPreview.Rows[1].MinInputTokens != 200001 {
 		t.Fatalf("LiteLLM preview rows = %#v", llPreview.Rows)
+	}
+}
+
+func TestBillingChargeInferredDiagnosticIsAdminOnly(t *testing.T) {
+	record := &cluster.BillingChargeRecord{CostDiagnostic: cluster.BillingCostDiagnosticUnpricedModel}
+	if _, ok := billingChargeResponse(record, true)["cost_diagnostic_inferred"]; ok {
+		t.Fatal("a recorded diagnostic was marked as inferred")
+	}
+	record.CostDiagnosticInferred = true
+	if admin := billingChargeResponse(record, true); admin["cost_diagnostic_inferred"] != true || admin["cost_diagnostic"] != record.CostDiagnostic {
+		t.Fatal("missing admin diagnostic or provenance")
+	}
+	user := billingChargeResponse(record, false)
+	for _, key := range []string{"cost_diagnostic", "cost_diagnostic_inferred"} {
+		if _, ok := user[key]; ok {
+			t.Fatalf("unexpected %s in user response", key)
+		}
+	}
+}
+
+func TestBillingInlineCachePreview(t *testing.T) {
+	handler, closeRepo := newBillingManagementTestHandler(t)
+	defer closeRepo()
+	modelsDev := `{"openai":{"models":{"gpt-import":{"cost":{"input":2,"output":8,"cache_read":0.2,"cache_write":2.5}}}}}`
+	for source, catalog := range map[string]string{
+		"models.dev": modelsDev, "auto": modelsDev,
+		"openrouter": `{"data":[{"id":"openai/gpt-import","pricing":{"prompt":"0.000002","completion":"0.000008","input_cache_read":"0.0000002"}}]}`,
+		"litellm":    `{"gpt-import":{"litellm_provider":"openai","input_cost_per_token":0.000002,"output_cost_per_token":0.000008,"cache_read_input_token_cost":0.0000002}}`,
+	} {
+		for _, include := range []bool{true, false} {
+			body := fmt.Sprintf(`{"source":%q,"catalog_json":%s,"targets":[{"provider":"openai","model":"gpt-import"}],"policy":{"overwrite_mode":"missing","default_multiplier":1,"include_cache_prices":%t}}`, source, catalog, include)
+			res := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(res)
+			c.Request = httptest.NewRequest(http.MethodPost, "/billing/model-prices/import/preview", strings.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			handler.PreviewBillingModelPriceImport(c)
+			var preview cluster.BillingModelPriceImportPreview
+			if err := json.Unmarshal(res.Body.Bytes(), &preview); err != nil || len(preview.Rows) != 1 || preview.Rows[0].Final == nil || preview.Rows[0].Official.CacheRead <= 0 || (preview.Rows[0].Final.CacheRead > 0) != include {
+				t.Fatalf("%s/%t: %s", source, include, res.Body.String())
+			}
+		}
+	}
+	res := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(res)
+	c.Request = httptest.NewRequest(http.MethodPost, "/billing/model-prices/import/preview", strings.NewReader(`{"source":"openrouter","catalog_json":{"data":[]},"targets":[{"provider":"openai","model":"gpt-import"}],"policy":{"overwrite_mode":"missing","default_multiplier":1}}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	handler.PreviewBillingModelPriceImport(c)
+	if res.Code != 422 || !strings.Contains(res.Body.String(), "invalid_import_catalog") {
+		t.Fatal(res.Body.String())
 	}
 }

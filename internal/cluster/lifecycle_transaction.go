@@ -24,14 +24,36 @@ const (
 // current_setting includes units (for example, 100ms or 1min). Convert to
 // milliseconds directly instead of enumerating PostgreSQL's configuration catalog.
 // Zero disables a timeout, so treat it as unbounded before applying our limit.
-var lifecycleTimeoutSQL = fmt.Sprintf(`SELECT set_config(name,
+const lifecycleLimitsSQL = `SELECT set_config(name,
 	LEAST(NULLIF(EXTRACT(EPOCH FROM current_setting(name)::interval) * 1000, 0), budget)::bigint::text, true)
 	FROM (VALUES ('lock_timeout', %[1]d), ('statement_timeout', %[2]d),
-		('idle_in_transaction_session_timeout', %[2]d)) AS limits(name, budget)`,
-	lifecycleLockTimeout.Milliseconds(), lifecycleTransactionBudget.Milliseconds())
+		('idle_in_transaction_session_timeout', %[2]d)) AS limits(name, budget)`
+
+var lifecycleTimeoutSQL = fmt.Sprintf(lifecycleLimitsSQL, lifecycleLockTimeout.Milliseconds(), lifecycleTransactionBudget.Milliseconds())
+
+// Keep stalls on the membership and activation rows shorter than a normal
+// lifecycle lock wait. These are per-statement and idle limits, not a new
+// end-to-end deadline for large recovery sets.
+const (
+	membershipLockBudget   = 300 * time.Millisecond
+	membershipStallBudget  = 500 * time.Millisecond
+	subscriptionWorkBudget = 750 * time.Millisecond
+)
+
+var membershipTimeoutSQL = fmt.Sprintf(lifecycleLimitsSQL, membershipLockBudget.Milliseconds(), membershipStallBudget.Milliseconds())
 
 type lifecycleTransactionKey struct{}
-type lifecycleTransactionState struct{ configured bool }
+type lifecycleTransactionState struct {
+	configured bool
+	membership bool
+}
+
+// Apply tighter limits only to a new lifecycle BEGIN. A nested savepoint
+// must not change the enclosing transaction's timeout policy.
+func membershipTransactionContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(contextOrBackground(ctx), lifecycleTransactionBudget)
+	return context.WithValue(ctx, lifecycleTransactionKey{}, &lifecycleTransactionState{membership: true}), cancel
+}
 
 // lifecycleTransactionContext gives each operation its own budget and BEGIN marker.
 // A fresh marker also lets nested transactions configure their own savepoint scope.

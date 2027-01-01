@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -66,7 +66,7 @@ func (r *Repository) ListCredentialConcurrencyPolicies(ctx context.Context) ([]C
 	return policies, nil
 }
 
-// ExportCredentialConcurrencyPolicies adds all active limiter policies to an exchange config root.
+// ExportCredentialConcurrencyPolicies adds active public policies to an exchange config root.
 func (r *Repository) ExportCredentialConcurrencyPolicies(ctx context.Context, root map[string]any) error {
 	if root == nil {
 		return fmt.Errorf("config root is nil")
@@ -79,30 +79,43 @@ func (r *Repository) ExportCredentialConcurrencyPolicies(ctx context.Context, ro
 	if tx.Error != nil {
 		return tx.Error
 	}
-	policies, errPolicies := listCredentialConcurrencyPoliciesTx(ctx, tx)
+	policies, errPolicies := exportCredentialConcurrencyPoliciesTx(ctx, tx, nil)
 	if errPolicies != nil {
 		if errRollback := tx.Rollback().Error; errRollback != nil {
 			return fmt.Errorf("export credential concurrency policies: %w; rollback: %v", errPolicies, errRollback)
 		}
 		return errPolicies
 	}
-	var credentialIDs []string
-	if errFind := tx.WithContext(contextOrBackground(ctx)).Model(&AuthRecord{}).Pluck("uuid", &credentialIDs).Error; errFind != nil {
-		if errRollback := tx.Rollback().Error; errRollback != nil {
-			return fmt.Errorf("export credential concurrency policies: %w; rollback: %v", errFind, errRollback)
-		}
-		return errFind
-	}
 	if errCommit := tx.Commit().Error; errCommit != nil {
 		return errCommit
 	}
-	activeCredentials := make(map[string]struct{}, len(credentialIDs))
-	for _, credentialID := range credentialIDs {
-		activeCredentials[credentialID] = struct{}{}
+	root[credentialConcurrencyPoliciesRootKey] = policies
+	return nil
+}
+
+// A file export includes only credentials actually written to config or auth files.
+// A standalone policy export includes every active public credential.
+func exportCredentialConcurrencyPoliciesTx(ctx context.Context, tx *gorm.DB, serialized map[string]struct{}) (map[string]CredentialConcurrencyExchangePolicy, error) {
+	if serialized != nil {
+		// Retired and private credentials are known but deliberately omitted.
+		var missing []string
+		if errFind := tx.WithContext(ctx).Model(&CredentialConcurrencyPolicyRecord{}).
+			Where("NOT EXISTS (SELECT 1 FROM auth WHERE auth.uuid = credential_id)").
+			Limit(1).Pluck("credential_id", &missing).Error; errFind != nil {
+			return nil, errFind
+		}
+		if len(missing) > 0 {
+			return nil, fmt.Errorf("credential concurrency policy references unresolved credential %s", missing[0])
+		}
+	}
+	public := tx.Where("EXISTS (SELECT 1 FROM auth WHERE auth.uuid = credential_id AND auth.user_id IS NULL AND auth.deleted_at IS NULL)")
+	policies, errPolicies := listCredentialConcurrencyPoliciesTx(ctx, public)
+	if errPolicies != nil {
+		return nil, errPolicies
 	}
 	out := make(map[string]CredentialConcurrencyExchangePolicy)
 	for _, policy := range policies {
-		if _, active := activeCredentials[policy.CredentialID]; !active {
+		if _, written := serialized[policy.CredentialID]; serialized != nil && !written {
 			continue
 		}
 		if policy.MaxInFlight == nil && len(policy.MaxInFlightByModel) == 0 {
@@ -115,8 +128,7 @@ func (r *Repository) ExportCredentialConcurrencyPolicies(ctx context.Context, ro
 		}
 		out[policy.CredentialID] = item
 	}
-	root[credentialConcurrencyPoliciesRootKey] = out
-	return nil
+	return out, nil
 }
 
 // ImportCredentialConcurrencyPolicies imports the policy section in its own concurrency transaction.
@@ -158,30 +170,23 @@ func (r *Repository) importCredentialConcurrencyPoliciesWithLockedActivationGate
 		return errPolicies
 	}
 
-	existing, errExisting := listCredentialConcurrencyPoliciesTx(ctx, tx)
-	if errExisting != nil {
+	// File exchange replaces only public policies. Include retired public rows
+	// for cleanup, but leave even soft-deleted private credentials untouched.
+	var credentialIDs []string
+	if errExisting := tx.WithContext(contextOrBackground(ctx)).Model(&CredentialConcurrencyPolicyRecord{}).
+		Where("NOT EXISTS (SELECT 1 FROM auth WHERE auth.uuid = credential_id AND auth.user_id IS NOT NULL)").
+		Pluck("credential_id", &credentialIDs).Error; errExisting != nil {
 		return errExisting
 	}
 	for credentialID := range policies {
-		if errCredential := ensureCredentialConcurrencyPolicyCredential(ctx, tx, credentialID); errCredential != nil {
+		if errCredential := ensurePublicExchangeCredential(ctx, tx, credentialID); errCredential != nil {
 			return errCredential
 		}
+		credentialIDs = append(credentialIDs, credentialID)
 	}
+	slices.Sort(credentialIDs)
 
-	credentialIDs := make([]string, 0, len(existing)+len(policies))
-	seen := make(map[string]struct{}, len(existing)+len(policies))
-	for _, policy := range existing {
-		seen[policy.CredentialID] = struct{}{}
-		credentialIDs = append(credentialIDs, policy.CredentialID)
-	}
-	for credentialID := range policies {
-		if _, exists := seen[credentialID]; !exists {
-			credentialIDs = append(credentialIDs, credentialID)
-		}
-	}
-	sort.Strings(credentialIDs)
-
-	for _, credentialID := range credentialIDs {
+	for _, credentialID := range slices.Compact(credentialIDs) {
 		exchangePolicy, exists := policies[credentialID]
 		patch := concurrencyExchangePolicyPatch(exchangePolicy, exists)
 		policy := CredentialConcurrencyPolicy{}
@@ -247,9 +252,9 @@ func listCredentialConcurrencyPoliciesTx(ctx context.Context, tx *gorm.DB) ([]Cr
 	return policies, nil
 }
 
-func ensureCredentialConcurrencyPolicyCredential(ctx context.Context, tx *gorm.DB, credentialID string) error {
+func ensurePublicExchangeCredential(ctx context.Context, tx *gorm.DB, credentialID string) error {
 	var count int64
-	if errCount := tx.WithContext(contextOrBackground(ctx)).Model(&AuthRecord{}).Where("uuid = ?", credentialID).Count(&count).Error; errCount != nil {
+	if errCount := tx.WithContext(contextOrBackground(ctx)).Model(&AuthRecord{}).Where("uuid = ? AND user_id IS NULL", credentialID).Count(&count).Error; errCount != nil {
 		return errCount
 	}
 	if count == 0 {

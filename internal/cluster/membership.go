@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -105,7 +107,27 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 		return CPANodeMembershipRecord{}, fmt.Errorf("unsupported membership protocol version %d", request.ProtocolVersion)
 	}
 
-	ctx, cancel := lifecycleTransactionContext(ctx)
+	ctx, cancel := context.WithTimeout(contextOrBackground(ctx), lifecycleTransactionBudget)
+	defer cancel()
+	// Retry only a confirmed pre-write membership lock conflict, after the
+	// global activation/configuration locks have been released. Never replay
+	// a takeover, a nested transaction, or an ambiguous commit.
+	for attempt := 0; ; attempt++ {
+		member, lockConflict, errSubscribe := subscribeMembershipAttempt(ctx, db, request)
+		if !lockConflict || attempt != 0 || request.Takeover || postgresHomeWritePool(db) == nil {
+			return member, errSubscribe
+		}
+		select {
+		case <-ctx.Done():
+			return CPANodeMembershipRecord{}, ctx.Err()
+		case <-time.After(50*time.Millisecond + rand.N(100*time.Millisecond)):
+		}
+	}
+}
+
+func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request SubscribeMembershipRequest) (CPANodeMembershipRecord, bool, error) {
+	var lockConflict bool
+	ctx, cancel := membershipTransactionContext(ctx)
 	defer cancel()
 	accepted := CPANodeMembershipRecord{}
 	operation := "membership_subscribe"
@@ -124,6 +146,13 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 			return errLock
 		}
 
+		// Bound the work under the global gate independently of acquisition.
+		// Keep the parent context for rollback/commit on the original tx.
+		if tx.Dialector.Name() == "postgres" {
+			workCtx, cancelWork := context.WithTimeout(ctx, subscriptionWorkBudget)
+			defer cancelWork()
+			tx = tx.WithContext(workCtx)
+		}
 		lifecycle := LifecycleConfigRecord{}
 		if errLifecycle := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&lifecycle, "id = ?", 1).Error; errLifecycle != nil {
 			return errLifecycle
@@ -153,32 +182,20 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 			}
 		}
 		if errPrevious != nil && !errors.Is(errPrevious, gorm.ErrRecordNotFound) {
+			var pgErr *pgconn.PgError
+			lockConflict = errors.As(errPrevious, &pgErr) && pgErr.Code == postgresLockNotAvailable
 			return errPrevious
 		}
 		if errHome := verifyActiveHomeIncarnation(tx, request.Home); errHome != nil {
 			return errHome
 		}
-		if errPrevious == nil && previous.State != MembershipStateClosed {
-			oldLifetime := "certificate_fingerprint = ? AND membership_connected_at = ?"
-			oldArgs := []any{previous.CertificateFingerprint, previous.ConnectedAt}
-			if errDelete := tx.Where(oldLifetime, oldArgs...).Delete(&CPANodeParticipationRecord{}).Error; errDelete != nil {
-				return errDelete
-			}
-			if errDelete := tx.Where(oldLifetime, oldArgs...).Delete(&CPANodeQuiescenceRecord{}).Error; errDelete != nil {
-				return errDelete
-			}
-			if errDelete := tx.Where(oldLifetime, oldArgs...).Delete(&CPAInFlightSnapshotPartRecord{}).Error; errDelete != nil {
-				return errDelete
-			}
-			if errDelete := tx.Where(oldLifetime, oldArgs...).Delete(&CPAInFlightSnapshotAttemptRecord{}).Error; errDelete != nil {
-				return errDelete
-			}
-			if errDelete := tx.Where(oldLifetime, oldArgs...).Delete(&CPAInFlightSnapshotRecord{}).Error; errDelete != nil {
-				return errDelete
+		if request.Takeover {
+			if errCleanup := clearTakeoverLifetime(tx, previous); errCleanup != nil {
+				return errCleanup
 			}
 		}
 
-		dbNow, errNow := DatabaseNow(ctx, tx)
+		dbNow, errNow := DatabaseNow(tx.Statement.Context, tx)
 		if errNow != nil {
 			return errNow
 		}
@@ -202,9 +219,46 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 			LastSeenAt:              dbNow,
 			UpdatedAt:               dbNow,
 		}
-		return tx.Save(&accepted).Error
+		if errSave := tx.Save(&accepted).Error; errSave != nil {
+			return errSave
+		}
+		if deadline, ok := tx.Statement.Context.Deadline(); ok && !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
+		return nil
 	})
-	return accepted, errTransaction
+	return accepted, lockConflict, errTransaction
+}
+
+// The membership FOR UPDATE lock excludes writers for the old lifetime.
+// PostgreSQL can delete the independent sets in one round trip. Counters
+// belong to the fingerprint, not the lifetime, and survive the takeover.
+func clearTakeoverLifetime(tx *gorm.DB, previous CPANodeMembershipRecord) error {
+	if tx.Dialector.Name() == "postgres" {
+		return tx.Exec(`WITH old_lifetime AS (
+		SELECT ?::text AS certificate_fingerprint, ?::timestamptz AS membership_connected_at
+	), participants AS (
+		DELETE FROM cpa_node_participation WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)
+	), acknowledgements AS (
+		DELETE FROM cpa_node_quiescence WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)
+	), parts AS (
+		DELETE FROM cpa_in_flight_snapshot_parts WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)
+	), attempts AS (
+		DELETE FROM cpa_in_flight_snapshot_attempts WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)
+	)
+	DELETE FROM cpa_in_flight_snapshots WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)`,
+			previous.CertificateFingerprint, previous.ConnectedAt).Error
+	}
+	for _, model := range []any{
+		&CPANodeParticipationRecord{}, &CPANodeQuiescenceRecord{},
+		&CPAInFlightSnapshotPartRecord{}, &CPAInFlightSnapshotAttemptRecord{}, &CPAInFlightSnapshotRecord{},
+	} {
+		if errDelete := tx.Where("certificate_fingerprint = ? AND membership_connected_at = ?",
+			previous.CertificateFingerprint, previous.ConnectedAt).Delete(model).Error; errDelete != nil {
+			return errDelete
+		}
+	}
+	return nil
 }
 
 // RecordParticipation records a Home's connection to an active membership lifetime.

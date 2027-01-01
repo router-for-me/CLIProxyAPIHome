@@ -72,3 +72,33 @@ func TestSOCKSTransportDialContextHonorsCancellation(t *testing.T) {
 		t.Fatal("SOCKS dial did not return after context cancellation")
 	}
 }
+func TestValidSOCKS5(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		ok   bool
+	}{
+		{"username and escaped password", "socks5://name:p%40ss@127.0.0.1:1080", true},
+		{"remote resolution", "socks5h://host.example:1080", true},
+		{"ipv6", "socks5://[2001:db8::1]:65535", true},
+		{"missing scheme", "localhost:1080", false},
+		{"direct", "direct", false},
+		{"global", "", false},
+		{"wrong scheme", "https://localhost:1080", false},
+		{"user only", "socks5://name@host:8080", false},
+		{"no host", "socks5://:1080", false},
+		{"missing port", "socks5://host", false},
+		{"large port", "socks5://host:65536", false},
+		{"zero port", "socks5://host:0", false},
+		{"unbracketed ipv6", "socks5://::1:1080", false},
+		{"query", "socks5://host:8080?secret", false},
+		{"fragment", "socks5://host:8080#secret", false},
+		{"path", "socks5://host:8080/path", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if ValidSOCKS5(tc.raw) != tc.ok {
+				t.Fatalf("validity should be %v", tc.ok)
+			}
+		})
+	}
+}

@@ -26,11 +26,17 @@ const ErrorCodeRefreshOutcomeUnknown = "refresh_outcome_unknown"
 
 // SchedulerRejectError marks a terminal scheduler response, distinct from an exhausted candidate pool.
 type SchedulerRejectError struct {
-	cause Error
+	cause    Error
+	sdkError error
 }
 
 func (e *SchedulerRejectError) Error() string { return e.cause.Error() }
-func (e *SchedulerRejectError) Unwrap() error { return &e.cause }
+func (e *SchedulerRejectError) Unwrap() []error {
+	if e.sdkError == nil {
+		return []error{&e.cause}
+	}
+	return []error{&e.cause, e.sdkError}
+}
 
 // Error describes an authentication related failure in a provider agnostic format.
 type Error struct {

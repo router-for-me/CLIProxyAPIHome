@@ -1,0 +1,405 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"strings"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+	grants "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
+	"gorm.io/gorm"
+)
+
+const maxActiveUserLogins = 4
+
+var (
+	ErrUserOAuthLimit    = errors.New("too many active OAuth sessions for user")
+	ErrAccountConflict   = errors.New("account already linked or does not match this credential")
+	ErrPrivateCredential = errors.New("private credential association cannot be changed")
+)
+
+var activeUserLogins = []string{"starting", "pending", "exchanging"}
+
+// BeginUserOAuth persists a reservation before the SDK performs any upstream work.
+func (r *Repository) BeginUserOAuth(ctx context.Context, userID uint, provider, state, authID string, domainHints ...string) (*OAuthSessionRecord, string, error) {
+	var session *OAuthSessionRecord
+	var raw string
+	errTx := r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
+		var owner UserRecord
+		if errUser := tx.Select("id").Where("id = ? AND disabled = ?", userID, false).Take(&owner).Error; errUser != nil {
+			return errUser
+		}
+		var target AuthRecord
+		if authID != "" {
+			if errTarget := tx.Where("uuid = ? AND user_id = ?", authID, userID).Take(&target).Error; errTarget != nil {
+				return errTarget
+			}
+			if !MatchesReauthorizationProvider(target.Provider, provider, domainHints...) {
+				return gorm.ErrRecordNotFound
+			}
+			provider = target.Provider
+		}
+		// proxyTransaction serializes this count with session creation across nodes.
+		var active int64
+		if errCount := tx.Model(&OAuthSessionRecord{}).
+			Where("user_id = ? AND status IN ? AND expires_at > ?", userID, activeUserLogins, now).
+			Count(&active).Error; errCount != nil {
+			return errCount
+		}
+		if active >= maxActiveUserLogins {
+			return ErrUserOAuthLimit
+		}
+		created, errCreate := NewOAuthSessionRecord(provider, state, nil, now)
+		if errCreate != nil {
+			return errCreate
+		}
+		session = created
+		session.UserID, session.AuthID, session.Status = &userID, authID, "starting"
+		var p *ProxyPoolRecord
+		var errPick error
+		if authID != "" {
+			current, errDecode := RecordToAuth(&target)
+			if errDecode != nil {
+				return errDecode
+			}
+			binding, errBinding := prepareReauthorization(tx, current)
+			if errBinding != nil {
+				return errBinding
+			}
+			if errBind := binding.Bind(session); errBind != nil {
+				return errBind
+			}
+			p, errPick = availableProxy(tx, target.ProxyID)
+			if errPick == nil && p.ProxyURL != current.ProxyURL {
+				return ErrProxyUnavailable
+			}
+		} else {
+			var hint UserProxyBinding
+			if errHint := tx.Where("user_id = ?", userID).Limit(1).Find(&hint).Error; errHint != nil {
+				return errHint
+			}
+			if hint.Status == ProxyUnbound {
+				return ErrProxyUnavailable
+			}
+			requested := ""
+			if active == 0 && hint.Status == ProxyBound {
+				requested = hint.ProxyID
+			}
+			p, errPick = selectCredentialProxy(tx, now, requested, 1)
+		}
+		if errPick != nil {
+			return errPick
+		}
+		session.ProxyID, raw = p.ID, p.ProxyURL
+		return tx.Create(session).Error
+	})
+	if errTx != nil {
+		return nil, "", errTx
+	}
+	return session, raw, nil
+}
+
+// Keep only the server binding after claim, removing the exchange material.
+func userOAuthData(s *OAuthSessionRecord, data map[string]any) (JSONB, error) {
+	if s.AuthID != "" {
+		stored, errData := OAuthSessionData(s)
+		if errData != nil {
+			return nil, errData
+		}
+		if stored[oauthBindingKey] == nil {
+			return nil, ErrAccountConflict
+		}
+		next := make(map[string]any, len(data)+1)
+		maps.Copy(next, data)
+		next[oauthBindingKey] = stored[oauthBindingKey]
+		data = next
+	}
+	if data == nil {
+		return nil, nil
+	}
+	return json.Marshal(data)
+}
+
+// PrepareUserOAuth can shorten a session to match the upstream grant lifetime.
+func (r *Repository) PrepareUserOAuth(ctx context.Context, userID uint, state string, data map[string]any, deadline ...time.Time) error {
+	return r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
+		query := tx.Model(&OAuthSessionRecord{}).Where("user_id = ? AND state = ? AND status = ? AND expires_at > ?", userID, state, "starting", now)
+		var session OAuthSessionRecord
+		if errGet := query.Session(&gorm.Session{}).Select("auth_id", "data").Take(&session).Error; errGet != nil {
+			if errors.Is(errGet, gorm.ErrRecordNotFound) {
+				return ErrOAuthSessionNotPending
+			}
+			return errGet
+		}
+		raw, errMarshal := userOAuthData(&session, data)
+		if errMarshal != nil {
+			return errMarshal
+		}
+		fields := map[string]any{"status": "pending", "data": raw}
+		if len(deadline) > 0 {
+			if !deadline[0].After(now) {
+				return ErrOAuthSessionNotPending
+			}
+			query = query.Where("expires_at >= ?", deadline[0])
+			fields["expires_at"] = deadline[0]
+		}
+		result := query.Updates(fields)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrOAuthSessionNotPending
+		}
+		return nil
+	})
+}
+
+func (r *Repository) UserOAuthStatus(ctx context.Context, userID uint, state string) (*OAuthSessionRecord, error) {
+	db, errDB := r.database()
+	if errDB != nil {
+		return nil, errDB
+	}
+	var s OAuthSessionRecord
+	if errGet := db.WithContext(contextOrBackground(ctx)).Select("provider", "status", "auth_id", "expires_at", "error").
+		Where("user_id = ? AND state = ?", userID, state).Take(&s).Error; errGet != nil {
+		return nil, errGet
+	}
+	now, errTime := DatabaseNow(ctx, db)
+	if errTime != nil {
+		return nil, errTime
+	}
+	if !s.ExpiresAt.After(now) {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return &s, nil
+}
+
+func userLogin(tx *gorm.DB, userID uint, state, status string, now time.Time) (*OAuthSessionRecord, *ProxyPoolRecord, error) {
+	var s OAuthSessionRecord
+	if errGet := tx.Where("user_id = ? AND state = ? AND expires_at > ?", userID, state, now).Take(&s).Error; errGet != nil {
+		return nil, nil, errGet
+	}
+	if s.Status != status {
+		return nil, nil, ErrOAuthSessionNotPending
+	}
+	owner := tx.Model(&UserRecord{}).Where("id = ? AND disabled = ?", userID, false)
+	if s.AuthID != "" {
+		owner = owner.Where("EXISTS (?)", tx.Model(&AuthRecord{}).Select("1").Where("uuid = ? AND user_id = ? AND proxy_id = ?", s.AuthID, userID, s.ProxyID))
+	}
+	var count int64
+	if errOwner := owner.Count(&count).Error; errOwner != nil {
+		return nil, nil, errOwner
+	}
+	if count != 1 {
+		return nil, nil, ErrProxyUnavailable
+	}
+	p, errProxy := availableProxy(tx, s.ProxyID)
+	if errProxy != nil {
+		return nil, nil, errProxy
+	}
+	return &s, p, nil
+}
+
+// ClaimUserOAuth admits exactly one code exchange, even across different nodes.
+// Check the stored flow and callback before consuming its one-time state.
+func (r *Repository) ClaimUserOAuth(ctx context.Context, userID uint, state string, checks ...func(*OAuthSessionRecord) error) (*OAuthSessionRecord, string, error) {
+	var session *OAuthSessionRecord
+	var raw string
+	errTx := r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
+		s, p, errLogin := userLogin(tx, userID, state, "pending", now)
+		if errLogin != nil {
+			return errLogin
+		}
+		for _, check := range checks {
+			if errCheck := check(s); errCheck != nil {
+				return errCheck
+			}
+		}
+		session, raw = s, p.ProxyURL
+		remaining, errData := userOAuthData(s, nil)
+		if errData != nil {
+			return errData
+		}
+		result := tx.Model(&OAuthSessionRecord{}).Where("state = ? AND status = ?", state, "pending").Updates(map[string]any{"status": "exchanging", "data": remaining})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrOAuthSessionNotPending
+		}
+		return nil
+	})
+	return session, raw, errTx
+}
+
+func (r *Repository) FinishUserOAuth(ctx context.Context, userID uint, state string, cancel bool) error {
+	return r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
+		var s OAuthSessionRecord
+		if errGet := tx.Select("state", "status").Where("user_id = ? AND state = ?", userID, state).Take(&s).Error; errGet != nil {
+			return errGet
+		}
+		status := "error"
+		if cancel {
+			status = "cancelled"
+		}
+		result := tx.Model(&OAuthSessionRecord{}).Where("state = ? AND user_id = ? AND status IN ?", state, userID, activeUserLogins).Updates(map[string]any{"status": status, "data": nil})
+		return result.Error
+	})
+}
+
+func cancelUserLogins(tx *gorm.DB, userID uint, now time.Time) error {
+	if errUpdate := tx.Model(&OAuthSessionRecord{}).Where("user_id = ? AND status IN ?", userID, activeUserLogins).
+		Updates(map[string]any{"status": "cancelled", "data": nil, "updated_at": now}).Error; errUpdate != nil {
+		return errUpdate
+	}
+	return nil
+}
+
+func cancelProxyLogins(tx *gorm.DB, proxyIDs []string, now time.Time) error {
+	if errUpdate := tx.Model(&OAuthSessionRecord{}).Where("proxy_id IN ? AND user_id IS NOT NULL AND status IN ?", proxyIDs, activeUserLogins).
+		Updates(map[string]any{"status": "cancelled", "data": nil, "updated_at": now}).Error; errUpdate != nil {
+		return errUpdate
+	}
+	return nil
+}
+
+func (r *Repository) PurgeUserOAuth(ctx context.Context, _ time.Time, limit int) (int64, error) {
+	var count int64
+	errTx := r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
+		states := tx.Model(&OAuthSessionRecord{}).Select("state").Where("user_id IS NOT NULL AND expires_at <= ?", now).Limit(limit)
+		result := tx.Where("state IN (?)", states).Delete(&OAuthSessionRecord{})
+		if result.Error != nil {
+			return result.Error
+		}
+		count = result.RowsAffected
+		return nil
+	})
+	return count, errTx
+}
+
+// Retain the display spelling for existing user responses.
+func privateAccountID(auth *coreauth.Auth) string {
+	for _, field := range grants.OAuthAccountIDFields(auth.Provider) {
+		if id, ok := auth.Metadata[field].(string); ok && strings.TrimSpace(id) != "" {
+			return strings.TrimSpace(id)
+		}
+	}
+	return ""
+}
+
+func kimiGrantFingerprint(auth *coreauth.Auth) string {
+	token, _ := auth.Metadata["refresh_token"].(string)
+	return sdk.OAuthGrantFingerprint("", token, "", auth.Provider)
+}
+
+func privateIdentity(auth *coreauth.Auth) string {
+	if auth.Provider == "kimi" || auth.Provider == "kimi-ai" {
+		if auth.OwnerUserID != nil && auth.PrivateGrantIdentity != "" {
+			return auth.PrivateGrantIdentity
+		}
+		return kimiGrantFingerprint(auth)
+	}
+	id := grants.ResolveOAuthIdentity(auth.OAuthCredential(), grants.OAuthRequireSameAccount).AccountID
+	if id == "" {
+		return ""
+	}
+	return hashValue(auth.Provider + "\x00" + id)
+}
+
+// Serialize public import and private login around the same conflict check.
+// JSON paths are fixed by the server. All values use bound parameters.
+func checkCredentialConflict(tx *gorm.DB, a *coreauth.Auth, identity string) error {
+	field := func(name string) string {
+		if tx.Dialector.Name() == "postgres" {
+			return "NULLIF(trim(auth_json -> 'metadata' ->> '" + name + "'), '')"
+		}
+		return "NULLIF(trim(json_extract(auth_json, '$.metadata." + name + "')), '')"
+	}
+	query := tx.Model(&AuthRecord{}).Where("provider = ? AND uuid <> ?", a.Provider, a.ID)
+	if a.OwnerUserID == nil {
+		query = query.Where("user_id IS NOT NULL")
+	}
+	switch {
+	case a.Provider == "kimi" || a.Provider == "kimi-ai":
+		// A rotated grant may no longer match its original fingerprint.
+		token, _ := a.Metadata["refresh_token"].(string)
+		query = query.Where("private_identity = ? OR "+field("refresh_token")+" = ?", identity, strings.TrimSpace(token))
+	case a.OwnerUserID == nil:
+		query = query.Where("private_identity = ?", identity)
+	default:
+		// Public rows carry only the SDK's original metadata.
+		var fields []string
+		for _, name := range grants.OAuthAccountIDFields(a.Provider) {
+			fields = append(fields, field(name))
+		}
+		expr := "COALESCE(" + strings.Join(fields, ", ") + ", '')"
+		id := privateAccountID(a)
+		if a.Provider == "codex" || a.Provider == "meta" {
+			expr, id = "lower("+expr+")", strings.ToLower(id)
+		}
+		query = query.Where("private_identity = ? OR (user_id IS NULL AND "+expr+" = ?)", identity, id)
+	}
+	var found []string
+	if errFind := query.Limit(1).Pluck("uuid", &found).Error; errFind != nil {
+		return errFind
+	}
+	if len(found) != 0 {
+		return ErrAccountConflict
+	}
+	return nil
+}
+
+func (r *Repository) CompleteUserOAuth(ctx context.Context, userID uint, state string, auth *coreauth.Auth, key string) error {
+	if auth == nil || auth.ID == "" || userID == 0 {
+		return ErrPrivateCredential
+	}
+	return r.proxyTransaction(ctx, func(tx *gorm.DB, now time.Time) error {
+		s, p, errLogin := userLogin(tx, userID, state, "exchanging", now)
+		if errLogin != nil {
+			return errLogin
+		}
+		if auth.Provider != s.Provider || (s.AuthID != "" && s.AuthID != auth.ID) {
+			return ErrAccountConflict
+		}
+		if s.AuthID == "" && strings.TrimSpace(key) == "" {
+			return ErrPrivateCredential
+		}
+		if errLock := lockAPIKeyMutationTransaction(tx); errLock != nil {
+			return errLock
+		}
+		if s.AuthID != "" {
+			if errRenew := persistReauthorization(ctx, tx, s, auth.OAuthCredential(), now); errRenew != nil {
+				return errRenew
+			}
+		} else {
+			auth.OwnerUserID = &userID
+			setCredentialProxy(auth, p.ProxyURL)
+			identity := privateIdentity(auth)
+			if identity == "" {
+				return ErrAccountConflict
+			}
+			if errCheck := checkCredentialConflict(tx, auth, identity); errCheck != nil {
+				return errCheck
+			}
+			auth.PoolProxyID = p.ID
+			if errHint := tx.Where("user_id = ? AND status = ?", userID, ProxyBound).Delete(&UserProxyBinding{}).Error; errHint != nil {
+				return errHint
+			}
+			if _, errSave := NewRepository(tx).UpsertAuth(ctx, auth, "upsert"); errSave != nil {
+				return errSave
+			}
+			entry := APIKeyRecord{AuthID: &auth.ID, UserID: &userID, APIKey: key, Channels: emptyAPIKeyChannelsJSON(), ModelGroups: emptyAPIKeyModelGroupsJSON()}
+			if errKey := insertAPIKey(tx, &entry); errKey != nil {
+				return errKey
+			}
+			if errEvent := appendEvent(tx, "config", "upsert", configAPIKeysRootKey, now.UnixNano()); errEvent != nil {
+				return errEvent
+			}
+		}
+		return tx.Model(s).Updates(map[string]any{"status": "complete", "auth_id": auth.ID, "completed_at": now, "expires_at": now.Add(oauthCompletedSessionTTL), "data": nil}).Error
+	})
+}

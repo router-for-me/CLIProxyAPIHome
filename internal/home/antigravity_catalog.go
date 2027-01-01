@@ -8,6 +8,8 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	sdkgrant "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
@@ -166,36 +168,47 @@ func (h *antigravityModelCapabilityHints) filterDeniedCatalogModels() {
 	}
 }
 
-func (h antigravityModelCapabilityHints) publicCatalogModels(business bool) []*ModelInfo {
-	var models []*ModelInfo
-	for _, id := range slices.Sorted(maps.Keys(h.CatalogModels)) {
-		if _, allowed := h.ModelIDs[id]; !allowed || (!business && isAntigravityBusinessModel(id)) {
-			continue
-		}
-		entry := h.CatalogModels[id]
-		// Keep legacy listing behavior for entries without a public descriptor.
+// buildCatalog keeps Home's stricter descriptor and business grants separate
+// from the SDK's shared model, deprecation and family publication rules.
+func (h antigravityModelCapabilityHints) buildCatalog(static []*ModelInfo, opts publication.AntigravityOptions) ([]*ModelInfo, []*ModelInfo) {
+	hints := h.AntigravityModelCapabilityHints.Clone()
+	for id, entry := range hints.CatalogModels {
+		// A bare enum can authorize a static model, not create a new public definition.
 		if !isAntigravityBusinessModel(id) && entry.DisplayName == "" && entry.Description == "" && entry.InputTokenLimit == 0 &&
 			entry.OutputTokenLimit == 0 && len(entry.InputModalities) == 0 && len(entry.OutputModalities) == 0 && len(entry.ThinkingLevels) == 0 {
+			delete(hints.CatalogModels, id)
 			continue
 		}
-		model := &ModelInfo{
-			ID: id, Name: id, Object: "model", OwnedBy: "antigravity", Type: "antigravity",
-			DisplayName: entry.DisplayName, Description: entry.Description,
-			ContextLength: entry.InputTokenLimit, MaxCompletionTokens: entry.OutputTokenLimit,
-			SupportedInputModalities:  slices.Clone(entry.InputModalities),
-			SupportedOutputModalities: slices.Clone(entry.OutputModalities),
-		}
-		slices.Sort(model.SupportedInputModalities)
-		slices.Sort(model.SupportedOutputModalities)
-		if len(entry.ThinkingLevels) > 0 {
-			model.Thinking = &registry.ThinkingSupport{Levels: slices.Clone(entry.ThinkingLevels)}
-		}
-		if model.DisplayName == "" {
-			model.DisplayName = id
-		}
-		models = append(models, model)
+		slices.Sort(entry.InputModalities)
+		slices.Sort(entry.OutputModalities)
 	}
-	return models
+	for _, id := range []string{antigravityOrchestratorProModelID, antigravityOrchestratorProG1ModelID, antigravityOrchestratorWorkerModelID} {
+		if _, listed := hints.CatalogModels[id]; !opts.Business || !listed {
+			delete(hints.ModelIDs, id)
+			delete(hints.DeprecatedModelReroutes, id)
+		}
+	}
+	base := make([]*metadata.ModelInfo, len(static))
+	for i, model := range static {
+		base[i] = model.SDKModel()
+	}
+	models, candidates := publication.BuildAntigravityCatalog(base, hints, opts)
+	return homeCatalogModels(models), homeCatalogModels(candidates)
+}
+
+func homeCatalogModels(models []*metadata.ModelInfo) []*ModelInfo {
+	out := make([]*ModelInfo, 0, len(models))
+	for _, model := range models {
+		info := registry.ModelFromSDK(model)
+		if model.SupportsWebSearch && (info.NativeCapabilities == nil || info.NativeCapabilities.WebSearch == nil) {
+			if info.NativeCapabilities == nil {
+				info.NativeCapabilities = &registry.NativeCapabilities{}
+			}
+			info.NativeCapabilities.WebSearch = new(true)
+		}
+		out = append(out, info)
+	}
+	return out
 }
 
 func validAntigravityCatalogKey(raw string) string {
@@ -204,15 +217,6 @@ func validAntigravityCatalogKey(raw string) string {
 		return ""
 	}
 	return id
-}
-
-func antigravityCatalogModelExcluded(id string, excluded []string) bool {
-	for _, raw := range excluded {
-		if pattern := strings.ToLower(strings.TrimSpace(raw)); pattern != "" && matchWildcard(pattern, id) {
-			return true
-		}
-	}
-	return false
 }
 
 // projectAntigravityCatalogAliases preserves Home's distinction between a model

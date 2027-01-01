@@ -54,6 +54,13 @@ func (a *Auth) policyCredential() *sdk.Auth {
 
 func (a *Auth) AuthKind() string { return a.policyCredential().AuthKind() }
 
+// OAuthCredential returns the stored SDK view for identity and grant checks.
+// The maps belong to the caller's Home credential.
+func (a *Auth) OAuthCredential() *sdk.Auth { return a.storedCredential() }
+
+// IsPluginCredential includes older files without the SDK ownership flag.
+func (a *Auth) IsPluginCredential() bool { return a != nil && hasPluginAuthProvenance(a) }
+
 // IsCodexUseSIWC reads the effective Codex grant mode from Home's record.
 func IsCodexUseSIWC(a *Auth) bool {
 	return sdk.IsCodexUseSIWC(a.policyCredential())
