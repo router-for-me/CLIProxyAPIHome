@@ -657,6 +657,14 @@ Creates a pending client certificate enrollment record and returns a Home JWT th
 
 Read or write the configuration tree through `/config`. Replace dots with slashes in paths to individual settings. See the [field reference](#config-field-reference).
 
+### Conditional configuration writes
+
+Successful reads of `/config`, `/config.yaml`, and `/config/*path` share a strong `ETag` for the entire normalized YAML snapshot, including provider credentials. An edit anywhere in the tree can invalidate a subtree's tag. Successful writes return the version after database reconciliation.
+
+Send the tag exactly as received, including its quotes, in `If-Match` on `PUT`, `PATCH`, or `DELETE`. Home compares it inside the write transaction. A list passes if any strong tag matches. An empty value or a weak tag alone fails. Omitting the header preserves unconditional writes. A standalone `*` accepts any current version.
+
+On `412 precondition_failed`, Home returns the current `ETag` and leaves the configuration unchanged. Fetch the latest configuration and review the changes before resubmitting a draft.
+
 ### GET `/config`
 
 Returns the normalized v8 view of persisted Home configuration and database-backed upstream API-key credentials, with `config-version: 8`. This is a persisted configuration view, not a dump of every effective runtime default. Optional absent fields can be omitted. Reads set `Cache-Control: no-store`.
@@ -752,6 +760,7 @@ JSON writes preserve omitted TURN `username`/`credential` values only when the n
 | `400` | `read_only_field` | A Home-owned revision was changed or removed. `field` contains its slash-separated path. |
 | `404` | `not_found` | Selected config field does not exist. |
 | `409` | `credential_identity_conflict` | Credential identity conflicts with persisted state. |
+| `412` | `precondition_failed` | `If-Match` did not match the current configuration version. |
 | `422` | `invalid_config`, `invalid_credential` | Runtime config or credential reconciliation validation failed. |
 | `500` | `config_load_failed`, `auth_load_failed`, `write_failed`, `reload_failed` | Database/load/write/reload failure. A reload error can occur after commit. Reread state before retrying. |
 

@@ -655,6 +655,14 @@ GET /assets/*
 
 使用 `/config` 读写配置树。按字段查询时，将配置键中的点号替换为 `/`。具体字段见[配置字段参考](#配置字段参考)。
 
+### 配置写入的版本校验
+
+成功读取 `/config`、`/config.yaml` 和 `/config/*path` 时，响应头会返回同一个强 `ETag`，代表包含供应商凭证的完整规范化 YAML 快照。修改其他字段也可能使子树的版本失效。写入成功后，响应头会返回数据库完成凭证协调后的新版本。
+
+发送 `PUT`、`PATCH` 或 `DELETE` 时，将读取到的 `ETag` 连同双引号原样放入 `If-Match`。Home 在写入事务内校验版本。多个标签中有一个强标签匹配即可通过。空值或仅含弱标签的请求无法通过。省略该请求头时保留原有的无条件写入行为。单独使用 `*` 可匹配任意当前版本。
+
+若返回 `412 precondition_failed`，Home 会在响应头中提供当前 `ETag`，并保留配置原状。请重新读取配置，核对差异后再提交草稿。
+
 ### GET `/config`
 
 返回持久化 Home 配置和数据库中上游 API Key 凭证的规范化 v8 视图，包含 `config-version: 8`。这是持久化配置视图，不保证列出所有运行时默认值。未配置的可选字段可以省略。读取响应设置 `Cache-Control: no-store`。
@@ -748,6 +756,7 @@ JSON 写入仅在新旧 ICE 服务器的 `urls` 列表内容和顺序相同时�
 | `400` | `read_only_field` | 修改或删除了 Home 管理的修订号。`field` 返回 `/` 分隔的字段路径。 |
 | `404` | `not_found` | 所选配置字段不存在。 |
 | `409` | `credential_identity_conflict` | 凭证身份与持久化记录冲突。 |
+| `412` | `precondition_failed` | `If-Match` 未匹配当前配置版本。 |
 | `422` | `invalid_config`、`invalid_credential` | 运行时配置或凭证协调校验失败。 |
 | `500` | `config_load_failed`、`auth_load_failed`、`write_failed`、`reload_failed` | 数据库、读取、写入或重载失败。重载错误可能发生在提交之后，重试前应重新读取状态。 |
 
