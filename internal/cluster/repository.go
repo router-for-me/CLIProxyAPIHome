@@ -695,6 +695,20 @@ func (r *Repository) LiveClusterNodeByIPAndSecret(ctx context.Context, ip string
 	return record, nil
 }
 
+// listDiscoverableHomes advertises only the live process that published each
+// address. A retired or fenced process can still have a fresh cluster heartbeat.
+func (r *Repository) listDiscoverableHomes(ctx context.Context, cutoff time.Time) ([]ClusterNodeRecord, error) {
+	db, errDB := r.database()
+	if errDB != nil {
+		return nil, errDB
+	}
+	var nodes []ClusterNodeRecord
+	errFind := liveHomeQuery(db.WithContext(contextOrBackground(ctx)), cutoff).
+		Select("node.ip, node.port, node.client_count, node.started_at, node.last_seen_at").
+		Where("node.port > 0 AND process.home_ip IS NOT NULL").Scan(&nodes).Error
+	return nodes, errFind
+}
+
 // ListLiveClusterNodes returns live cluster nodes.
 func (r *Repository) ListLiveClusterNodes(ctx context.Context, cutoff time.Time) ([]ClusterNodeRecord, error) {
 	db, errDB := r.database()

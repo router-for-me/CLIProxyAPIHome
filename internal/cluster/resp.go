@@ -202,8 +202,7 @@ func (h *RESPHandler) nodesPayload(ctx context.Context) ([]byte, error) {
 	if errNow != nil {
 		return nil, errNow
 	}
-	cutoff := now.Add(-timeout)
-	nodes, errNodes := h.repo.ListLiveClusterNodes(ctx, cutoff)
+	nodes, errNodes := h.repo.listDiscoverableHomes(ctx, now.Add(-timeout))
 	if errNodes != nil {
 		return nil, errNodes
 	}

@@ -110,6 +110,10 @@ In cluster mode, the Management API operates directly on database data. The defa
 
 RESP password authentication has been removed. Home RESP access only accepts mTLS-authenticated clients; CPA should connect with `-home-jwt` or configured TLS material. `allow-host` is only an IP allowlist and is not a password mechanism.
 
+For rolling upgrades, give each CPA its own client certificate, leave cluster discovery enabled, and verify that every CPA can reach each Home at its advertised address. Restart one Home at a time. Before stopping the next Home, confirm that the restarted node appears in `CLUSTER NODES`, allow a fresh node list to reach the CPAs (normally broadcast every 30 seconds), and verify a request through each CPA.
+
+If a CPA logs `connection refused`, check the address in the failed dial. It can still point to the previous Home. An `active membership` error means Home received the subscription but the certificate still has an owner. Check for a shared certificate. If a dispatch lost its reply during shutdown, allow the cluster to reclaim the previous membership safely.
+
 Docker Compose uses `docker-compose.sqlite.yml` or `docker-compose.pgsql.yml`. Copy the matching `cluster.sqlite.example.yaml` or `cluster.pgsql.example.yaml` to `cluster.yaml`, then use `/CLIProxyAPIHome/data/home.db` for SQLite or `postgres` as the PostgreSQL host. Select either database type when importing existing local state:
 
 ```bash
