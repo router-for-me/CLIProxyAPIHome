@@ -13,8 +13,15 @@ import (
 // ClientHeartbeatV1 is both the subscription opt-in and the heartbeat PING payload.
 const ClientHeartbeatV1 = "home-heartbeat/1"
 
+// MembershipLeaveV1 requests an opaque receipt for this subscription only.
+const MembershipLeaveV1 = "home-leave/1"
+
 // handleConfig preserves the membership arguments and ACK for older clients.
 func handleConfig(ctx context.Context, env dispatch.Env, args []string) dispatch.Reply {
+	leave := len(args) >= 3 && args[len(args)-1] == MembershipLeaveV1
+	if leave {
+		args = args[:len(args)-1]
+	}
 	clientHeartbeat := len(args) >= 3 && args[len(args)-1] == ClientHeartbeatV1
 	if clientHeartbeat {
 		args = args[:len(args)-1]
@@ -60,6 +67,9 @@ func handleConfig(ctx context.Context, env dispatch.Env, args []string) dispatch
 	} else if len(args) >= 4 {
 		return dispatch.Err("invalid membership instance ID")
 	}
+	if leave && (!clientHeartbeat || instanceID == "" || env.Conn.SubscribeMembership == nil) {
+		return dispatch.Err("membership leave requires a versioned subscription")
+	}
 
 	var lifetimeMetadata *cluster.ConnectionLifetime
 	subscribed := env.Conn.IsSubscribed != nil && env.Conn.IsSubscribed()
@@ -81,6 +91,7 @@ func handleConfig(ctx context.Context, env dispatch.Env, args []string) dispatch
 	}
 	if !subscribed {
 		env.Conn.ClientHeartbeat = clientHeartbeat
+		env.Conn.MembershipLeave = leave
 	}
 
 	return dispatch.Reply{

@@ -15,6 +15,7 @@ type EventWatcher struct {
 	hasLastSeen    bool
 	detailsPending bool
 	pollInterval   time.Duration
+	wake           chan struct{}
 	onEvent        func(context.Context, ClusterEventRecord) error
 }
 
@@ -23,6 +24,7 @@ func NewEventWatcher(repo *Repository, pollInterval time.Duration, onEvent func(
 	return &EventWatcher{
 		repo:         repo,
 		pollInterval: pollInterval,
+		wake:         make(chan struct{}, 1),
 		onEvent:      onEvent,
 	}
 }
@@ -33,6 +35,14 @@ func NewEventWatcherFrom(repo *Repository, pollInterval time.Duration, lastSeenI
 	watcher.lastSeenID = lastSeenID
 	watcher.hasLastSeen = true
 	return watcher
+}
+
+// Wake coalesces committed events. Only Start advances the ordered event cursor.
+func (w *EventWatcher) Wake() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
 }
 
 // Start starts the process.
@@ -80,12 +90,13 @@ func (w *EventWatcher) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			if errPoll := w.poll(ctx); errPoll != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				return errPoll
+		case <-w.wake:
+		}
+		if errPoll := w.poll(ctx); errPoll != nil {
+			if ctx.Err() != nil {
+				return nil
 			}
+			return errPoll
 		}
 	}
 }

@@ -399,6 +399,7 @@ func run() int {
 
 	respSrv = respserver.New(addr, rt)
 	if clusterRepo != nil {
+		respSrv.SetMembershipLeaveWake(eventWatcher.Wake)
 		coordinator = cluster.NewCoordinator(clusterRepo, cluster.NodeIdentity{
 			IP:   clusterClientAddr,
 			Port: clusterAdvertisedPort,

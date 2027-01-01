@@ -51,6 +51,7 @@ type Server struct {
 	inFlightLimits          atomic.Pointer[cluster.InFlightLimits]
 	clusterBroadcastMu      sync.Mutex
 	clusterBroadcast        *clusterSubscriptionBroadcast
+	wakeMembershipLeave     func()
 }
 
 const (
@@ -637,6 +638,10 @@ func (s *Server) HandleConn(ctx context.Context, conn net.Conn) {
 					_ = writer.WriteRedisError("ERR cluster disabled")
 					return
 				}
+				if len(args) >= 2 && strings.EqualFold(args[1], "LEAVE") {
+					s.handleMembershipLeave(connectionCtx, tracked, writer, args)
+					return
+				}
 				if len(args) >= 2 && strings.EqualFold(args[1], "BALANCE") {
 					handler, supported := s.cluster.(clusterRebalanceHandler)
 					if !supported {
@@ -756,6 +761,12 @@ func (s *Server) HandleConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		if pendingConfigSubscriptionReady != nil {
+			if connEnv.MembershipLeave {
+				if errReceipt := tracked.writeLeaveReceipt(writer); errReceipt != nil {
+					log.Warn("failed to send Home membership leave receipt")
+					return
+				}
+			}
 			payload, errConfig := s.runtime.ReadConfigYAMLContext(connectionCtx)
 			if errConfig != nil {
 				close(pendingConfigSubscriptionAborted)
