@@ -29,7 +29,7 @@ func liveHomeSet(nodes []ClusterNodeRecord) HomeSet {
 // AnnounceReady wakes peers once this Home can accept CPA connections.
 func (c *Coordinator) AnnounceReady(ctx context.Context) {
 	if home, ok := c.HomeIncarnation(); ok {
-		c.repo.notifyHomeChange(ctx, home)
+		c.coordination.notifyHomeChange(ctx, home)
 	}
 }
 

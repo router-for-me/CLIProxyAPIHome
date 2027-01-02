@@ -75,7 +75,7 @@ func (h *RESPHandler) ClassifyConnection(ctx context.Context, fingerprint string
 	if !initialized {
 		return ConnectionLifetime{}, fmt.Errorf("cluster resp: Home incarnation is not initialized")
 	}
-	return h.repo.ClassifyConnection(ctx, fingerprint, home)
+	return h.liveness().ClassifyConnection(ctx, fingerprint, home)
 }
 
 // SubscribeMembership creates a membership owned by this Home incarnation.
@@ -91,7 +91,7 @@ func (h *RESPHandler) RefreshCPALiveness(ctx context.Context, lifetime Connectio
 	if lifetime.Home != home {
 		return ErrHomeIncarnationFenced
 	}
-	return h.repo.RefreshCPALiveness(ctx, lifetime)
+	return h.liveness().RefreshCPALiveness(ctx, lifetime)
 }
 
 // SubscribeMembership creates a membership owned by this Home incarnation.
@@ -103,7 +103,7 @@ func (h *RESPHandler) SubscribeMembership(ctx context.Context, fingerprint strin
 	if !initialized {
 		return ConnectionLifetime{}, fmt.Errorf("cluster resp: Home incarnation is not initialized")
 	}
-	member, errSubscribe := h.repo.SubscribeMembership(ctx, SubscribeMembershipRequest{
+	member, errSubscribe := h.liveness().SubscribeMembership(ctx, SubscribeMembershipRequest{
 		Fingerprint:             fingerprint,
 		NodeID:                  nodeID,
 		Home:                    home,
@@ -204,11 +204,12 @@ func (h *RESPHandler) ClusterNodes(ctx context.Context, previous HomeSet) ([]byt
 	}
 	// Notifications can stop after comparing the live set. Only full snapshots
 	// need the lease and the process list unconditionally.
-	db, errDB := h.repo.database()
+	repo := h.liveness()
+	db, errDB := repo.database()
 	if errDB != nil {
 		return nil, nil, errDB
 	}
-	combined := previous == nil && h.coordinator != nil && h.coordinator.repo == h.repo &&
+	combined := previous == nil && h.coordinator != nil && h.coordinator.coordination == repo &&
 		h.coordinator.heartbeatTimeout == timeout && timeout%time.Microsecond == 0 && postgresHomeWritePool(db) != nil
 	var nodes []ClusterNodeRecord
 	var master *ClusterNodeRecord
@@ -220,7 +221,7 @@ func (h *RESPHandler) ClusterNodes(ctx context.Context, previous HomeSet) ([]byt
 		if errNow != nil {
 			return nil, nil, errNow
 		}
-		nodes, errNodes = h.repo.listDiscoverableHomes(ctx, now.Add(-timeout))
+		nodes, errNodes = repo.listDiscoverableHomes(ctx, now.Add(-timeout))
 	}
 	if errNodes != nil {
 		return nil, nil, errNodes
@@ -298,7 +299,7 @@ func (h *RESPHandler) authorizeNode(ctx context.Context, remoteIP string, secret
 		return nil, errNow
 	}
 	cutoff := now.Add(-timeout)
-	node, errNode := h.repo.LiveClusterNodeByIPAndSecret(ctx, remoteIP, secret, cutoff)
+	node, errNode := h.liveness().LiveClusterNodeByIPAndSecret(ctx, remoteIP, secret, cutoff)
 	if errNode != nil {
 		return nil, errNode
 	}
@@ -312,7 +313,7 @@ func (h *RESPHandler) databaseNow(ctx context.Context) (time.Time, error) {
 	if h == nil || h.repo == nil {
 		return time.Time{}, fmt.Errorf("cluster resp: repository is nil")
 	}
-	db, errDB := h.repo.database()
+	db, errDB := h.liveness().database()
 	if errDB != nil {
 		return time.Time{}, errDB
 	}
@@ -616,4 +617,14 @@ func parseClusterRESPError(line string) error {
 		Message:    errorMessage,
 		HTTPStatus: statusCode,
 	}
+}
+
+// liveness returns the repository for CPA liveness, membership and node lookups: the
+// coordinator's coordination pool when one is configured, otherwise the handler's own.
+// Rebalance commands, fingerprint cancellation and certificate signing stay on h.repo.
+func (h *RESPHandler) liveness() *Repository {
+	if h.coordinator != nil && h.coordinator.coordination != nil {
+		return h.coordinator.coordination
+	}
+	return h.repo
 }
