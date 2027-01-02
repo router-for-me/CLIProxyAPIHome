@@ -29,6 +29,7 @@ type fingerprintEntry struct {
 	fenceRevision int64
 	fencedSignal  chan struct{}
 	liveness      *subscriptionLiveness
+	leaveToken    string
 	connections   map[*TrackedConnection]struct{}
 	handlers      int
 	changed       chan struct{}
@@ -243,6 +244,7 @@ func (r *FingerprintRegistry) fence(ctx context.Context, lifetime cluster.Connec
 	entry.mu.Lock()
 	if !entry.fenced {
 		entry.fenced = true
+		entry.leaveToken = ""
 		close(entry.fencedSignal)
 	}
 	if revision > entry.fenceRevision {

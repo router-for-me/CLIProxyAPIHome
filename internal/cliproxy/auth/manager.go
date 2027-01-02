@@ -3337,9 +3337,10 @@ func (m *Manager) RefreshAuthCredential(ctx context.Context, target *Auth) (*Aut
 		ctx = context.Background()
 	}
 
-	m.mu.RLock()
+	if errProxy := m.CheckPrivateProxy(ctx, target); errProxy != nil {
+		return nil, errProxy
+	}
 	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
-	m.mu.RUnlock()
 	if cfg == nil {
 		cfg = &internalconfig.Config{}
 	}

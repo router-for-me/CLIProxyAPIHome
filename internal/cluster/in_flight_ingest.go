@@ -432,6 +432,22 @@ func (r *Repository) stageInFlightFrame(ctx context.Context, tx *gorm.DB, identi
 		result.State = "complete"
 		return nil
 	}
+	// Only the winner of the seed insert may publish the first frame.
+	// The revision number alone does not identify a new lifetime.
+	if !found && singlePayload != nil && postgresHomeWritePool(r.db) != nil && inFlightFrameMatchesAttempt(frame, attempt) {
+		duplicateAt, errFirst := publishFirstSingleInFlightPostgres(tx, identity, frame, raw, singlePayload)
+		if errFirst != nil {
+			return errFirst
+		}
+		if !duplicateAt.IsZero() {
+			// A prior part remains locked. Preserve the exact raw replay and rejection rules.
+			return r.stageInFlightPart(ctx, tx, identity, &attempt, frame, raw, duplicateAt, limits, result)
+		}
+		result.Accepted = true
+		result.Published = true
+		result.State = "complete"
+		return nil
+	}
 	// The attempt lookup, conflicting insert, and winner lookup may all wait. Timestamp only after they finish.
 	now, errNow := DatabaseNow(ctx, tx)
 	if errNow != nil {

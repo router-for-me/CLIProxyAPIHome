@@ -810,6 +810,9 @@ func (r *Runtime) MintAntigravityAICodeTokenWithForceRefresh(ctx context.Context
 		return AntigravityAICodeTokenResult{}, ErrAntigravityAICodeScopeInsufficient
 	}
 
+	if errProxy := r.coreManager.CheckPrivateProxy(ctx, auth); errProxy != nil {
+		return AntigravityAICodeTokenResult{}, errProxy
+	}
 	proxyURL := r.antigravityModelFetchProxyURLWithConfig(auth, cfg)
 	var tokenUA string
 	if cfg != nil && cfg.Antigravity.UserAgentPlatform != "" {
@@ -1641,6 +1644,9 @@ func (r *Runtime) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 func (r *Runtime) probeAntigravityModelCatalog(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, aicodeMode string, baseURLs []string, proxyURL, accessToken, userAgent, cacheKey, routeFP, snapshotRouteFP string) (antigravityModelCapabilityHints, antigravityProbeStatus, bool) {
 	if antigravityCatalogKnownDenied(auth, cfg, aicodeMode) {
 		return antigravityModelCapabilityHints{}, antigravityProbeStatusAuthError, true
+	}
+	if auth.RequiresPoolProxy() && (r == nil || auth.ProxyURL != proxyURL || r.coreManager.CheckPrivateProxy(ctx, auth) != nil) {
+		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError, false
 	}
 	aicodeTargetURL, _ := resolveAntigravityAICodeProbeBaseURL(auth.AntigravityCredential())
 	v1internalURLs := sdk.FilterAntigravityNonAICodeBaseURLs(baseURLs, aicodeTargetURL, antigravityModelBaseURLDaily)

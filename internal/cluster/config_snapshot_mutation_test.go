@@ -13,6 +13,52 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestLoadV8ConfigRootSingleSnapshot(t *testing.T) {
+	for name, open := range map[string]func(*testing.T) *Repository{
+		"sqlite":   newCredentialFoundationTestRepository,
+		"postgres": newPostgresQuiescenceRepository,
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo := open(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			pool, errDB := repo.db.DB()
+			if errDB != nil {
+				t.Fatal(errDB)
+			}
+			pool.SetMaxOpenConns(2)
+			if errSeed := repo.ReplaceConfigSnapshot(ctx, map[string]any{"port": 8317, "api-keys": []string{"fixture-old"}}); errSeed != nil {
+				t.Fatal(errSeed)
+			}
+			before, errBefore := repo.LoadV8ConfigRoot(ctx)
+			if errBefore != nil {
+				t.Fatal(errBefore)
+			}
+			// Commit a replacement between the separate config and API key queries.
+			// A mixed view would produce an ETag for a version that never existed.
+			replaced := false
+			const hook = "test:replace-during-config-read"
+			if errRegister := repo.db.Callback().Query().After("gorm:query").Register(hook, func(tx *gorm.DB) {
+				if replaced || tx.Statement.Schema == nil || tx.Statement.Schema.Table != (ConfigRecord{}).TableName() {
+					return
+				}
+				replaced = true
+				tx.AddError(repo.ReplaceConfigSnapshot(ctx, map[string]any{"port": 8318, "api-keys": []string{"fixture-new"}}))
+			}); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			during, errDuring := repo.LoadV8ConfigRoot(ctx)
+			if errDuring != nil || !replaced || !reflect.DeepEqual(during, before) {
+				t.Fatalf("read did not retain the original snapshot: replaced=%t, err=%v", replaced, errDuring)
+			}
+			after, errAfter := repo.LoadV8ConfigRoot(ctx)
+			if errAfter != nil || reflect.DeepEqual(after["api-keys"], before["api-keys"]) || after["port"] == before["port"] {
+				t.Fatalf("subsequent read did not see the new settings and keys: %v", errAfter)
+			}
+		})
+	}
+}
+
 func TestMutateConfigSnapshotConcurrentRepositories(t *testing.T) {
 	repo := newCredentialFoundationTestRepository(t)
 	ctx := context.Background()

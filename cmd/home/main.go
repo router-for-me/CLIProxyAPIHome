@@ -418,13 +418,16 @@ func run() int {
 		clusterAdapter.SetHomePort(clusterAdvertisedPort)
 	}
 
+	respSrv = respserver.New(addr, rt)
 	if clusterRepo != nil {
+		respSrv.SetMembershipLeaveWake(eventWatcher.Wake)
 		coordinator = cluster.NewCoordinator(clusterRepo, cluster.NodeIdentity{
 			IP:   clusterClientAddr,
 			Port: clusterAdvertisedPort,
 		}, cluster.CoordinatorOptions{
 			HeartbeatInterval: nodeCfg.HeartbeatInterval,
 			HeartbeatTimeout:  nodeCfg.HeartbeatTimeout,
+			OnHomesChanged:    respSrv.RequestClusterUpdate,
 			StartupRecovery: func(recoveryCtx context.Context, incarnation cluster.HomeIncarnationID) error {
 				return recoverCPAFences(recoveryCtx, clusterRepo, incarnation, respSrv)
 			},
@@ -482,7 +485,6 @@ func run() int {
 	cpasdkauth.StartAntigravityVersionUpdater(runCtx)
 	quotaCollector.Start(runCtx)
 
-	respSrv = respserver.New(addr, rt)
 	respSrv.SetClusterHandler(clusterRESPHandler)
 	respSrv.SetInFlightSnapshotStore(repo)
 	respSrv.SetConcurrencyReleaseStore(repo)
@@ -520,8 +522,9 @@ func run() int {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	if errInitialize := initializeCoordinatorBeforeListen(runCtx, coordinator); errInitialize != nil {
-		log.Errorf("failed to initialize cluster coordinator: %v", errInitialize)
+	baseListener, errListen := initializeAndListen(runCtx, coordinator, addr)
+	if errListen != nil {
+		log.Errorf("failed to initialize Home listener on %s: %v", addr, errListen)
 		return 1
 	}
 	if coordinator != nil {
@@ -530,12 +533,6 @@ func run() int {
 				log.Warnf("failed to retire Home incarnation: %v", errRetire)
 			}
 		}()
-	}
-
-	baseListener, errListen := net.Listen("tcp", addr)
-	if errListen != nil {
-		log.Errorf("failed to listen on %s: %v", addr, errListen)
-		return 1
 	}
 
 	if clusterTLSConfig != nil {
@@ -611,6 +608,16 @@ func run() int {
 			go respSrv.HandleConn(runCtx, conn)
 		}, nil, clusterTLSConfig)
 	}()
+	if dbBackend == cluster.DatabaseBackendPostgres {
+		// Announce only after the RESP accept loop has been launched.
+		var discovery sync.WaitGroup
+		discovery.Go(func() { coordinator.AnnounceReady(runCtx) })
+		discovery.Go(func() { clusterCfg.PGSQL.WatchHomeChanges(runCtx, respSrv.RequestClusterUpdate) })
+		defer func() {
+			cancelRun()
+			discovery.Wait()
+		}()
+	}
 	go runUsageDerivedColumnBackfillMaintenance(runCtx, repo)
 	go runUsageCacheReadBackfillMaintenance(runCtx, repo)
 	go runUsageTokenAccountingBackfillMaintenance(runCtx, repo)
@@ -686,12 +693,25 @@ func run() int {
 	}
 }
 
-// resolveSQLitePath resolves the SQLite database path from flag and config values.
-func initializeCoordinatorBeforeListen(ctx context.Context, coordinator *cluster.Coordinator) error {
+// Bind after recovery but before the first discoverable heartbeat. A failed
+// bind must not replace the process already serving this address.
+func initializeAndListen(ctx context.Context, coordinator *cluster.Coordinator, addr string) (net.Listener, error) {
 	if coordinator == nil {
-		return nil
+		return net.Listen("tcp", addr)
 	}
-	return coordinator.Initialize(ctx)
+	var listener net.Listener
+	errInit := coordinator.InitializeWithBind(ctx, func() error {
+		var errListen error
+		listener, errListen = net.Listen("tcp", addr)
+		return errListen
+	})
+	if errInit != nil && listener != nil {
+		if errClose := listener.Close(); errClose != nil {
+			log.Warnf("failed to close Home listener after initialization failure: %v", errClose)
+		}
+		return nil, errInit
+	}
+	return listener, errInit
 }
 
 func resolveSQLitePath(flagPath string, configPath string) string {

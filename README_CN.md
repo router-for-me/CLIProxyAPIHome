@@ -100,11 +100,23 @@ PostgreSQL 连接池可在 `cluster.yaml` 中配置：`pgsql.max-open-conns` 默
 
 导出默认会写出当前目录的 `config.yaml`，并把凭证写到 `~/.cli-proxy-api/`。可以通过 `-export-dir <path>` 写出 `<path>/config.yaml`，并把凭证写到 `<path>/auths/`。如果目标 `config.yaml` 已存在，或者目标凭证目录已存在且非空，导出会拒绝覆盖。
 
-`-export` / `-import` 保留旧版交换格式。API key 只会导出实际 key 值，因此 Home 数据库专属的 API key 展示名称、用户归属、channel/model group 绑定等元数据不构成完整备份。完整数据库备份和恢复应使用 `-db-export <snapshot.zip>` 与 `-db-import <snapshot.zip>`。数据库快照 v4 包含 API key 展示名称，旧版 Home 无法导入；升级前应保留数据库备份或旧版本兼容快照，以便回滚。
+`-export` 和 `-import` 用于交换公共凭证和普通 API Key 的值。普通 Key 的展示名称、用户归属及渠道组和模型组绑定仅随数据库快照备份。`credential-concurrency-policies` 配置段只替换公共凭证的并发策略，省略该段则保留原策略。私有凭证、专属 Key、私有池 Key 及其并发策略保留在数据库中。
+
+公私凭证共用[同一个代理池](docs/management/api_CN.md#私有凭证与固定代理)。新增 SOCKS5 代理默认可容纳 4 个凭证，每个凭证占一个名额。私有凭证在发起 OAuth 时分配，公用凭证保留原配置，管理员可按凭证指定代理。普通导出保留公用凭证的原配置，代理绑定随数据库快照备份。
+
+使用 `-db-export <snapshot.zip>` 和 `-db-import <snapshot.zip>` 备份及恢复私有凭证、所属用户、专属 Key、私有池 Key、正式代理绑定，以及总并发和模型级并发上限。恢复时跳过临时 OAuth 会话和预占。快照包含敏感数据，请妥善保管。升级到数据库及快照格式 v23 前，请保留旧版本能读取的备份。更新全部 Home 节点后再启用[私有池 Key](docs/user/api_CN.md#私有池-key)。
 
 集群模式下，Management API 会直接操作数据库中的数据。默认监听端口来自 `cluster.yaml` 的 `node.port`；也可以通过启动参数 `-addr` 覆盖监听地址。如果前置反代改变了 client 实际需要连接的端口，可以设置 `node.external-port`；未设置时，对外发布的集群节点端口仍以最终监听端口为准。
 
 RESP 密码认证已经移除。Home RESP 只接受通过 mTLS 认证的客户端；CPA 应使用 `-home-jwt` 或配置好的 TLS 材料连接。`allow-host` 只是 IP 允许列表，不是密码机制。
+
+使用 PostgreSQL 时，每个 Home 在连接池外额外使用一条专用连接执行 `LISTEN`。如果使用数据库连接代理，这条连接需要使用会话池模式。节点开始服务、正常退出或被隔离后，其他 Home 收到通知，会重新查询节点列表并将变化推送给已订阅的 CPA。Home 在 100 毫秒内合并多次变更，每 30 秒一次的全量广播仍按原定时间执行。
+
+监听连接恢复后，Home 会重新查询节点列表。滚动升级期间，旧版 Home 不发送通知，新版 Home 也能在例行选举检查中发现节点变化，默认每 5 秒检查一次。突然宕机的节点要等心跳过期后才能被识别，默认心跳超时为 20 秒。
+
+滚动升级前，为每个 CPA 配置独立的客户端证书，保持集群发现开启，并确认每个 CPA 都能访问各 Home 对外发布的地址。每次只重启一台 Home。等重启的节点重新出现在 `CLUSTER NODES` 中、CPA 收到更新后的节点列表，并通过各 CPA 验证业务请求成功后，再停下一台。
+
+如果 CPA 日志出现 `connection refused`，先看拨号失败的地址，它可能仍指向刚停机的 Home。出现 `active membership` 则表示 Home 已收到订阅请求，但这张证书仍有归属。请检查是否有多个 CPA 共用一张证书。如果停机时有调度请求未收到回复，需要等集群安全回收旧的成员记录。
 
 Docker Compose 使用 `docker-compose.sqlite.yml` 或 `docker-compose.pgsql.yml`。将对应的 `cluster.sqlite.example.yaml` 或 `cluster.pgsql.example.yaml` 复制为 `cluster.yaml` 后，SQLite 路径使用 `/CLIProxyAPIHome/data/home.db`，PostgreSQL 主机使用 `postgres`。导入已有本地配置时二选一：
 

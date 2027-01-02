@@ -13,8 +13,13 @@ import (
 const testMembershipInstanceID = "550e8400-e29b-41d4-a716-446655440000"
 
 func TestSubscribeMembershipRejectsDifferentNodeAndAllowsSameNodeTakeover(t *testing.T) {
-	ctx := context.Background()
-	repo := newCredentialFoundationTestRepository(t)
+	t.Run("sqlite", func(t *testing.T) { testSameNodeTakeover(t, newCredentialFoundationTestRepository(t)) })
+	t.Run("postgres", func(t *testing.T) { testSameNodeTakeover(t, newPostgresQuiescenceRepository(t)) })
+}
+
+func testSameNodeTakeover(t *testing.T, repo *Repository) {
+	t.Helper()
+	ctx := t.Context()
 	homeA, errHomeA := repo.RegisterHomeIncarnation(ctx, "10.0.0.1", 8317, []string{"credential_concurrency_foundation_v1"})
 	if errHomeA != nil {
 		t.Fatal(errHomeA)
@@ -153,9 +158,32 @@ func TestRESPHandlerKeepsMembershipInstanceIDRuntimeOnly(t *testing.T) {
 	}
 }
 
+func TestPostgresTakeoverRecreatesMissingGate(t *testing.T) {
+	f := seedRebalanceFixture(t, newPostgresQuiescenceRepository(t), 1)
+	member := f.members[0]
+	request := SubscribeMembershipRequest{
+		Fingerprint: member.CertificateFingerprint, NodeID: member.NodeID, Home: f.homes[0],
+		ProtocolVersion: 1, LifecycleConfigRevision: member.LifecycleConfigRevision, Takeover: true,
+	}
+	if errDelete := f.repo.db.Delete(&ConcurrencyActivationGateRecord{ID: 1}).Error; errDelete != nil {
+		t.Fatal(errDelete)
+	}
+	if _, errTakeover := f.repo.SubscribeMembership(t.Context(), request); errTakeover != nil {
+		t.Fatal(errTakeover)
+	}
+	if errGate := f.repo.db.First(&ConcurrencyActivationGateRecord{}, 1).Error; errGate != nil {
+		t.Fatal(errGate)
+	}
+}
+
 func TestSubscribeMembershipKeepsTakeoverLivenessAtDatabaseTime(t *testing.T) {
-	ctx := context.Background()
-	repo := newCredentialFoundationTestRepository(t)
+	t.Run("sqlite", func(t *testing.T) { testTakeoverLiveness(t, newCredentialFoundationTestRepository(t)) })
+	t.Run("postgres", func(t *testing.T) { testTakeoverLiveness(t, newPostgresQuiescenceRepository(t)) })
+}
+
+func testTakeoverLiveness(t *testing.T, repo *Repository) {
+	t.Helper()
+	ctx := t.Context()
 	home, errHome := repo.RegisterHomeIncarnation(ctx, "10.0.0.1", 8317, []string{"credential_concurrency_foundation_v1"})
 	if errHome != nil {
 		t.Fatal(errHome)
@@ -198,6 +226,13 @@ func TestSubscribeMembershipKeepsTakeoverLivenessAtDatabaseTime(t *testing.T) {
 	}
 	if !persisted.ConnectedAt.Equal(takenOver.ConnectedAt) {
 		t.Fatalf("persisted connected_at = %s, want %s", persisted.ConnectedAt, takenOver.ConnectedAt)
+	}
+	if persisted.CPAHeartbeatTimeout != takenOver.CPAHeartbeatTimeout || persisted.CPACancelBound != takenOver.CPACancelBound || persisted.ReclaimGrace != takenOver.ReclaimGrace {
+		t.Fatal("takeover changed the configured durations")
+	}
+	if postgresHomeWritePool(repo.db) != nil && (!takenOver.ConnectedAt.Equal(futureConnectedAt.Add(time.Microsecond)) ||
+		!persisted.LastSeenAt.Equal(takenOver.LastSeenAt) || !persisted.UpdatedAt.Equal(takenOver.LastSeenAt)) {
+		t.Fatal("takeover did not preserve the identity step and database timestamp")
 	}
 	if persisted.LastSeenAt.Before(dbNowBefore) || persisted.LastSeenAt.After(dbNowAfter) {
 		t.Fatalf("persisted last_seen_at = %s, want database time between %s and %s", persisted.LastSeenAt, dbNowBefore, dbNowAfter)

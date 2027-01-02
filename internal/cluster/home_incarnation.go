@@ -262,7 +262,8 @@ func (r *Repository) updateHomeIncarnation(ctx context.Context, id HomeIncarnati
 	if errDB != nil {
 		return errDB
 	}
-	return runLifecycleTransaction(ctx, db, "home_transition", func(tx *gorm.DB) error {
+	var wasActive bool
+	errTransition := runLifecycleTransaction(ctx, db, "home_transition", func(tx *gorm.DB) error {
 		record := HomeProcessIncarnationRecord{}
 		errFirst := firstLifecycleRow(tx.Clauses(clause.Locking{Strength: "UPDATE"}), &record, "home_ip = ? AND home_port = ? AND started_at = ?", strings.TrimSpace(id.IP), id.Port, id.StartedAt)
 		if errors.Is(errFirst, gorm.ErrRecordNotFound) {
@@ -275,6 +276,11 @@ func (r *Repository) updateHomeIncarnation(ctx context.Context, id HomeIncarnati
 		if errNow != nil {
 			return errNow
 		}
+		wasActive = record.State == HomeIncarnationActive
 		return update(tx, &record, now)
 	})
+	if errTransition == nil && wasActive {
+		r.notifyHomeChange(ctx, id)
+	}
+	return errTransition
 }

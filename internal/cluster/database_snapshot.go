@@ -633,14 +633,16 @@ func validateDatabaseSnapshotRecord(ctx context.Context, model databaseModel, mo
 			}
 		}
 	}
+	if model.name == "api_key" {
+		return validateSnapshotAPIKeyDisplayName(record, primaryLabel)
+	}
 	switch typed := record.(type) {
-	case *APIKeyRecord:
-		normalizedDisplayName, errDisplayName := normalizeAPIKeyDisplayName(typed.DisplayName)
-		if errDisplayName != nil {
-			return databaseSnapshotFieldError(model.name, primaryLabel, "display_name", errDisplayName.Error())
+	case *BillingChargeRecord:
+		if typed.BillingScope != BillingScopeStandard && typed.BillingScope != BillingScopePrivate {
+			return databaseSnapshotFieldError(model.name, primaryLabel, "billing_scope", "invalid billing scope")
 		}
-		if !sameExactOptionalString(typed.DisplayName, normalizedDisplayName) {
-			return databaseSnapshotFieldError(model.name, primaryLabel, "display_name", "must be normalized")
+		if typed.BillingScope == BillingScopePrivate && typed.KeyType != APIKeyDedicated && typed.KeyType != APIKeyPrivatePool {
+			return databaseSnapshotFieldError(model.name, primaryLabel, "key_type", "independent usage requires a private key")
 		}
 	case *ChannelGroupDetailRecord:
 		if strings.TrimSpace(typed.AuthID) == "" {
@@ -658,6 +660,27 @@ func validateDatabaseSnapshotRecord(ctx context.Context, model databaseModel, mo
 		if normalizedNodeName != typed.NodeName {
 			return databaseSnapshotFieldError(model.name, primaryLabel, "node_name", "must be normalized")
 		}
+	}
+	return nil
+}
+
+func validateSnapshotAPIKeyDisplayName(record any, primaryLabel string) error {
+	var displayName *string
+	switch key := record.(type) {
+	case *APIKeyRecord:
+		displayName = key.DisplayName
+	case *databaseSnapshotV22APIKeyRecord:
+		displayName = key.DisplayName
+	default:
+		// Formats v1 through v3 did not have display names.
+		return nil
+	}
+	normalized, errNormalize := normalizeAPIKeyDisplayName(displayName)
+	if errNormalize != nil {
+		return databaseSnapshotFieldError("api_key", primaryLabel, "display_name", errNormalize.Error())
+	}
+	if !sameExactOptionalString(displayName, normalized) {
+		return databaseSnapshotFieldError("api_key", primaryLabel, "display_name", "must be normalized")
 	}
 	return nil
 }
@@ -764,14 +787,8 @@ func validateDatabaseSnapshotExportRecordEncoding(ctx context.Context, model dat
 			return databaseSnapshotFieldError(model.name, primaryLabel, field.DBName, errEncoding.Error())
 		}
 	}
-	if apiKey, ok := record.(*APIKeyRecord); ok {
-		normalizedDisplayName, errDisplayName := normalizeAPIKeyDisplayName(apiKey.DisplayName)
-		if errDisplayName != nil {
-			return databaseSnapshotFieldError(model.name, primaryLabel, "display_name", errDisplayName.Error())
-		}
-		if !sameExactOptionalString(apiKey.DisplayName, normalizedDisplayName) {
-			return databaseSnapshotFieldError(model.name, primaryLabel, "display_name", "must be normalized")
-		}
+	if model.name == "api_key" {
+		return validateSnapshotAPIKeyDisplayName(record, primaryLabel)
 	}
 	return nil
 }
@@ -1289,6 +1306,10 @@ func databaseSnapshotBatchRows(ctx context.Context, modelSchema *schema.Schema, 
 			row[column] = value
 		}
 		if modelSchema.Table == "billing_charge" {
+			if _, hasScope := row["billing_scope"]; !hasScope {
+				row["billing_scope"] = BillingScopeStandard
+				row["key_type"] = ""
+			}
 			if _, hasMultiplier := row["billing_multiplier"]; !hasMultiplier {
 				row["billing_multiplier"] = 1.0
 			}
@@ -1352,6 +1373,20 @@ func validateImportedDatabaseSnapshotRelationships(tx *gorm.DB) error {
 		query string
 	}{
 		{name: "plugin_store_auth.key_version", query: `SELECT COUNT(*) FROM "plugin_store_auth" AS child WHERE NOT EXISTS (SELECT 1 FROM "plugin_store_auth_key" AS parent WHERE parent."key_version" = child."key_version")`},
+		{name: "auth.proxy_id", query: `SELECT COUNT(*) FROM auth a WHERE a.deleted_at IS NULL AND a.proxy_id<>'' AND NOT EXISTS
+			(SELECT 1 FROM proxy_pool p WHERE p.id=a.proxy_id AND p.deleted_at IS NULL AND p.proxy_url = (a.auth_json ->> 'proxy_url'))`},
+		{name: "auth.user_id", query: `SELECT COUNT(*) FROM auth a WHERE a.user_id IS NOT NULL AND
+            (a.private_identity IS NULL OR NOT EXISTS (SELECT 1 FROM "user" u WHERE u.id=a.user_id AND (a.deleted_at IS NOT NULL OR u.deleted_at IS NULL)))`},
+		{name: "api_key.private_pool", query: `SELECT COUNT(*) FROM api_key k WHERE k.private_pool AND
+            (k.auth_id IS NOT NULL OR k.user_id IS NULL OR NOT EXISTS
+            (SELECT 1 FROM "user" u WHERE u.id=k.user_id AND (k.deleted_at IS NOT NULL OR u.deleted_at IS NULL)))`},
+		{name: "api_key.auth_id", query: `SELECT COUNT(*) FROM api_key k WHERE k.auth_id IS NOT NULL AND NOT EXISTS
+            (SELECT 1 FROM auth a WHERE a.uuid=k.auth_id AND a.user_id=k.user_id AND (k.deleted_at IS NOT NULL OR a.deleted_at IS NULL))`},
+		{name: "auth.dedicated_key", query: `SELECT COUNT(*) FROM auth a WHERE a.user_id IS NOT NULL AND a.deleted_at IS NULL AND NOT EXISTS
+            (SELECT 1 FROM api_key k WHERE k.auth_id=a.uuid AND k.user_id=a.user_id AND k.deleted_at IS NULL)`},
+		{name: "user_proxy_binding", query: `SELECT COUNT(*) FROM user_proxy_binding b WHERE b.status NOT IN ('bound','unbound')
+            OR NOT EXISTS (SELECT 1 FROM "user" u WHERE u.id=b.user_id AND u.deleted_at IS NULL)
+            OR (b.status='bound' AND NOT EXISTS (SELECT 1 FROM proxy_pool p WHERE p.id=b.proxy_id AND p.deleted_at IS NULL))`},
 		{name: "api_key.user_id", query: `SELECT COUNT(*) FROM "api_key" AS child WHERE child."user_id" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "user" AS parent WHERE parent."id" = child."user_id")`},
 		{name: "channel_group_detail.channel_group_id", query: `SELECT COUNT(*) FROM "channel_group_detail" AS child WHERE NOT EXISTS (SELECT 1 FROM "channel_group" AS parent WHERE parent."id" = child."channel_group_id")`},
 		{name: "channel_group_detail.auth_id", query: `SELECT COUNT(*) FROM "channel_group_detail" AS child WHERE NOT EXISTS (SELECT 1 FROM "auth" AS parent WHERE parent."uuid" = child."auth_id" OR parent."id" = child."auth_id" OR parent."index" = child."auth_id")`},

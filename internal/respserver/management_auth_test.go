@@ -388,6 +388,10 @@ func (panickingClusterHandler) UpdateClientCount(context.Context, int) error {
 	return nil
 }
 
+func (panickingClusterHandler) ClusterNodes(context.Context, cluster.HomeSet) ([]byte, cluster.HomeSet, error) {
+	panic("simulated panic in ClusterNodes")
+}
+
 func (panickingClusterHandler) Handle(context.Context, []string, string) ([]byte, error) {
 	panic("simulated panic in cluster Handle")
 }

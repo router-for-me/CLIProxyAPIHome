@@ -37,6 +37,7 @@ func (o *optionalJSONFloat) UnmarshalJSON(data []byte) error {
 }
 
 type userWriteRequest struct {
+	Disabled          *bool             `json:"disabled"`
 	Username          *string           `json:"username"`
 	UserName          *string           `json:"user_name"`
 	UserNameDash      *string           `json:"user-name"`
@@ -114,9 +115,21 @@ func (h *Handler) ListUsers(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "user_load_failed", errRecords)
 		return
 	}
+	proxyID := strings.TrimSpace(c.Query("proxy_id"))
+	assignments, errAssignments := h.repo.UserProxyInfo(ctx, 0, proxyID)
+	if errAssignments != nil {
+		respondError(c, http.StatusInternalServerError, "user_proxy_load_failed", nil)
+		return
+	}
 	items := make([]gin.H, 0, len(records))
 	for _, record := range records {
-		items = append(items, userRecordToMap(&record))
+		info, found := assignments[record.ID]
+		if proxyID != "" && !found {
+			continue
+		}
+		item := userRecordToMap(&record)
+		item["proxy_binding"] = info
+		items = append(items, item)
 	}
 	c.JSON(http.StatusOK, gin.H{"users": items})
 }
@@ -135,7 +148,14 @@ func (h *Handler) GetUser(c *gin.Context) {
 		respondUserRecordError(c, "user_load_failed", errRecord)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"user": userRecordToMap(record)})
+	assignments, errAssignments := h.repo.UserProxyInfo(ctx, id, "")
+	if errAssignments != nil {
+		respondError(c, http.StatusInternalServerError, "user_proxy_load_failed", nil)
+		return
+	}
+	item := userRecordToMap(record)
+	item["proxy_binding"] = assignments[record.ID]
+	c.JSON(http.StatusOK, gin.H{"user": item})
 }
 
 // CreateUser creates a user.
@@ -342,6 +362,7 @@ func userUpdateFromRequest(c *gin.Context, body userWriteRequest, requireUsernam
 	update.Password = password
 	update.Credits = body.Credits
 	update.CreditsUnlimited = body.CreditsUnlimited
+	update.Disabled = body.Disabled
 	update.BillingMultiplier = optionalFloatToUpdate(body.BillingMultiplier)
 	update.Timezone = body.Timezone
 	update.Limit5hCredits = optionalFloatToUpdate(body.Limit5h)
@@ -487,6 +508,7 @@ func userRecordToMap(record *cluster.UserRecord) gin.H {
 		"password_set":            record.Password != "",
 		"credits":                 record.Credits,
 		"credits_unlimited":       record.CreditsUnlimited,
+		"disabled":                record.Disabled,
 		"billing_multiplier":      record.BillingMultiplier,
 		"timezone":                timezone,
 		"limit_5h_credits":        record.Limit5hCredits,
@@ -544,4 +566,39 @@ func userPeriodLimitsSummary(record *cluster.UserRecord) gin.H {
 		"enabled_windows":    enabled,
 		"zero_limit_windows": zeroLimited,
 	}
+}
+
+// SetUserProxy changes every private credential in the same transaction.
+func (h *Handler) SetUserProxy(c *gin.Context) {
+	id, ok := userIDFromParam(c)
+	if !ok {
+		return
+	}
+	var body struct {
+		ProxyID string `json:"proxy_id"`
+	}
+	if c.Request.Method == http.MethodPut {
+		if errBind := c.ShouldBindJSON(&body); errBind != nil || strings.TrimSpace(body.ProxyID) == "" {
+			respondError(c, http.StatusBadRequest, "proxy_id_required", nil)
+			return
+		}
+	}
+	ctx, cancel := h.requestContext(c)
+	defer cancel()
+	if errSet := h.repo.SetUserProxy(ctx, id, body.ProxyID); errSet != nil {
+		switch {
+		case errors.Is(errSet, cluster.ErrProxyCapacity), errors.Is(errSet, cluster.ErrProxyUnavailable):
+			respondError(c, http.StatusConflict, "proxy_unavailable", nil)
+		case errors.Is(errSet, cluster.ErrUserNotFound), errors.Is(errSet, gorm.ErrRecordNotFound):
+			respondError(c, http.StatusNotFound, "user_not_found", nil)
+		default:
+			respondError(c, http.StatusInternalServerError, "user_proxy_update_failed", nil)
+		}
+		return
+	}
+	if errRefresh := h.refreshAuths(ctx); errRefresh != nil {
+		respondError(c, http.StatusInternalServerError, "reload_failed", nil)
+		return
+	}
+	respondOK(c)
 }

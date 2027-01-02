@@ -41,6 +41,11 @@ func (r *Repository) PatchAuthAndConcurrency(ctx context.Context, request AuthCo
 		return errDB
 	}
 	return withConcurrencyTransaction(ctx, db, func(tx *gorm.DB) error {
+		publicWrite := request.AuthChanged && !request.Auth.RequiresPoolProxy()
+		_, checkCapacity, errCapacity := beginPublicProxyEdit(ctx, tx, publicWrite)
+		if errCapacity != nil {
+			return errCapacity
+		}
 		policy := CredentialConcurrencyPolicy{}
 		if errPolicy := r.patchCredentialConcurrencyPolicyTx(ctx, tx, credentialID, request.PolicyPatch, request.ExpectedPolicyVersion, &policy); errPolicy != nil {
 			return errPolicy
@@ -48,7 +53,10 @@ func (r *Repository) PatchAuthAndConcurrency(ctx context.Context, request AuthCo
 		if !request.AuthChanged {
 			return nil
 		}
-		return r.patchAuthTx(ctx, tx, credentialID, request.Auth)
+		if errPatch := r.patchAuthTx(ctx, tx, credentialID, request.Auth); errPatch != nil {
+			return errPatch
+		}
+		return checkCapacity()
 	})
 }
 
@@ -76,6 +84,19 @@ func (r *Repository) patchAuthTx(ctx context.Context, tx *gorm.DB, credentialID 
 	}
 	if auth.StateVersion > 0 && auth.StateVersion != existing.Version {
 		return ErrCredentialVersionConflict
+	}
+	if !sameOptionalUint(existing.UserID, record.UserID) || existing.ProxyID != record.ProxyID {
+		return ErrCredentialVersionConflict
+	}
+	record.OriginalProxyURL = existing.OriginalProxyURL
+	if existing.ProxyID != "" {
+		current, errDecode := RecordToAuth(&existing)
+		if errDecode != nil {
+			return errDecode
+		}
+		if current.ProxyURL != auth.ProxyURL {
+			return ErrCredentialVersionConflict
+		}
 	}
 	sameJSON, errEqual := semanticJSONEqual([]byte(existing.AuthJSON), []byte(record.AuthJSON))
 	if errEqual != nil {

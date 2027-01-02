@@ -287,6 +287,7 @@ func (r *Repository) UpdateModelGroupDetail(ctx context.Context, id uint, update
 				return errChannels
 			}
 			record.Channels = channelsJSON
+			record.ChannelsRemoved = false
 		}
 		return tx.Save(record).Error
 	})

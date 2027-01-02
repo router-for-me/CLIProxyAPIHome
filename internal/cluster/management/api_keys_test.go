@@ -19,11 +19,58 @@ import (
 
 type apiKeyManagementEntryResponse struct {
 	ID          uint    `json:"id"`
+	KeyType     string  `json:"key_type"`
 	APIKey      string  `json:"api_key"`
 	DisplayName *string `json:"display_name"`
 	UserID      *uint   `json:"user_id"`
 	Channels    []uint  `json:"channels"`
 	ModelGroups []uint  `json:"model_groups"`
+}
+
+func TestPrivatePoolManagementScope(t *testing.T) {
+	h, engine, closeRepo := newAPIKeyManagementTestServer(t)
+	t.Cleanup(closeRepo)
+	ctx := t.Context()
+	name := "pool-owner"
+	user, errUser := h.repo.CreateUser(ctx, cluster.UserUpdate{Username: &name})
+	if errUser != nil {
+		t.Fatal(errUser)
+	}
+	value := "sk_pool_test"
+	key, errCreate := h.repo.CreateAPIKeyForUser(ctx, user.ID, cluster.APIKeyUserUpdate{PrivatePool: true, APIKey: &value})
+	if errCreate != nil {
+		t.Fatal(errCreate)
+	}
+	request := func(method string, body any, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		res := performAPIKeyManagementRequest(t, engine, method, "/api-keys", body)
+		if res.Code != status {
+			t.Fatalf("%s status = %d, want %d", method, res.Code, status)
+		}
+		return res
+	}
+	request("POST", gin.H{"api_key": "sk_pool_wrong_type"}, 400)
+	request("PATCH", gin.H{"id": key.ID, "user_id": 0}, 409)
+	request("PATCH", gin.H{"id": key.ID, "new": "sk_public_wrong_type"}, 400)
+	request("PUT", []string{}, 200)
+	before := request("GET", nil, 200)
+	var list struct {
+		Items []apiKeyManagementEntryResponse `json:"items"`
+	}
+	if errDecode := json.Unmarshal(before.Body.Bytes(), &list); errDecode != nil || len(list.Items) != 1 || list.Items[0].KeyType != "private_pool" {
+		t.Fatalf("private pool metadata: %v", errDecode)
+	}
+	patch := request("PATCH", gin.H{"id": key.ID, "new": "sk_pool_next", "channels": []uint{7}}, 200)
+	entry := decodeAPIKeyMutationResponse(t, patch)
+	if entry.ID != key.ID || entry.KeyType != "private_pool" || entry.UserID == nil || *entry.UserID != user.ID || !reflect.DeepEqual(entry.Channels, []uint{7}) {
+		t.Fatal("management rotation changed owner, scope or key identity")
+	}
+	if valid, errKey := h.repo.ValidateAPIKey(ctx, value); valid || errKey != nil {
+		t.Fatal("management rotation failed to retire the previous secret")
+	}
+	if after := request("GET", nil, 200); before.Header().Get("ETag") == after.Header().Get("ETag") {
+		t.Fatal("pool change did not invalidate key ETag")
+	}
 }
 
 func TestAPIKeyDisplayNameManagementCRUDPreservesKeyIdentityAndBindings(t *testing.T) {

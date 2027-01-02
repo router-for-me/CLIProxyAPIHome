@@ -116,6 +116,42 @@ func TestPostgresLifecycleBeginRemovesSettingsRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPostgresMembershipLimitsAreTransactionLocal(t *testing.T) {
+	db := newLifecyclePostgresDB(t)
+	const settings = `SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement,
+		current_setting('idle_in_transaction_session_timeout') AS idle`
+	type limits struct{ Lock, Statement, Idle string }
+	if errPinned := db.Connection(func(pinned *gorm.DB) error {
+		if errSet := pinned.Exec("SET lock_timeout = 0; SET statement_timeout = 0; SET idle_in_transaction_session_timeout = '125ms'").Error; errSet != nil {
+			return errSet
+		}
+		ctx, cancel := membershipTransactionContext(t.Context())
+		defer cancel()
+		if errTx := pinned.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var got limits
+			if errRead := tx.Raw(settings).Scan(&got).Error; errRead != nil {
+				return errRead
+			}
+			if got != (limits{"300ms", "500ms", "125ms"}) {
+				t.Errorf("membership limits = %+v", got)
+			}
+			return nil
+		}); errTx != nil {
+			return errTx
+		}
+		var restored limits
+		if errRead := pinned.Raw(settings).Scan(&restored).Error; errRead != nil {
+			return errRead
+		}
+		if restored != (limits{"0", "0", "125ms"}) {
+			t.Errorf("limits leaked: %+v", restored)
+		}
+		return nil
+	}); errPinned != nil {
+		t.Fatal(errPinned)
+	}
+}
+
 func TestPostgresBatchedLifecycleTimeoutsRestoreSession(t *testing.T) {
 	db := newLifecyclePostgresDB(t)
 	for _, shorter := range []bool{false, true} {

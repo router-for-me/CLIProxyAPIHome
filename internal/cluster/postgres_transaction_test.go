@@ -21,6 +21,11 @@ func TestPostgresTransactionTracerOnlyMeasuresStartupBegin(t *testing.T) {
 	}}
 	ctx := context.WithValue(t.Context(), postgresTransactionStartupKey{}, &startup)
 	tracer := postgresTransactionTracer{}
+	connectCtx := tracer.TraceConnectStart(ctx, pgx.TraceConnectStartData{})
+	tracer.TraceConnectEnd(connectCtx, pgx.TraceConnectEndData{})
+	if startup.connectDuration != time.Millisecond {
+		t.Fatalf("connect duration = %v", startup.connectDuration)
+	}
 	for _, statement := range []string{"SELECT 1", "commit", "rollback", "begin", "begin isolation level serializable", "begin; " + lifecycleTimeoutSQL} {
 		queryCtx := tracer.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: statement})
 		tracer.TraceQueryEnd(queryCtx, nil, pgx.TraceQueryEndData{Err: errors.New("begin failure")})

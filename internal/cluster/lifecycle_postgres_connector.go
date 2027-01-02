@@ -71,7 +71,11 @@ func (c *lifecyclePostgresConn) BeginTx(ctx context.Context, opts driver.TxOptio
 	// No parameters: pgx sends one simple-protocol Query containing both
 	// statements. Limits apply before any business SQL, not midway through it.
 	// pgx closes the connection if any part of this BEGIN fails.
-	tx, errBegin := c.Conn.Conn().BeginTx(ctx, pgx.TxOptions{BeginQuery: begin + "; " + lifecycleTimeoutSQL})
+	limits := lifecycleTimeoutSQL
+	if state.membership {
+		limits = membershipTimeoutSQL
+	}
+	tx, errBegin := c.Conn.Conn().BeginTx(ctx, pgx.TxOptions{BeginQuery: begin + "; " + limits})
 	if errBegin != nil {
 		return nil, errBegin
 	}

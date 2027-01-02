@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"sort"
@@ -152,7 +153,8 @@ func (h *RESPHandler) Handle(ctx context.Context, args []string, remoteIP string
 		if len(args) != 2 {
 			return nil, fmt.Errorf("cluster resp: wrong number of arguments for 'cluster nodes'")
 		}
-		return h.nodesPayload(ctx)
+		payload, _, errNodes := h.ClusterNodes(ctx, nil)
+		return payload, errNodes
 	case "PING":
 		if len(args) != 3 {
 			return nil, fmt.Errorf("cluster resp: wrong number of arguments for 'cluster ping'")
@@ -189,29 +191,49 @@ func (h *RESPHandler) Handle(ctx context.Context, args []string, remoteIP string
 	}
 }
 
-// nodesPayload returns live cluster nodes for authenticated CPA clients.
-func (h *RESPHandler) nodesPayload(ctx context.Context) ([]byte, error) {
+// ClusterNodes builds the same snapshot for discovery and subscriptions. A
+// non-nil previous set suppresses redundant wakeups from LISTEN and elections.
+// Direct queries and periodic broadcasts always request a full snapshot.
+func (h *RESPHandler) ClusterNodes(ctx context.Context, previous HomeSet) ([]byte, HomeSet, error) {
 	if h == nil || h.repo == nil {
-		return nil, fmt.Errorf("cluster resp: repository is nil")
+		return nil, nil, fmt.Errorf("cluster resp: repository is nil")
 	}
 	timeout := defaultHeartbeatTimeout
 	if h.coordinator != nil && h.coordinator.heartbeatTimeout > 0 {
 		timeout = h.coordinator.heartbeatTimeout
 	}
-	now, errNow := h.databaseNow(ctx)
-	if errNow != nil {
-		return nil, errNow
+	// Notifications can stop after comparing the live set. Only full snapshots
+	// need the lease and the process list unconditionally.
+	repo := h.liveness()
+	db, errDB := repo.database()
+	if errDB != nil {
+		return nil, nil, errDB
 	}
-	cutoff := now.Add(-timeout)
-	nodes, errNodes := h.liveness().ListLiveClusterNodes(ctx, cutoff)
-	if errNodes != nil {
-		return nil, errNodes
-	}
+	combined := previous == nil && h.coordinator != nil && h.coordinator.coordination == repo &&
+		h.coordinator.heartbeatTimeout == timeout && timeout%time.Microsecond == 0 && postgresHomeWritePool(db) != nil
+	var nodes []ClusterNodeRecord
 	var master *ClusterNodeRecord
-	if h.coordinator != nil {
+	var errNodes error
+	if combined {
+		nodes, master, errNodes = discoverHomesPostgres(ctx, db, timeout)
+	} else {
+		now, errNow := h.databaseNow(ctx)
+		if errNow != nil {
+			return nil, nil, errNow
+		}
+		nodes, errNodes = repo.listDiscoverableHomes(ctx, now.Add(-timeout))
+	}
+	if errNodes != nil {
+		return nil, nil, errNodes
+	}
+	homes := liveHomeSet(nodes)
+	if previous != nil && maps.Equal(previous, homes) {
+		return nil, homes, nil
+	}
+	if !combined && h.coordinator != nil {
 		currentMaster, errMaster := h.coordinator.CurrentMaster(ctx)
 		if errMaster != nil {
-			return nil, errMaster
+			return nil, nil, errMaster
 		}
 		master = currentMaster
 	}
@@ -247,10 +269,11 @@ func (h *RESPHandler) nodesPayload(ctx context.Context) ([]byte, error) {
 			LastSeenAt:  node.LastSeenAt,
 		})
 	}
-	return json.Marshal(map[string]any{
+	payload, errMarshal := json.Marshal(map[string]any{
 		"ok":    true,
 		"nodes": payloadNodes,
 	})
+	return payload, homes, errMarshal
 }
 
 // authorizeNode authorizes a node.

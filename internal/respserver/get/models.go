@@ -120,7 +120,7 @@ func buildModelsJSON(env dispatch.Env, policy *coreauth.ModelAccess, localRoutes
 	auths := manager.List()
 	var decisionsAuths []*coreauth.Auth
 	for _, auth := range auths {
-		if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled || auth.ID == "" {
+		if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled || auth.ID == "" || (auth.OwnerUserID != nil && policy == nil) {
 			continue
 		}
 		groupKey := resolveGroupKey(auth)

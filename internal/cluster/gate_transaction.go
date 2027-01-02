@@ -20,11 +20,14 @@ import (
 type gateTransactionTrace struct {
 	gormlogger.Interface
 	operation         string
+	ackMismatch       ackOutcome
 	startedAt         time.Time
 	nowFunc           func() time.Time
 	connectionAcquire time.Duration
+	connectDuration   time.Duration
 	beginDuration     time.Duration
 	connectionSource  string
+	pool              *sql.DB
 	backendPID        uint32
 	lockedAt          time.Time
 	gateWait          time.Duration
@@ -188,7 +191,7 @@ func (t *gateTransactionTrace) observeTransaction(ctx context.Context, db *gorm.
 		t.connectionSource = "unavailable"
 		return db.Transaction(fn)
 	}
-	_, pooled := db.Statement.ConnPool.(*sql.DB)
+	pool, pooled := db.Statement.ConnPool.(*sql.DB)
 	if !pooled {
 		// Never acquire a second connection when a caller already pinned one or
 		// opened a transaction. In particular, SQLite may have only one connection.
@@ -208,6 +211,7 @@ func (t *gateTransactionTrace) observeTransaction(ctx context.Context, db *gorm.
 	// DB.BeginTx owns the entire retry budget, including its final always-new
 	// acquisition. Repeated DB.Conn calls cannot preserve that guarantee.
 	t.connectionSource = "unavailable"
+	t.pool = pool
 	startup := postgresTransactionStartup{nowFunc: t.nowFunc}
 	transactionCtx := db.Statement.Context
 	db = db.WithContext(context.WithValue(transactionCtx, postgresTransactionStartupKey{}, &startup))
@@ -216,6 +220,7 @@ func (t *gateTransactionTrace) observeTransaction(ctx context.Context, db *gorm.
 		if startup.observed {
 			t.connectionSource = "pool"
 			t.backendPID = startup.backendPID
+			t.connectDuration = startup.connectDuration
 			t.beginDuration = startup.beginDuration
 			t.connectionAcquire = t.nowFunc().Sub(started) - startup.beginDuration
 		}
@@ -282,6 +287,9 @@ func (t *gateTransactionTrace) logResult(err error) {
 			t.heartbeatSQL, t.heartbeatDB, t.batchDuration, t.commitDuration, t.rollbackDuration,
 		},
 	}
+	if t.operation == "quiescence_ack" {
+		sample.ack = classifyAckOutcome(err, timedOut, t.ackMismatch)
+	}
 	if debug {
 		stats.record(t.operation, sample)
 	}
@@ -295,13 +303,25 @@ func (t *gateTransactionTrace) logResult(err error) {
 	if reason != "" {
 		fmt.Fprintf(&fields, " reason=%s", reason)
 	}
+	if sample.ack != "" {
+		fmt.Fprintf(&fields, " ack_outcome=%s", sample.ack)
+	}
 	fmt.Fprintf(&fields, " total_ms=%.3f sql_count=%d plan_count=%d connection_source=%s", milliseconds(total), t.sqlCount, t.planCount, t.connectionSource)
+	if t.connectDuration > 0 {
+		fmt.Fprintf(&fields, " connection_open_ms=%.3f", milliseconds(t.connectDuration))
+	}
+	if t.pool != nil && (timedOut || t.connectionAcquire >= membershipLockBudget) {
+		// Pool-wide totals, not time attributed to this particular acquisition.
+		s := t.pool.Stats()
+		fmt.Fprintf(&fields, " pool_open=%d pool_in_use=%d pool_idle=%d pool_max=%d pool_wait_count_total=%d pool_wait_ms_total=%.3f",
+			s.OpenConnections, s.InUse, s.Idle, s.MaxOpenConnections, s.WaitCount, milliseconds(s.WaitDuration))
+	}
 	if t.backendPID != 0 {
 		fmt.Fprintf(&fields, " pg_backend_pid=%d", t.backendPID)
 	}
 	if sample.implicitBatch {
 		fmt.Fprintf(&fields, " transaction_mode=implicit_batch batch_sql_count=%d", t.sqlCount)
-		if t.operation == "home_heartbeat" {
+		if t.operation == "home_heartbeat" || t.operation == "quiescence_ack" || t.operation == "membership_participation" {
 			fields.WriteString(batchHeartbeatTimingSources)
 		}
 	} else if t.heartbeatSQL > 0 {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
@@ -167,16 +168,43 @@ func TestCoordinationPoolServesNodeLookupsOffASaturatedMainPool(t *testing.T) {
 		}
 		handler := NewRESPHandler(coordinator, nil, NewRepository(mainDB))
 		release := holdMainPool(t, mainDB, 2)
-		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-		_, errNodes := handler.nodesPayload(ctx)
-		cancel()
+		// A nil set requests the full snapshot, a non-nil one the change notification path.
+		for _, previous := range []HomeSet{nil, {}} {
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			payload, _, errNodes := handler.ClusterNodes(ctx, previous)
+			cancel()
+			if coordinationConns > 0 && (errNodes != nil || len(payload) == 0) {
+				t.Errorf("node lookup with a coordination pool: payload=%d err=%v", len(payload), errNodes)
+			}
+			if coordinationConns == 0 && !errors.Is(errNodes, context.DeadlineExceeded) {
+				t.Errorf("node lookup on the shared saturated pool = %v, want the caller deadline", errNodes)
+			}
+		}
 		release()
-		if coordinationConns > 0 && errNodes != nil {
-			t.Fatalf("node lookup with a coordination pool: %v", errNodes)
+	}
+}
+
+func TestCoordinationPoolAnnouncesHomeOffASaturatedMainPool(t *testing.T) {
+	mainDB, coordinator := newCoordinationPoolFixture(t, 2, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	listener, errConnect := pgx.Connect(ctx, mainDB.Dialector.(*postgres.Dialector).DSN)
+	if errConnect != nil {
+		t.Fatal(errConnect)
+	}
+	defer func() {
+		if errClose := listener.Close(context.Background()); errClose != nil {
+			t.Errorf("close listener: %v", errClose)
 		}
-		if coordinationConns == 0 && !errors.Is(errNodes, context.DeadlineExceeded) {
-			t.Fatalf("node lookup on the shared saturated pool = %v, want the caller deadline", errNodes)
-		}
+	}()
+	if _, errListen := listener.Exec(ctx, "LISTEN "+homeDiscoveryChannel); errListen != nil {
+		t.Fatal(errListen)
+	}
+	release := holdMainPool(t, mainDB, 2)
+	defer release()
+	coordinator.AnnounceReady(ctx)
+	if _, errWait := listener.WaitForNotification(ctx); errWait != nil {
+		t.Fatalf("Home announcement with a separate coordination pool: %v", errWait)
 	}
 }
 

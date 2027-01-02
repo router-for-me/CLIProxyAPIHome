@@ -28,6 +28,18 @@ type CredentialConfigCounts struct {
 	OpenAICompatibility int
 }
 
+// ConfiguredCredential returns the source route for management reads and export.
+// A temporary administrative assignment must never become the saved fallback.
+func ConfiguredCredential(auth *coreauth.Auth) *coreauth.Auth {
+	if auth == nil || auth.OwnerUserID != nil || auth.PoolProxyID == "" {
+		return auth
+	}
+	source := auth.Clone()
+	setCredentialProxy(source, auth.OriginalProxyURL)
+	source.PoolProxyID, source.OriginalProxyURL = "", ""
+	return source
+}
+
 // ApplyCredentialConfigToRoot restores auth-backed config keys into a config root.
 func ApplyCredentialConfigToRoot(root map[string]any, auths []*coreauth.Auth) (CredentialConfigCounts, error) {
 	if root == nil {
@@ -86,7 +98,8 @@ func applyCredentialConfigToRoot(root map[string]any, auths []*coreauth.Auth, re
 	claudeKeys := make([]appconfig.ClaudeKey, 0)
 	openAICompat := make(map[string]*credentialOpenAICompatGroup)
 
-	for _, auth := range auths {
+	for _, source := range auths {
+		auth := ConfiguredCredential(source)
 		switch CredentialConfigKey(auth) {
 		case "gemini-api-key", "interactions-api-key":
 			entry, errGemini := credentialGeminiKey(auth)

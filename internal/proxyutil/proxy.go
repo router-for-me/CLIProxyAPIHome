@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"golang.org/x/net/proxy"
@@ -32,10 +33,23 @@ type Setting struct {
 	URL  *url.URL
 }
 
+// NormalizeURL removes only a SOCKS root path, preserving the original userinfo encoding.
+func NormalizeURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasSuffix(raw, "/") || strings.ContainsAny(raw, "?#") {
+		return raw
+	}
+	u, errParse := url.Parse(raw)
+	if errParse == nil && (u.Scheme == "socks5" || u.Scheme == "socks5h") && u.Host != "" && u.EscapedPath() == "/" {
+		return strings.TrimSuffix(raw, "/")
+	}
+	return raw
+}
+
 // Parse normalizes a proxy configuration value into inherit, direct, or proxy modes.
 func Parse(raw string) (Setting, error) {
 	// Validate input data before converting it into runtime state.
-	trimmed := strings.TrimSpace(raw)
+	trimmed := NormalizeURL(raw)
 	setting := Setting{Raw: trimmed}
 
 	if trimmed == "" {
@@ -67,6 +81,28 @@ func Parse(raw string) (Setting, error) {
 		setting.Mode = ModeInvalid
 		return setting, fmt.Errorf("unsupported proxy scheme: %s", parsedURL.Scheme)
 	}
+}
+
+// ValidSOCKS5 requires an explicit, usable exit for private credentials.
+func ValidSOCKS5(raw string) bool {
+	setting, errParse := Parse(raw)
+	u := setting.URL
+	if errParse != nil || setting.Mode != ModeProxy || u == nil || (u.Scheme != "socks5" && u.Scheme != "socks5h") ||
+		u.Hostname() == "" || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+		return false
+	}
+	if u.User != nil {
+		password, ok := u.User.Password()
+		if !ok || u.User.Username() == "" || password == "" || len(u.User.Username()) > 255 || len(password) > 255 {
+			return false
+		}
+	}
+	host, service, errHost := net.SplitHostPort(u.Host)
+	if errHost != nil || host == "" || strings.ContainsAny(host, " \t\r\n") {
+		return false
+	}
+	port, errPort := strconv.Atoi(service)
+	return errPort == nil && port > 0 && port <= 65535
 }
 
 // cloneDefaultTransport clones a default transport.

@@ -223,6 +223,14 @@ func registerClusterManagementRoutes(r *RouteRegistry, handler *clustermanagemen
 	r.Set(http.MethodPost, "/billing/model-prices", handler.CreateBillingModelPrice)
 	r.Set(http.MethodPatch, "/billing/model-prices/:id", handler.UpdateBillingModelPrice)
 	r.Set(http.MethodDelete, "/billing/model-prices/:id", handler.DeleteBillingModelPrice)
+	r.Set(http.MethodPost, "/proxy/proxy-pools/import", handler.ImportProxyPoolItems)
+	r.Set(http.MethodPatch, "/proxy/proxy-pools/batch", handler.PatchProxyPoolItems)
+	r.Set(http.MethodPost, "/proxy/proxy-pools/batch/test", handler.TestProxyPoolItems)
+	r.Set(http.MethodGet, "/credentials/:credential_id/proxy", handler.GetCredentialProxy)
+	r.Set(http.MethodPut, "/credentials/:credential_id/proxy", handler.SetCredentialProxy)
+	r.Set(http.MethodDelete, "/credentials/:credential_id/proxy", handler.SetCredentialProxy)
+	r.Set(http.MethodPut, "/users/:id/proxy", handler.SetUserProxy)
+	r.Set(http.MethodDelete, "/users/:id/proxy", handler.SetUserProxy)
 	r.Set(http.MethodPost, "/proxy/proxy-pools", handler.CreateProxyPoolItem)
 	r.Set(http.MethodPatch, "/proxy/proxy-pools/:id", handler.UpdateProxyPoolItem)
 	r.Set(http.MethodDelete, "/proxy/proxy-pools/:id", handler.DeleteProxyPoolItem)
@@ -545,7 +553,9 @@ func Build(configFilePath string, opts ...RouteOption) (*BuildResult, error) {
 	if clusterEnabled {
 		userGroup := engine.Group("/user")
 		userGroup.Use(withBuildInfoHeaders())
-		userapi.Register(userGroup, userapi.NewHandler(clusterOpt.Repository, clusterOpt.Runtime))
+		userHandler := userapi.NewHandler(clusterOpt.Repository, clusterOpt.Runtime)
+		userHandler.QuotaRecollect = clusterOpt.QuotaRecollect
+		userapi.Register(userGroup, userHandler)
 	}
 
 	reg := defaultRoutes(handler)

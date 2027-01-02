@@ -117,7 +117,15 @@ func (r *Runtime) AdmitLocalExecutor(ctx context.Context, apiKey, model string, 
 		return false, errAllowed
 	}
 	if !coreauth.NewModelAccess(authIDs, modelIDs, nil).Allows("", model) {
-		return false, nil
+		// The public credential allowlist also excludes all private accounts.
+		// A credential-free executor only needs the original channel/model policy.
+		if _, ok := r.clusterAdapter.(apiKeyModelAccessStore); !ok {
+			return false, nil
+		}
+		policy, errAccess := r.ModelAccessForAPIKey(ctx, apiKey)
+		if errAccess != nil || !policy.Allows("", model) {
+			return false, errAccess
+		}
 	}
 	checkPrice, errPolicy := r.dispatchPriceCheck(ctx, apiKey, model)
 	if errPolicy != nil {

@@ -79,7 +79,9 @@ func testGuardianSessionSchemaUpgrade(t *testing.T, repo *Repository) {
 		t.Fatalf("legacy binding not discoverable: %+v err=%v", latest, errLatest)
 	}
 	for _, version := range []int{18, 19} {
-		if models, ok := databaseSnapshotModels(version); !ok || len(models) != len(homeDatabaseModels) {
+		// v18 and v19 predate user proxy bindings. Compare with the last
+		// registry carrying the same set of tables.
+		if models, ok := databaseSnapshotModels(version); !ok || len(models) != len(databaseSnapshotV22ModelRegistry()) {
 			t.Fatalf("v%d snapshot compatibility was lost", version)
 		}
 	}

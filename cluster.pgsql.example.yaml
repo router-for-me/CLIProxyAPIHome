@@ -27,6 +27,7 @@ pgsql:
   # sslmode: "disable"
 
   # Per-Home database connection pool limits; changes require a Home restart.
+  # Allow one additional session per Home outside this pool for LISTEN.
   # Maximum total connections: 0 means unlimited (default).
   max-open-conns: 0
   # Maximum retained idle connections: 0 disables idle connection reuse.

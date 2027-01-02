@@ -9,6 +9,9 @@ import (
 	"gorm.io/gorm"
 )
 
+// Match strings.TrimSpace when comparing stored Home addresses.
+const postgresTrimSpaces = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
 // Lock by fingerprint first, even for a stale lifetime. The scalar dependency
 // prevents locking the Home until the member has been locked and validated.
 // Each volatile clock is evaluated outside its locking SELECT, after any wait.
@@ -45,14 +48,13 @@ type postgresHeartbeatResult struct {
 func refreshCPALivenessPostgres(tx *gorm.DB, fingerprint string, lifetime ConnectionLifetime) error {
 	// Match membershipOwnedByHome's strings.TrimSpace and exact time equality.
 	// PostgreSQL parameters would otherwise silently discard sub-microsecond differences.
-	const spaces = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 	home := lifetime.Home
 	ip := strings.TrimSpace(home.IP)
 	exact := lifetime.ConnectedAt.Nanosecond()%1000 == 0 && home.StartedAt.Nanosecond()%1000 == 0
 	var result postgresHeartbeatResult
 	start := time.Now()
 	// Find keeps the transaction's parameter-filtering logger for the raw query.
-	query := tx.Raw(refreshCPALivenessSQL, MembershipStateActive, lifetime.ConnectedAt, spaces, ip,
+	query := tx.Raw(refreshCPALivenessSQL, MembershipStateActive, lifetime.ConnectedAt, postgresTrimSpaces, ip,
 		home.Port, home.StartedAt, exact, fingerprint, ip, home.Port, home.StartedAt, HomeIncarnationActive).Find(&result)
 	if trace, ok := tx.Logger.(*gateTransactionTrace); ok {
 		trace.observeHeartbeat(start, time.Now(), result, query.Error == nil && query.RowsAffected == 1)

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"strings"
 	"sync"
@@ -41,6 +42,7 @@ type CoordinatorOptions struct {
 	HeartbeatInterval time.Duration
 	HeartbeatTimeout  time.Duration
 	OnMasterChanged   func(bool)
+	OnHomesChanged    func()
 	StartupRecovery   StartupRecovery
 	// CoordinationRepository serves heartbeats, election and master lookup when set.
 	CoordinationRepository *Repository
@@ -58,6 +60,7 @@ type Coordinator struct {
 	heartbeatInterval time.Duration
 	heartbeatTimeout  time.Duration
 	onMasterChanged   func(bool)
+	onHomesChanged    func()
 	startupRecovery   StartupRecovery
 	snapshotRefresh   chan struct{}
 
@@ -75,6 +78,7 @@ type Coordinator struct {
 	electionFailures    int
 	initialized         bool
 	homeIncarnation     HomeIncarnationID
+	observedHomes       HomeSet
 }
 
 type NodeIdentity struct {
@@ -115,6 +119,7 @@ func NewCoordinator(repo *Repository, node NodeIdentity, opts CoordinatorOptions
 		heartbeatInterval: interval,
 		heartbeatTimeout:  timeout,
 		onMasterChanged:   opts.OnMasterChanged,
+		onHomesChanged:    opts.OnHomesChanged,
 		startupRecovery:   opts.StartupRecovery,
 		snapshotRefresh:   make(chan struct{}, 1),
 	}
@@ -122,6 +127,12 @@ func NewCoordinator(repo *Repository, node NodeIdentity, opts CoordinatorOptions
 
 // Initialize persists this Home process incarnation before listeners accept traffic.
 func (c *Coordinator) Initialize(ctx context.Context) error {
+	return c.InitializeWithBind(ctx, nil)
+}
+
+// InitializeWithBind runs bind once after startup recovery and before the
+// address becomes visible to peers. Callers start accepting after it returns.
+func (c *Coordinator) InitializeWithBind(ctx context.Context, bind func() error) error {
 	if errValidate := c.validate(); errValidate != nil {
 		return errValidate
 	}
@@ -133,6 +144,9 @@ func (c *Coordinator) Initialize(ctx context.Context) error {
 	initialized := c.initialized
 	c.mu.RUnlock()
 	if initialized {
+		if bind != nil {
+			return fmt.Errorf("cluster coordinator already initialized")
+		}
 		return nil
 	}
 	db, errDB := c.repo.database()
@@ -163,6 +177,11 @@ func (c *Coordinator) Initialize(ctx context.Context) error {
 	})
 	if errRecovery != nil {
 		return c.retireFailedInitialization(ctx, incarnation, errRecovery)
+	}
+	if bind != nil {
+		if errBind := bind(); errBind != nil {
+			return c.retireFailedInitialization(ctx, incarnation, errBind)
+		}
 	}
 
 	c.mu.Lock()
@@ -309,6 +328,8 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	}
 	go c.runLifecycleCleanupLoop(cleanupCtx)
 	go c.runRebalanceLoop(cleanupCtx)
+	go c.runProxyChecks(cleanupCtx)
+	go c.runExpiredRecordsCleanupLoop(cleanupCtx, "user OAuth", c.repo.PurgeUserOAuth)
 	go c.runExpiredRecordsCleanupLoop(cleanupCtx, "session affinity", c.repo.PurgeExpiredSessionBindings)
 	go c.runExpiredRecordsCleanupLoop(cleanupCtx, "kv store", c.repo.KVPurgeExpired)
 	go c.runExpiredRecordsCleanupLoop(cleanupCtx, "cpa latency summaries", c.repo.PurgeExpiredCPALatencySummaries)
@@ -579,6 +600,13 @@ type masterLeaseSnapshot struct {
 	ClusterNodeRecord
 	ClusterMasterGateRecord
 	ProcessSeenAt *time.Time
+	SampledAt     time.Time
+}
+
+func (master *masterLeaseSnapshot) currentAt(now time.Time, timeout time.Duration) bool {
+	cutoff := now.Add(-timeout)
+	return master.ProcessSeenAt != nil && master.validFor(rebalanceHomeKey(master.incarnation()), now) &&
+		master.LastSeenAt.After(cutoff) && master.ProcessSeenAt.After(cutoff)
 }
 
 func (r *Repository) currentMasterSnapshot(ctx context.Context, timeout time.Duration) (*masterLeaseSnapshot, error) {
@@ -599,15 +627,13 @@ func (r *Repository) currentMasterSnapshot(ctx context.Context, timeout time.Dur
 	if errFind != nil {
 		return nil, errFind
 	}
-	if len(records) != 1 || records[0].ProcessSeenAt == nil {
+	if len(records) != 1 {
 		return nil, nil
 	}
 	master := records[0]
 	// Include the clock query and snapshot read without another round trip.
 	now = now.Add(time.Since(started) + databaseTimestampStep(db))
-	cutoff := now.Add(-timeout)
-	if !master.validFor(rebalanceHomeKey(master.incarnation()), now) ||
-		!master.LastSeenAt.After(cutoff) || !master.ProcessSeenAt.After(cutoff) {
+	if !master.currentAt(now, timeout) {
 		return nil, nil
 	}
 	return &master, nil
@@ -659,6 +685,7 @@ func (c *Coordinator) elect(ctx context.Context, request electionRequest) error 
 	var localDeadline, leaseUntil time.Time
 	var term int64
 	var renewing bool
+	var liveNodes []ClusterNodeRecord
 	trace := gateTransactionTrace{Interface: db.Logger, operation: "election", startedAt: time.Now()}
 	errTransaction := trace.transaction(ctx, db, func(tx *gorm.DB) error {
 		// Only pin our own identity. Locking every candidate would let a
@@ -674,7 +701,6 @@ func (c *Coordinator) elect(ctx context.Context, request electionRequest) error 
 			return errGate
 		}
 		cutoff := now.Add(-c.heartbeatTimeout)
-		var liveNodes []ClusterNodeRecord
 		if errFind := liveHomeQuery(tx, cutoff).Select("node.*").Where("process.home_ip IS NOT NULL").
 			Find(&liveNodes).Error; errFind != nil {
 			return errFind
@@ -780,6 +806,12 @@ func (c *Coordinator) elect(ctx context.Context, request electionRequest) error 
 		log.Warnf("cluster election unavailable, retrying after the next heartbeat | consecutive_failures=%d last_success_at=%s lease_check=%s lease_retained=%t lease_remaining_ms=%.3f", failures, lastSuccessAt, check, retain, milliseconds(remaining))
 		return ctx.Err()
 	}
+	// A crashed Home cannot send NOTIFY. Reuse the committed election read
+	// on every Home, including followers, without adding a discovery poll.
+	var observed HomeSet
+	if c.onHomesChanged != nil {
+		observed = liveHomeSet(liveNodes)
+	}
 	c.mu.Lock()
 	if request.epoch != c.electionEpoch || ctx.Err() != nil {
 		c.mu.Unlock()
@@ -787,11 +819,16 @@ func (c *Coordinator) elect(ctx context.Context, request electionRequest) error 
 	}
 	c.electionFailures = 0
 	c.lastElectionSuccess = time.Now().UTC()
+	homesChanged := c.initialized && observed != nil && !maps.Equal(c.observedHomes, observed)
+	c.observedHomes = observed
 	changed, master := c.updateMasterLocked(localDeadline)
 	if master {
 		c.masterTerm, c.masterLeaseUntil = term, leaseUntil
 	}
 	c.mu.Unlock()
+	if homesChanged {
+		c.onHomesChanged()
+	}
 	if changed {
 		c.notifyMasterChanged(master)
 	}

@@ -100,11 +100,23 @@ To export config and credentials back to local files, run:
 
 Export writes `./config.yaml` and credential files under `~/.cli-proxy-api/` by default. Use `-export-dir <path>` to write `<path>/config.yaml` and credential files under `<path>/auths/`. It refuses to overwrite an existing `config.yaml` or a non-empty credential directory at the selected target.
 
-`-export` / `-import` preserve the legacy exchange format. API keys are exported only as their actual key values, so Home database-only metadata such as API key display names, user ownership, and channel/model-group bindings is not a complete backup. Use `-db-export <snapshot.zip>` and `-db-import <snapshot.zip>` for full database backup and restore. Database snapshot format v4 includes API key display names and cannot be imported by older Home versions. Before upgrading, retain a database backup or an older-version-compatible snapshot for rollback.
+`-export` and `-import` exchange public credentials and ordinary API key values. Use a database snapshot to preserve key display names, owners, and channel and model group bindings. The `credential-concurrency-policies` section replaces public policies only. Omitting the section leaves them unchanged. Private credentials, dedicated keys, private pool keys, and their concurrency policies stay in the database.
+
+Public and private credentials share [one proxy pool](docs/management/api.md#private-credentials-and-fixed-proxies). A new SOCKS5 proxy defaults to four slots, one per credential. Private OAuth reserves a slot at login. Public credentials keep their configured routes unless an administrator assigns an exit. File export preserves the original public configuration. Database snapshots also preserve assignments.
+
+Use `-db-export <snapshot.zip>` and `-db-import <snapshot.zip>` to back up and restore private credentials, owners, dedicated keys, private pool keys, confirmed proxy bindings, and total and per-model concurrency limits. A restore discards temporary OAuth sessions and reservations. Protect the snapshot as sensitive data. Before upgrading to schema and snapshot format v23, keep a backup that the previous version can read. Upgrade all Home nodes before issuing [private pool keys](docs/user/api.md#private-pool-key).
 
 In cluster mode, the Management API operates directly on database data. The default listen port comes from `node.port` in `cluster.yaml`; the startup `-addr` flag can override the listen address. Set `node.external-port` when a reverse proxy changes the port that clients must use; when omitted, the advertised cluster node port follows the final listen port.
 
 RESP password authentication has been removed. Home RESP access only accepts mTLS-authenticated clients; CPA should connect with `-home-jwt` or configured TLS material. `allow-host` is only an IP allowlist and is not a password mechanism.
+
+With PostgreSQL, each Home uses one dedicated connection outside the pool for `LISTEN`. If you use a database proxy, this connection needs session pooling. When a Home starts serving, retires, or is fenced, a notification prompts peers to read the current node list and push changes to their subscribed CPAs. Home batches changes for 100 ms and keeps the full 30-second broadcast on its original schedule.
+
+After a listener reconnects, Home refreshes the node list. Regular election checks (every 5 seconds by default) also detect changes from older Homes that do not send notifications. If a Home crashes, peers detect the loss after its heartbeat expires (20 seconds by default).
+
+For rolling upgrades, give each CPA its own client certificate, leave cluster discovery enabled, and verify that every CPA can reach each Home at its advertised address. Restart one Home at a time. Before stopping the next Home, confirm that the restarted node appears in `CLUSTER NODES`, allow the refreshed list to reach the CPAs, and verify a request through each CPA.
+
+If a CPA logs `connection refused`, check the address in the failed dial. It can still point to the previous Home. An `active membership` error means Home received the subscription but the certificate still has an owner. Check for a shared certificate. If a dispatch lost its reply during shutdown, allow the cluster to reclaim the previous membership safely.
 
 Docker Compose uses `docker-compose.sqlite.yml` or `docker-compose.pgsql.yml`. Copy the matching `cluster.sqlite.example.yaml` or `cluster.pgsql.example.yaml` to `cluster.yaml`, then use `/CLIProxyAPIHome/data/home.db` for SQLite or `postgres` as the PostgreSQL host. Select either database type when importing existing local state:
 

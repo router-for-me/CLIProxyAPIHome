@@ -70,25 +70,6 @@ func performOAuthStatusRequest(t *testing.T, handler http.Handler, state string)
 	return body
 }
 
-func TestDeviceFlowAuthView(t *testing.T) {
-	url, code, errView := deviceFlowAuthView("https://auth.example/complete", "https://auth.example/verify", "ABCD")
-	if errView != nil || url != "https://auth.example/complete" || code != "ABCD" {
-		t.Fatalf("complete URI view = %q %q %v", url, code, errView)
-	}
-
-	url, code, errView = deviceFlowAuthView("", "https://auth.example/verify", "ABCD")
-	if errView != nil || url != "https://auth.example/verify" || code != "ABCD" {
-		t.Fatalf("verification URI view = %q %q %v", url, code, errView)
-	}
-
-	if _, _, errView = deviceFlowAuthView("", "https://auth.example/verify", ""); errView == nil {
-		t.Fatal("expected error when verification URI has no user code")
-	}
-	if _, _, errView = deviceFlowAuthView("", "", "ABCD"); errView == nil {
-		t.Fatal("expected error when both verification URLs are empty")
-	}
-}
-
 func TestOAuthAuthorizationURLMatchesStoredSession(t *testing.T) {
 	db, cleanup := openManagementLogTestDB(t)
 	defer cleanup()
@@ -251,7 +232,7 @@ func TestRequestAntigravityTokenUsesUnifiedOAuthAndPKCES256(t *testing.T) {
 		}
 	})
 
-	if errExchange := handler.exchangeBrowserCallback(context.Background(), "antigravity", payload.State, "auth-code-123", sessionData); errExchange != nil {
+	if errExchange := handler.exchangeBrowserCallback(context.Background(), sessionRecord, "auth-code-123", sessionData); errExchange != nil {
 		t.Fatalf("exchangeBrowserCallback() error = %v", errExchange)
 	}
 	if !scopedRefresh || projectTrack != "consumer" {
@@ -287,7 +268,7 @@ func TestAntigravityCallbackRejectsUnverifiedIdentity(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	})
-	if err := h.exchangeBrowserCallback(t.Context(), "antigravity", "fixture-state", "code", map[string]any{"code_verifier": "verifier"}); err == nil {
+	if err := h.exchangeBrowserCallback(t.Context(), &cluster.OAuthSessionRecord{Provider: "antigravity", State: "fixture-state"}, "code", map[string]any{"code_verifier": "verifier"}); err == nil {
 		t.Fatal("stored an unverified login")
 	}
 	if !checkedIdentity {

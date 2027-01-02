@@ -256,6 +256,11 @@ func TestClusterManagementProxyPoolRoutesRegistered(t *testing.T) {
 		{Method: http.MethodPatch, Path: "/proxy/proxy-pools/:id"},
 		{Method: http.MethodDelete, Path: "/proxy/proxy-pools/:id"},
 		{Method: http.MethodPost, Path: "/proxy/proxy-pools/:id/test"},
+		{Method: http.MethodPost, Path: "/proxy/proxy-pools/import"},
+		{Method: http.MethodPatch, Path: "/proxy/proxy-pools/batch"},
+		{Method: http.MethodPost, Path: "/proxy/proxy-pools/batch/test"},
+		{Method: http.MethodPut, Path: "/users/:id/proxy"},
+		{Method: http.MethodDelete, Path: "/users/:id/proxy"},
 	} {
 		if reg.routes[route] == nil {
 			t.Fatalf("route %s %s was not registered", route.Method, route.Path)

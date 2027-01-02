@@ -1,4 +1,4 @@
-//go:build cgo && (amd64 || arm64) && (windows || (linux && !android) || (darwin && !ios) || (freebsd && amd64))
+//go:build cgo && (amd64 || arm64) && (windows || (linux && !android) || (darwin && !ios))
 
 package push
 
