@@ -579,6 +579,13 @@ type masterLeaseSnapshot struct {
 	ClusterNodeRecord
 	ClusterMasterGateRecord
 	ProcessSeenAt *time.Time
+	SampledAt     time.Time
+}
+
+func (master *masterLeaseSnapshot) currentAt(now time.Time, timeout time.Duration) bool {
+	cutoff := now.Add(-timeout)
+	return master.ProcessSeenAt != nil && master.validFor(rebalanceHomeKey(master.incarnation()), now) &&
+		master.LastSeenAt.After(cutoff) && master.ProcessSeenAt.After(cutoff)
 }
 
 func (r *Repository) currentMasterSnapshot(ctx context.Context, timeout time.Duration) (*masterLeaseSnapshot, error) {
@@ -599,15 +606,13 @@ func (r *Repository) currentMasterSnapshot(ctx context.Context, timeout time.Dur
 	if errFind != nil {
 		return nil, errFind
 	}
-	if len(records) != 1 || records[0].ProcessSeenAt == nil {
+	if len(records) != 1 {
 		return nil, nil
 	}
 	master := records[0]
 	// Include the clock query and snapshot read without another round trip.
 	now = now.Add(time.Since(started) + databaseTimestampStep(db))
-	cutoff := now.Add(-timeout)
-	if !master.validFor(rebalanceHomeKey(master.incarnation()), now) ||
-		!master.LastSeenAt.After(cutoff) || !master.ProcessSeenAt.After(cutoff) {
+	if !master.currentAt(now, timeout) {
 		return nil, nil
 	}
 	return &master, nil

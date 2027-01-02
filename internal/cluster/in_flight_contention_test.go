@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -141,8 +142,9 @@ func TestPostgresInFlightWriteAllowsHeartbeatsAndAdmission(t *testing.T) {
 	var once sync.Once
 	finish := func() { once.Do(func() { close(release) }) }
 	t.Cleanup(finish)
-	if errRegister := repo.db.Callback().Create().After("gorm:create").Register("test:hold-snapshot-part", func(tx *gorm.DB) {
-		if tx.Statement.Table != (CPAInFlightSnapshotPartRecord{}).TableName() {
+	// Hold the transaction after the single-frame write and before commit.
+	if errRegister := repo.db.Callback().Query().After("gorm:query").Register("test:hold-snapshot-part", func(tx *gorm.DB) {
+		if !strings.Contains(tx.Statement.SQL.String(), "INSERT INTO cpa_in_flight_snapshot_parts") {
 			return
 		}
 		close(locked)

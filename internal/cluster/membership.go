@@ -149,11 +149,31 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 	}
 }
 
+// Takeover normally finds the gate. An absent gate still needs a separate
+// locking read after the insert so a concurrent creator is visible.
+func lockSubscriptionGate(tx *gorm.DB, takeoverPostgres bool) (ConcurrencyActivationGateRecord, error) {
+	gate := ConcurrencyActivationGateRecord{ID: 1}
+	lock := func() error {
+		return tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&gate, "id = ?", 1).Error
+	}
+	if takeoverPostgres {
+		if errLock := lock(); !errors.Is(errLock, gorm.ErrRecordNotFound) {
+			return gate, errLock
+		}
+	}
+	if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&gate).Error; errCreate != nil {
+		return gate, errCreate
+	}
+	errLock := lock()
+	return gate, errLock
+}
+
 func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request SubscribeMembershipRequest) (CPANodeMembershipRecord, bool, error) {
 	var lockConflict bool
 	ctx, cancel := membershipTransactionContext(ctx)
 	defer cancel()
 	accepted := CPANodeMembershipRecord{}
+	takeoverPostgres := request.Takeover && postgresHomeWritePool(db) != nil
 	operation := "membership_subscribe"
 	if request.Takeover {
 		operation = "membership_takeover"
@@ -162,12 +182,9 @@ func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request Subscr
 		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
 			return errConfigure
 		}
-		gate := ConcurrencyActivationGateRecord{ID: 1}
-		if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&gate).Error; errCreate != nil {
-			return errCreate
-		}
-		if errLock := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&gate, "id = ?", 1).Error; errLock != nil {
-			return errLock
+		gate, errGate := lockSubscriptionGate(tx, takeoverPostgres)
+		if errGate != nil {
+			return errGate
 		}
 
 		// Bound the work under the global gate independently of acquisition.
@@ -219,14 +236,6 @@ func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request Subscr
 			}
 		}
 
-		dbNow, errNow := DatabaseNow(tx.Statement.Context, tx)
-		if errNow != nil {
-			return errNow
-		}
-		connectedAt := dbNow
-		if !previous.ConnectedAt.IsZero() && !connectedAt.After(previous.ConnectedAt) {
-			connectedAt = previous.ConnectedAt.Add(databaseTimestampStep(tx))
-		}
 		accepted = CPANodeMembershipRecord{
 			CertificateFingerprint:  request.Fingerprint,
 			NodeID:                  request.NodeID,
@@ -235,16 +244,28 @@ func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request Subscr
 			HomeStartedAt:           request.Home.StartedAt,
 			ProtocolVersion:         request.ProtocolVersion,
 			State:                   MembershipStateActive,
-			ConnectedAt:             connectedAt,
 			LifecycleConfigRevision: lifecycle.Revision,
 			CPAHeartbeatTimeout:     cfg.CPAHeartbeatTimeout,
 			CPACancelBound:          cfg.CPACancelBound,
 			ReclaimGrace:            cfg.ReclaimGrace,
-			LastSeenAt:              dbNow,
-			UpdatedAt:               dbNow,
 		}
-		if errSave := tx.Save(&accepted).Error; errSave != nil {
-			return errSave
+		if takeoverPostgres {
+			if errUpdate := updateTakenOverMembership(tx, previous.ConnectedAt, &accepted); errUpdate != nil {
+				return errUpdate
+			}
+		} else {
+			dbNow, errNow := DatabaseNow(tx.Statement.Context, tx)
+			if errNow != nil {
+				return errNow
+			}
+			accepted.ConnectedAt = dbNow
+			if !previous.ConnectedAt.IsZero() && !dbNow.After(previous.ConnectedAt) {
+				accepted.ConnectedAt = previous.ConnectedAt.Add(databaseTimestampStep(tx))
+			}
+			accepted.LastSeenAt, accepted.UpdatedAt = dbNow, dbNow
+			if errSave := tx.Save(&accepted).Error; errSave != nil {
+				return errSave
+			}
 		}
 		if deadline, ok := tx.Statement.Context.Deadline(); ok && !time.Now().Before(deadline) {
 			return context.DeadlineExceeded

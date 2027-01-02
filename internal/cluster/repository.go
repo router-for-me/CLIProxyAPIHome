@@ -1538,6 +1538,18 @@ func (r *Repository) LoadConfigSnapshot(ctx context.Context) (map[string]json.Ra
 		return nil, errFind
 	}
 
+	var apiKeyRecords []APIKeyRecord
+	if errFind := db.WithContext(contextOrBackground(ctx)).Where("auth_id IS NULL AND NOT private_pool").Order("id").Find(&apiKeyRecords).Error; errFind != nil {
+		return nil, errFind
+	}
+	keys := make([]string, 0, len(apiKeyRecords))
+	for _, record := range apiKeyRecords {
+		keys = append(keys, record.APIKey)
+	}
+	return configSnapshotFromRecords(records, keys)
+}
+
+func configSnapshotFromRecords(records []ConfigRecord, keys []string) (map[string]json.RawMessage, error) {
 	out := make(map[string]json.RawMessage, len(records)+1)
 	for _, record := range records {
 		if strings.TrimSpace(record.Key) == configAPIKeysRootKey {
@@ -1546,27 +1558,12 @@ func (r *Repository) LoadConfigSnapshot(ctx context.Context) (map[string]json.Ra
 		out[record.Key] = json.RawMessage(record.Value)
 	}
 
-	var apiKeyRecords []APIKeyRecord
-	if errFind := db.WithContext(contextOrBackground(ctx)).Where("auth_id IS NULL AND NOT private_pool").Order("id").Find(&apiKeyRecords).Error; errFind != nil {
-		return nil, errFind
-	}
-	if len(apiKeyRecords) > 0 {
-		keys := make([]string, 0, len(apiKeyRecords))
-		for _, record := range apiKeyRecords {
-			key := strings.TrimSpace(record.APIKey)
-			if key == "" {
-				continue
-			}
-			keys = append(keys, key)
+	if keys = normalizeAPIKeys(keys); len(keys) > 0 {
+		rawJSON, errMarshal := json.Marshal(keys)
+		if errMarshal != nil {
+			return nil, errMarshal
 		}
-		keys = normalizeAPIKeys(keys)
-		if len(keys) > 0 {
-			rawJSON, errMarshal := json.Marshal(keys)
-			if errMarshal != nil {
-				return nil, errMarshal
-			}
-			out[configAPIKeysRootKey] = rawJSON
-		}
+		out[configAPIKeysRootKey] = rawJSON
 	}
 	return out, nil
 }

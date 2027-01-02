@@ -202,11 +202,26 @@ func (h *RESPHandler) ClusterNodes(ctx context.Context, previous HomeSet) ([]byt
 	if h.coordinator != nil && h.coordinator.heartbeatTimeout > 0 {
 		timeout = h.coordinator.heartbeatTimeout
 	}
-	now, errNow := h.databaseNow(ctx)
-	if errNow != nil {
-		return nil, nil, errNow
+	// Notifications can stop after comparing the live set. Only full snapshots
+	// need the lease and the process list unconditionally.
+	db, errDB := h.repo.database()
+	if errDB != nil {
+		return nil, nil, errDB
 	}
-	nodes, errNodes := h.repo.listDiscoverableHomes(ctx, now.Add(-timeout))
+	combined := previous == nil && h.coordinator != nil && h.coordinator.repo == h.repo &&
+		h.coordinator.heartbeatTimeout == timeout && timeout%time.Microsecond == 0 && postgresHomeWritePool(db) != nil
+	var nodes []ClusterNodeRecord
+	var master *ClusterNodeRecord
+	var errNodes error
+	if combined {
+		nodes, master, errNodes = discoverHomesPostgres(ctx, db, timeout)
+	} else {
+		now, errNow := h.databaseNow(ctx)
+		if errNow != nil {
+			return nil, nil, errNow
+		}
+		nodes, errNodes = h.repo.listDiscoverableHomes(ctx, now.Add(-timeout))
+	}
 	if errNodes != nil {
 		return nil, nil, errNodes
 	}
@@ -214,8 +229,7 @@ func (h *RESPHandler) ClusterNodes(ctx context.Context, previous HomeSet) ([]byt
 	if previous != nil && maps.Equal(previous, homes) {
 		return nil, homes, nil
 	}
-	var master *ClusterNodeRecord
-	if h.coordinator != nil {
+	if !combined && h.coordinator != nil {
 		currentMaster, errMaster := h.coordinator.CurrentMaster(ctx)
 		if errMaster != nil {
 			return nil, nil, errMaster

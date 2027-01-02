@@ -64,34 +64,56 @@ func (r *Repository) LoadPluginSyncConfig(ctx context.Context) (*appconfig.Confi
 	return cfg, nil
 }
 
-// LoadConfigAsRuntimeConfig loads a config as runtime config.
-func (r *Repository) LoadConfigAsRuntimeConfig(ctx context.Context) (*appconfig.Config, []byte, error) {
-	// Normalize source data before building the derived payload.
+func (r *Repository) runtimeConfigRoot(ctx context.Context) (map[string]any, error) {
 	snapshot, errSnapshot := r.LoadConfigSnapshot(ctx)
 	if errSnapshot != nil {
-		return nil, nil, errSnapshot
+		return nil, errSnapshot
 	}
 	root, errRoot := ConfigRootFromSnapshot(snapshot)
 	if errRoot != nil {
-		return nil, nil, errRoot
+		return nil, errRoot
 	}
 	lifecycleConfig, errLifecycle := r.LifecycleConfig(ctx)
 	if errLifecycle != nil {
-		return nil, nil, errLifecycle
+		return nil, errLifecycle
 	}
 	observationBarrierRevision, errBarrier := r.concurrencyObservationBarrierRevision(ctx)
 	if errBarrier != nil {
-		return nil, nil, errBarrier
+		return nil, errBarrier
 	}
 	lifecycleConfig.ObservationBarrierRevision = observationBarrierRevision
 	root["credential-concurrency"] = lifecycleConfig
+	return root, nil
+}
+
+// LoadConfigAsRuntimeConfig builds the runtime payload from the current persisted settings.
+func (r *Repository) LoadConfigAsRuntimeConfig(ctx context.Context) (*appconfig.Config, []byte, error) {
+	db, errDB := r.database()
+	if errDB != nil {
+		return nil, nil, errDB
+	}
+	var root map[string]any
+	var authRevision int64
+	var errRoot error
+	batched := postgresHomeWritePool(db) != nil
+	if batched {
+		root, authRevision, errRoot = runtimeConfigRootPostgres(ctx, db)
+	} else {
+		root, errRoot = r.runtimeConfigRoot(ctx)
+	}
+	if errRoot != nil {
+		return nil, nil, errRoot
+	}
 	secretChanged, errSecret := normalizeConfigRootSecrets(root)
 	if errSecret != nil {
 		return nil, nil, errSecret
 	}
-	authRevision, errAuthRevision := r.PluginStoreAuthRevision(ctx)
-	if errAuthRevision != nil {
-		return nil, nil, errAuthRevision
+	if !batched {
+		var errAuthRevision error
+		authRevision, errAuthRevision = r.PluginStoreAuthRevision(ctx)
+		if errAuthRevision != nil {
+			return nil, nil, errAuthRevision
+		}
 	}
 	if errProject := projectPluginAuthConfig(root, authRevision); errProject != nil {
 		return nil, nil, errProject
