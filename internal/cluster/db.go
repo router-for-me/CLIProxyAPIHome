@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -29,7 +30,111 @@ const (
 	usageDerivedColumnBackfillBatchSize             = 100
 	usageCacheReadBackfillStateKey                  = "internal:migration:usage-cache-read:v1"
 	usageDerivedColumnBackfillStateKey              = "internal:migration:usage-derived-columns:v1"
+	sqliteReadPoolKey                               = "home_sqlite_read_pool"
+	sqliteReadPoolMaxOpenConns                      = 4
+	sqliteReadPoolMaxIdleConns                      = 4
 )
+
+// ReadDB returns the dedicated read-only SQLite handle attached to db when
+// available, or falls back to db for PostgreSQL, in-memory SQLite, and active
+// transactions.
+func ReadDB(db *gorm.DB) *gorm.DB {
+	if db == nil {
+		return nil
+	}
+	if db.Statement != nil {
+		if _, inTx := db.Statement.ConnPool.(gorm.TxCommitter); inTx {
+			return db
+		}
+	}
+	configured, ok := db.Get(sqliteReadPoolKey)
+	if !ok {
+		return db
+	}
+	readDB, ok := configured.(*gorm.DB)
+	if !ok || readDB == nil {
+		return db
+	}
+	return readDB
+}
+
+// CloseDB closes the dedicated read pool (when distinct from db) and then the
+// primary database pool, joining any errors encountered.
+func CloseDB(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	var errClose error
+	var readSQLDB *sql.DB
+	if readDB := ReadDB(db); readDB != nil && readDB != db {
+		var errReadDB error
+		readSQLDB, errReadDB = readDB.DB()
+		if errReadDB != nil {
+			errClose = errors.Join(errClose, fmt.Errorf("get sqlite read sql db: %w", errReadDB))
+		}
+	}
+	writeSQLDB, errWriteDB := db.DB()
+	if errWriteDB != nil {
+		errClose = errors.Join(errClose, fmt.Errorf("get sql db: %w", errWriteDB))
+	}
+	if readSQLDB != nil && readSQLDB != writeSQLDB {
+		if errReadClose := readSQLDB.Close(); errReadClose != nil {
+			errClose = errors.Join(errClose, fmt.Errorf("close sqlite read sql db: %w", errReadClose))
+		}
+	}
+	if writeSQLDB != nil {
+		if errWriteClose := writeSQLDB.Close(); errWriteClose != nil {
+			errClose = errors.Join(errClose, fmt.Errorf("close sql db: %w", errWriteClose))
+		}
+	}
+	return errClose
+}
+
+func isSQLiteMemoryPath(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	if strings.EqualFold(trimmed, ":memory:") {
+		return true
+	}
+	if idx := strings.IndexByte(trimmed, '?'); idx >= 0 {
+		query := trimmed[idx+1:]
+		if values, errParse := url.ParseQuery(query); errParse == nil {
+			return strings.EqualFold(values.Get("mode"), "memory")
+		}
+		return strings.Contains(strings.ToLower(query), "mode=memory")
+	}
+	return false
+}
+
+// sqliteReadOnlyDSN configures query_only and busy_timeout via DSN parameters so
+// every connection opened by the read pool enforces them, not just the first.
+func sqliteReadOnlyDSN(path string) string {
+	separator := "?"
+	if strings.Contains(path, "?") {
+		separator = "&"
+	}
+	return path + separator + "_pragma=busy_timeout(30000)&_pragma=query_only(1)"
+}
+
+func openSQLiteReadPool(ctx context.Context, writeDB *gorm.DB, path string) (*gorm.DB, error) {
+	readSQLDB, errOpen := sql.Open(sqlite.DriverName, sqliteReadOnlyDSN(path))
+	if errOpen != nil {
+		return nil, errOpen
+	}
+	readSQLDB.SetMaxOpenConns(sqliteReadPoolMaxOpenConns)
+	readSQLDB.SetMaxIdleConns(sqliteReadPoolMaxIdleConns)
+	if errPing := readSQLDB.PingContext(ctx); errPing != nil {
+		if errClose := readSQLDB.Close(); errClose != nil {
+			return nil, fmt.Errorf("ping sqlite read pool: %w; close sqlite read sql db: %v", errPing, errClose)
+		}
+		return nil, errPing
+	}
+	// Share the write handle's Config (including GORM callbacks and logger)
+	// while pinning this handle's ConnPool to the dedicated query_only pool.
+	readDB := writeDB.Session(&gorm.Session{NewDB: true, Context: context.Background()})
+	readDB.Config.ConnPool = readSQLDB
+	readDB.Statement.ConnPool = readSQLDB
+	return readDB, nil
+}
 
 // Open opens the resource.
 func Open(ctx context.Context, cfg PGSQLConfig) (*gorm.DB, error) {
@@ -156,6 +261,25 @@ func OpenSQLite(ctx context.Context, path string, configuredSlowQueryThreshold .
 			return nil, fmt.Errorf("ping sqlite: %w; close sql db: %v", errPing, errClose)
 		}
 		return nil, errPing
+	}
+	if !isSQLiteMemoryPath(path) {
+		var journalMode string
+		if errMode := db.Raw("PRAGMA journal_mode").Scan(&journalMode).Error; errMode != nil {
+			if errClose := sqlDB.Close(); errClose != nil {
+				return nil, fmt.Errorf("read sqlite journal mode: %w; close sql db: %v", errMode, errClose)
+			}
+			return nil, errMode
+		}
+		if strings.EqualFold(strings.TrimSpace(journalMode), "wal") {
+			readDB, errRead := openSQLiteReadPool(ctx, db, path)
+			if errRead != nil {
+				if errClose := sqlDB.Close(); errClose != nil {
+					return nil, fmt.Errorf("open sqlite read pool: %w; close sql db: %v", errRead, errClose)
+				}
+				return nil, errRead
+			}
+			return db.Set(sqliteReadPoolKey, readDB).Session(&gorm.Session{}), nil
+		}
 	}
 	return db, nil
 }

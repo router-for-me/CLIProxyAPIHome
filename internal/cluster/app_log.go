@@ -120,6 +120,7 @@ func (r *Repository) ListAppLogs(ctx context.Context, opts AppLogQuery) (AppLogQ
 	if errDB != nil {
 		return AppLogQueryResult{}, errDB
 	}
+	db = ReadDB(db)
 
 	tx := readOnlyRepeatableReadTransaction(ctx, db)
 	if tx.Error != nil {

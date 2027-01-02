@@ -662,6 +662,7 @@ func (r *Repository) ListUsageObservabilityRecords(ctx context.Context, query Us
 	if errDB != nil {
 		return UsageObservabilityRecordListResult{}, errDB
 	}
+	db = ReadDB(db)
 	maxLimit := query.MaxLimit
 	if maxLimit <= 0 {
 		maxLimit = UsageObservabilityMaxRecordLimit
@@ -696,6 +697,7 @@ func (r *Repository) GetUsageObservabilityRecord(ctx context.Context, id string)
 	if errDB != nil {
 		return nil, errDB
 	}
+	db = ReadDB(db)
 	id = strings.TrimSpace(id)
 	usageID, errParse := strconv.ParseUint(id, 10, 64)
 	if errParse != nil || usageID == 0 {
@@ -721,6 +723,7 @@ func (r *Repository) UsageObservabilityFilterOptions(ctx context.Context, query 
 	if errDB != nil {
 		return UsageObservabilityFilterOptions{}, errDB
 	}
+	db = ReadDB(db)
 	ctx = contextOrBackground(ctx)
 	options := UsageObservabilityFilterOptions{}
 	var errOptions error
@@ -750,6 +753,7 @@ func (r *Repository) GetUsageObservabilityPayloadSummary(ctx context.Context, id
 	if errDB != nil {
 		return nil, errDB
 	}
+	db = ReadDB(db)
 	id = strings.TrimSpace(id)
 	usageID, errParse := strconv.ParseUint(id, 10, 64)
 	if errParse != nil || usageID == 0 {
@@ -772,6 +776,7 @@ func (r *Repository) ListUsageObservabilityAggregates(ctx context.Context, query
 	if errDB != nil {
 		return UsageObservabilityAggregateResult{}, errDB
 	}
+	db = ReadDB(db)
 	groupBy := strings.TrimSpace(query.GroupBy)
 	if groupBy == "" {
 		return UsageObservabilityAggregateResult{}, fmt.Errorf("group_by is required")
@@ -834,7 +839,7 @@ func (r *Repository) UsageObservabilityOverview(ctx context.Context, query Usage
 	if errDB != nil {
 		return UsageObservabilityOverview{}, errDB
 	}
-	db = db.WithContext(contextOrBackground(ctx))
+	db = ReadDB(db).WithContext(contextOrBackground(ctx))
 	recordQuery := usageObservabilityOverviewRecordQuery(query)
 	totals, bounds, errTotals := usageObservabilityTotalsSQL(db, recordQuery)
 	if errTotals != nil {
@@ -897,7 +902,7 @@ func (r *Repository) UsageObservabilityRealtime(ctx context.Context, query Usage
 	if errDB != nil {
 		return UsageObservabilityRealtimeSnapshot{}, errDB
 	}
-	db = db.WithContext(contextOrBackground(ctx))
+	db = ReadDB(db).WithContext(contextOrBackground(ctx))
 	recordQuery := UsageObservabilityRecordQuery{
 		From:           query.From,
 		To:             query.To,
@@ -927,7 +932,7 @@ func (r *Repository) UsageObservabilityHealthDetails(ctx context.Context, query 
 	if errDB != nil {
 		return nil, errDB
 	}
-	db = db.WithContext(contextOrBackground(ctx))
+	db = ReadDB(db).WithContext(contextOrBackground(ctx))
 	details := map[string]UsageObservabilityHealthDetail{}
 	lastErrors, errLastErrors := usageObservabilityHealthLastErrorsSQL(db, query, subject)
 	if errLastErrors != nil {
@@ -4495,6 +4500,7 @@ func (r *Repository) GetSessionTree(ctx context.Context, identifier string) (*Se
 	if errDB != nil {
 		return nil, errDB
 	}
+	db = ReadDB(db)
 	ctx = contextOrBackground(ctx)
 
 	// Step 1: Look up a sample record from the given identifier to find its parent/root pointers.
