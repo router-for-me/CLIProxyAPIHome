@@ -53,12 +53,9 @@ func (r *Repository) RegisterHomeIncarnation(ctx context.Context, ip string, por
 
 	var id HomeIncarnationID
 	errTransaction := runLifecycleTransaction(ctx, db, "home_register", func(tx *gorm.DB) error {
-		gate := ConcurrencyActivationGateRecord{ID: 1}
-		if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&gate).Error; errCreate != nil {
-			return errCreate
-		}
-		if errLock := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&gate, "id = ?", 1).Error; errLock != nil {
-			return errLock
+		gate, errGate := lockConcurrencyActivationGate(tx)
+		if errGate != nil {
+			return errGate
 		}
 
 		lifecycle, errLifecycle := homeIncarnationLifecycleConfig(tx)

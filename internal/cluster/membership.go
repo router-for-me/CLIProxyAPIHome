@@ -149,25 +149,6 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 	}
 }
 
-// Takeover normally finds the gate. An absent gate still needs a separate
-// locking read after the insert so a concurrent creator is visible.
-func lockSubscriptionGate(tx *gorm.DB, takeoverPostgres bool) (ConcurrencyActivationGateRecord, error) {
-	gate := ConcurrencyActivationGateRecord{ID: 1}
-	lock := func() error {
-		return tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&gate, "id = ?", 1).Error
-	}
-	if takeoverPostgres {
-		if errLock := lock(); !errors.Is(errLock, gorm.ErrRecordNotFound) {
-			return gate, errLock
-		}
-	}
-	if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&gate).Error; errCreate != nil {
-		return gate, errCreate
-	}
-	errLock := lock()
-	return gate, errLock
-}
-
 func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request SubscribeMembershipRequest) (CPANodeMembershipRecord, bool, error) {
 	var lockConflict bool
 	ctx, cancel := membershipTransactionContext(ctx)
@@ -182,7 +163,11 @@ func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request Subscr
 		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
 			return errConfigure
 		}
-		gate, errGate := lockSubscriptionGate(tx, takeoverPostgres)
+		lockGate := lockConcurrencyActivationGate
+		if takeoverPostgres {
+			lockGate = lockTakeoverGatePostgres
+		}
+		gate, errGate := lockGate(tx)
 		if errGate != nil {
 			return errGate
 		}
@@ -194,8 +179,19 @@ func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request Subscr
 			defer cancelWork()
 			tx = tx.WithContext(workCtx)
 		}
-		lifecycle := LifecycleConfigRecord{}
-		if errLifecycle := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&lifecycle, "id = ?", 1).Error; errLifecycle != nil {
+		var lifecycle LifecycleConfigRecord
+		var previous CPANodeMembershipRecord
+		var found bool
+		var errHome error
+		if takeoverPostgres {
+			locked, errLock := lockTakeoverRowsPostgres(tx, request, gate.ActivePolicyCount)
+			if errLock != nil {
+				return errLock
+			}
+			lifecycle.Revision, lifecycle.Payload = locked.Revision, locked.Payload
+			previous, found = locked.Member, locked.Found
+			errHome = locked.homeError()
+		} else if errLifecycle := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&lifecycle, "id = ?", 1).Error; errLifecycle != nil {
 			return errLifecycle
 		}
 		cfg := config.CredentialConcurrencyConfig{}
@@ -209,28 +205,32 @@ func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request Subscr
 			return ErrLifecycleConfigRevisionMismatch
 		}
 
-		previous := CPANodeMembershipRecord{}
-		errPrevious := firstLifecycleRow(tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("certificate_fingerprint = ?", request.Fingerprint), &previous)
-		if request.Takeover && (errors.Is(errPrevious, gorm.ErrRecordNotFound) || (errPrevious == nil && previous.State == MembershipStateClosed)) {
-			return ErrMembershipTakeoverUnavailable
+		if !takeoverPostgres {
+			errPrevious := firstLifecycleRow(tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("certificate_fingerprint = ?", request.Fingerprint), &previous)
+			if errPrevious != nil && !errors.Is(errPrevious, gorm.ErrRecordNotFound) {
+				var pgErr *pgconn.PgError
+				lockConflict = errors.As(errPrevious, &pgErr) && pgErr.Code == postgresLockNotAvailable
+				return errPrevious
+			}
+			found = errPrevious == nil
 		}
-		if errPrevious == nil && previous.State != MembershipStateClosed {
+		if found && previous.State != MembershipStateClosed {
 			if !request.Takeover || previous.NodeID != request.NodeID {
 				return ErrDuplicateCPACertificate
 			}
 			if previous.LifecycleConfigRevision != request.LifecycleConfigRevision {
 				return ErrMembershipTakeoverUnavailable
 			}
+		} else if request.Takeover {
+			return ErrMembershipTakeoverUnavailable
 		}
-		if errPrevious != nil && !errors.Is(errPrevious, gorm.ErrRecordNotFound) {
-			var pgErr *pgconn.PgError
-			lockConflict = errors.As(errPrevious, &pgErr) && pgErr.Code == postgresLockNotAvailable
-			return errPrevious
+		if !takeoverPostgres {
+			errHome = verifyActiveHomeIncarnation(tx, request.Home)
 		}
-		if errHome := verifyActiveHomeIncarnation(tx, request.Home); errHome != nil {
+		if errHome != nil {
 			return errHome
 		}
-		if request.Takeover {
+		if request.Takeover && !takeoverPostgres {
 			if errCleanup := clearTakeoverLifetime(tx, previous); errCleanup != nil {
 				return errCleanup
 			}
@@ -280,18 +280,7 @@ func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request Subscr
 // belong to the fingerprint, not the lifetime, and survive the takeover.
 func clearTakeoverLifetime(tx *gorm.DB, previous CPANodeMembershipRecord) error {
 	if tx.Dialector.Name() == "postgres" {
-		return tx.Exec(`WITH old_lifetime AS (
-		SELECT ?::text AS certificate_fingerprint, ?::timestamptz AS membership_connected_at
-	), participants AS (
-		DELETE FROM cpa_node_participation WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)
-	), acknowledgements AS (
-		DELETE FROM cpa_node_quiescence WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)
-	), parts AS (
-		DELETE FROM cpa_in_flight_snapshot_parts WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)
-	), attempts AS (
-		DELETE FROM cpa_in_flight_snapshot_attempts WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)
-	)
-	DELETE FROM cpa_in_flight_snapshots WHERE (certificate_fingerprint, membership_connected_at) IN (SELECT * FROM old_lifetime)`,
+		return tx.Exec(takeoverCleanupSQL+" SELECT * FROM cleared",
 			previous.CertificateFingerprint, previous.ConnectedAt).Error
 	}
 	for _, model := range []any{

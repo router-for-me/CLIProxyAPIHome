@@ -18,10 +18,12 @@ type postgresTransactionStartup struct {
 	connectDuration time.Duration
 	backendPID      uint32
 	observed        bool
+	takeover        bool
+	backendMatched  bool
 }
 
-// postgresTransactionTracer observes connections and driver BEGIN statements
-// carrying our startup context, without recording SQL or changing driver behavior.
+// postgresTransactionTracer observes startup and prepared statement resets
+// using completion tags. It never records SQL or arguments.
 type postgresTransactionTracer struct{}
 
 func (postgresTransactionTracer) TraceConnectStart(ctx context.Context, _ pgx.TraceConnectStartData) context.Context {
@@ -50,12 +52,21 @@ func (postgresTransactionTracer) TraceQueryStart(ctx context.Context, conn *pgx.
 	return context.WithValue(ctx, postgresTransactionBeginKey{}, startup.nowFunc())
 }
 
-func (postgresTransactionTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
+func (postgresTransactionTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
 	started, ok := ctx.Value(postgresTransactionBeginKey{}).(time.Time)
 	if !ok {
+		switch data.CommandTag.String() {
+		case "DEALLOCATE", "DEALLOCATE ALL", "DISCARD ALL":
+			if conn != nil && data.Err == nil {
+				resetTakeoverPlans(conn.PgConn(), data.CommandTag.String())
+			}
+		}
 		return
 	}
 	startup := ctx.Value(postgresTransactionStartupKey{}).(*postgresTransactionStartup)
 	startup.beginDuration += startup.nowFunc().Sub(started)
+	if startup.takeover {
+		startup.backendMatched = data.Err == nil && data.CommandTag.String() == "SELECT 1"
+	}
 	startup.observed = true
 }

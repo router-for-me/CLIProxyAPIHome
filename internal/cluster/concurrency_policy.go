@@ -396,7 +396,7 @@ func lockConcurrencyActivationGate(tx *gorm.DB) (*ConcurrencyActivationGateRecor
 	if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(gate).Error; errCreate != nil {
 		return nil, errCreate
 	}
-	if errLock := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(gate, "id = ?", 1).Error; errLock != nil {
+	if errLock := lifecycleSingletonWriter(tx).First(gate, "id = ?", 1).Error; errLock != nil {
 		return nil, errLock
 	}
 	return gate, nil

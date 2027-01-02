@@ -113,10 +113,17 @@ func TestPostgresDiscoverySnapshot(t *testing.T) {
 
 // Count protocol exchanges, including standalone prepares and transaction
 // boundaries, without retaining SQL, configuration values or bind parameters.
-type recoveryWireCounter struct{ ready int }
+type recoveryWireCounter struct{ ready, parses, binds int }
 
 func (w *recoveryWireCounter) Write(p []byte) (int, error) {
-	w.ready += bytes.Count(p, []byte("B\tReadyForQuery\t"))
+	switch {
+	case bytes.HasPrefix(p, []byte("B\tReadyForQuery\t")):
+		w.ready++
+	case bytes.HasPrefix(p, []byte("F\tParse\t")):
+		w.parses++
+	case bytes.HasPrefix(p, []byte("F\tBind\t")):
+		w.binds++
+	}
 	return len(p), nil
 }
 
@@ -127,8 +134,22 @@ func TestPostgresRecoveryExchanges(t *testing.T) {
 	if errDB != nil {
 		t.Fatal(errDB)
 	}
+	// Drop the fixture's prepared statements. Let the pool do its initial
+	// health check before tracing the first use of each recovery query.
+	pool.SetMaxIdleConns(0)
 	pool.SetMaxIdleConns(1)
 	pool.SetMaxOpenConns(1)
+	if errPing := pool.PingContext(ctx); errPing != nil {
+		t.Fatal(errPing)
+	}
+	var takeover *gateTransactionTrace
+	if errRegister := db.Callback().Query().Before("gorm:query").Register("test:takeover-trace", func(tx *gorm.DB) {
+		if trace, ok := tx.Logger.(*gateTransactionTrace); ok && trace.operation == "membership_takeover" {
+			takeover = trace
+		}
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
 	var wire recoveryWireCounter
 	if errTrace := db.Connection(func(tx *gorm.DB) error {
 		return tx.Statement.ConnPool.(*sql.Conn).Raw(func(v any) error {
@@ -152,10 +173,17 @@ func TestPostgresRecoveryExchanges(t *testing.T) {
 		if _, _, errNodes := f.handlers[0].ClusterNodes(ctx, nil); errNodes != nil || wire.ready != 1 {
 			t.Fatalf("discovery pass %d: exchanges=%d, error=%v", i, wire.ready, errNodes)
 		}
-		wire.ready = 0
+		wire = recoveryWireCounter{}
+		takeover = nil
 		taken, errTakeover := f.repo.SubscribeMembership(ctx, request)
-		if errTakeover != nil || i > 0 && wire.ready != 8 {
-			t.Fatalf("takeover pass %d: exchanges=%d, error=%v", i, wire.ready, errTakeover)
+		// BEGIN with limits, activation gate, dependent locks, cleanup with
+		// UPDATE, COMMIT. A cold connection must not need a prepare round trip.
+		if errTakeover != nil || wire.ready != 5 || wire.binds != 3 {
+			t.Fatalf("takeover pass %d: wire=%+v, error=%v", i, wire, errTakeover)
+		}
+		if takeover == nil || takeover.takeoverRounds != wire.ready-2 || takeover.lockedAt.IsZero() ||
+			takeover.membershipLock.acquiredAt.IsZero() || takeover.homeLock.acquiredAt.IsZero() {
+			t.Fatalf("takeover pass %d: missing lock timings or incorrect business round trips", i)
 		}
 		identity := InFlightIngestIdentity{
 			CertificateFingerprint: taken.CertificateFingerprint, NodeID: taken.NodeID, MembershipConnectedAt: taken.ConnectedAt,

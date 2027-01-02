@@ -36,13 +36,18 @@ type transactionStats struct {
 const stageUnavailable time.Duration = -1
 
 const batchHeartbeatTimingSources = " lock_wait_source=postgres lock_held_source=postgres_until_statement_end"
-const heartbeatTimingSources = " lock_wait_source=postgres lock_held_source=postgres_plus_completion"
+const postgresLockTimingSources = " lock_wait_source=postgres lock_held_source=postgres_plus_completion"
 
 // The same stage list drives individual logs and both summary windows.
 var transactionStages = [...]string{
 	"connection_acquire", "begin", "gate_acquire", "gate_held",
 	"rebalance_acquire", "rebalance_held", "membership_lock_wait", "membership_lock_held",
-	"home_lock_wait", "home_lock_held", "heartbeat_sql", "heartbeat_db", "batch", "commit", "rollback",
+	"home_lock_wait", "home_lock_held", "heartbeat_sql", "heartbeat_db", "batch",
+	"takeover_lock_sql", "takeover_config_db", "takeover_write_sql", "takeover_cleanup_db", "commit", "rollback",
+}
+
+func optionalTransactionStage(stage string) bool {
+	return stage == "batch" || strings.HasPrefix(stage, "heartbeat_") || strings.HasPrefix(stage, "takeover_")
 }
 
 type transactionSample struct {
@@ -52,6 +57,7 @@ type transactionSample struct {
 	sqlCount, planCount int
 	source              string
 	implicitBatch       bool
+	takeoverRounds      int
 	stages              [len(transactionStages)]time.Duration
 }
 
@@ -62,6 +68,7 @@ type transactionSummary struct {
 	samples                 []time.Duration
 	sqlCount, planCount     int64
 	batches, batchSQL       int64
+	takeoverRounds          int64
 	sources                 map[string]int64
 	stages                  [len(transactionStages)]struct {
 		count, unavailable int64
@@ -120,6 +127,7 @@ func (v *transactionSummary) add(sample transactionSample) {
 		v.batchSQL += int64(sample.sqlCount)
 	}
 	v.sqlCount += int64(sample.sqlCount)
+	v.takeoverRounds += int64(sample.takeoverRounds)
 	v.planCount += int64(sample.planCount)
 	if sample.source != "" {
 		if v.sources == nil {
@@ -170,6 +178,9 @@ func (v *transactionSummary) fields() string {
 		}
 		fmt.Fprintf(&fields, " implicit_batch_count=%d batch_sql_count=%d", v.batches, v.batchSQL)
 	}
+	if v.takeoverRounds > 0 {
+		fmt.Fprintf(&fields, " business_round_trips=%d", v.takeoverRounds)
+	}
 	for i, stage := range v.stages {
 		name := transactionStages[i]
 		if stage.unavailable > 0 {
@@ -181,8 +192,8 @@ func (v *transactionSummary) fields() string {
 		if stage.count == 0 {
 			continue
 		}
-		if name == "heartbeat_sql" {
-			fields.WriteString(heartbeatTimingSources)
+		if name == "heartbeat_sql" || name == "takeover_lock_sql" {
+			fields.WriteString(postgresLockTimingSources)
 		}
 		// Do not dilute the mean with transactions that skipped this stage.
 		if stage.count != v.count {

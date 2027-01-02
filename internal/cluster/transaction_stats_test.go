@@ -82,7 +82,7 @@ func TestTransactionStatsOptionalDetails(t *testing.T) {
 		t.Fatalf("expected a single detail for every transaction: %s", output.String())
 	}
 	for _, stage := range transactionStages {
-		if stage == "batch" || strings.HasPrefix(stage, "heartbeat_") {
+		if optionalTransactionStage(stage) {
 			continue
 		}
 		if strings.Count(output.String(), " "+stage+"_ms=") != 3 {
@@ -118,6 +118,47 @@ func TestTransactionStatsCombinedHeartbeat(t *testing.T) {
 	trace.logResult(context.DeadlineExceeded)
 	stats.flush()
 	for _, field := range []string{"lock_wait_source=postgres", "lock_held_source=postgres_plus_completion", "membership_lock_wait_ms=2.000", "home_lock_wait_ms=3.000", "heartbeat_sql_ms=100.000 heartbeat_db_ms=6.000", "heartbeat_db_ms=unavailable", "membership_lock_wait_ms=unavailable", "membership_lock_held_ms=unavailable", "home_lock_wait_ms=unavailable", "home_lock_held_ms=unavailable", "membership_lock_wait_unavailable=1 membership_lock_wait_count=1 membership_lock_wait_avg_ms=2.000", "heartbeat_sql_avg_ms=100.000", "heartbeat_db_unavailable=1"} {
+		if !strings.Contains(output.String(), field) {
+			t.Fatalf("missing %q: %s", field, output.String())
+		}
+	}
+}
+
+func TestTransactionStatsTakeover(t *testing.T) {
+	var output bytes.Buffer
+	logger := log.StandardLogger()
+	oldOutput, oldLevel := logger.Out, logger.GetLevel()
+	logger.SetOutput(&output)
+	logger.SetLevel(log.DebugLevel)
+	t.Cleanup(func() { logger.SetOutput(oldOutput); logger.SetLevel(oldLevel) })
+	client := time.Now()
+	server := client.Add(-24 * time.Hour)
+	trace := gateTransactionTrace{
+		Interface: databaseGORMConfig(time.Second).Logger, operation: "membership_takeover",
+		startedAt: client.Add(-100 * time.Millisecond), sqlCount: 3, takeoverRounds: 3,
+		takeoverWriteSQL: 32 * time.Millisecond, takeoverCleanupDB: 2 * time.Millisecond,
+	}
+	stats, _ := transactionDiagnostics(trace.Interface)
+	stats.applyDetails(&transactionDetailsState{eventID: 1, deadline: client.Add(time.Minute)})
+	trace.observeTakeoverLocks(client.Add(-40*time.Millisecond), client, postgresTakeoverLocks{
+		StartedAt: server, ConfigAt: server.Add(time.Millisecond), MemberAt: server.Add(3 * time.Millisecond), HomeAt: server.Add(6 * time.Millisecond),
+		Allowed: true, Found: true, Valid: true, HomeState: sql.NullString{Valid: true, String: HomeIncarnationActive},
+	}, true)
+	completed := client.Add(67 * time.Millisecond)
+	if trace.membershipLock.held(completed) != 70*time.Millisecond || trace.homeLock.held(completed) != 67*time.Millisecond {
+		t.Fatal("combined locks lost the Home wait or transaction completion time")
+	}
+	trace.logResult(nil)
+	trace.observeTakeoverLocks(client, client.Add(time.Millisecond), postgresTakeoverLocks{}, false)
+	trace.takeoverRounds, trace.sqlCount, trace.takeoverWriteSQL, trace.takeoverCleanupDB = 2, 2, 0, 0
+	trace.logResult(context.DeadlineExceeded)
+	stats.flush()
+	for _, field := range []string{
+		"business_round_trips=3", "business_round_trips=5", "takeover_lock_sql_ms=40.000",
+		"takeover_config_db_ms=1.000", "membership_lock_wait_ms=2.000", "home_lock_wait_ms=3.000",
+		"takeover_write_sql_ms=32.000", "takeover_cleanup_db_ms=2.000", "takeover_config_db_unavailable=1",
+		"membership_lock_held_ms=unavailable", "home_lock_wait_ms=unavailable", "takeover_write_sql_count=1",
+	} {
 		if !strings.Contains(output.String(), field) {
 			t.Fatalf("missing %q: %s", field, output.String())
 		}

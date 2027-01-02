@@ -397,7 +397,11 @@ func waitForPostgresContendersBlockedByHolder(t *testing.T, ctx context.Context,
 	for _, results := range contenderResults {
 		pids = append(pids, waitForPostgresBackendPID(t, ctx, results, "contender"))
 	}
+	waitForPostgresBlockingPIDs(t, ctx, repo, holderPID, pids...)
+}
 
+func waitForPostgresBlockingPIDs(t *testing.T, ctx context.Context, repo *Repository, holderPID int, pids ...int) {
+	t.Helper()
 	sqlDB, errDB := repo.db.DB()
 	if errDB != nil {
 		t.Fatalf("get PostgreSQL database: %v", errDB)

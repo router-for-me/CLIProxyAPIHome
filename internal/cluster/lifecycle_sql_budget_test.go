@@ -47,6 +47,17 @@ func TestPostgresTakeoverCleansOnlyOldLifetime(t *testing.T) {
 	if errCreate := repo.db.Create(&other).Error; errCreate != nil {
 		t.Fatal(errCreate)
 	}
+	peer := other
+	peer.CertificateFingerprint, peer.MembershipConnectedAt = "fp-b", lifetime.ConnectedAt
+	if errCreate := repo.db.Create(&peer).Error; errCreate != nil {
+		t.Fatal(errCreate)
+	}
+	active := CredentialConcurrencyCounterRecord{
+		CredentialID: "cred-a", Model: "gpt", CertificateFingerprint: lifetime.Fingerprint, ActiveCount: 3,
+	}
+	if errCreate := repo.db.Create(&active).Error; errCreate != nil {
+		t.Fatal(errCreate)
+	}
 	rows := []any{&CPANodeParticipationRecord{}, &CPANodeQuiescenceRecord{}, &CPAInFlightSnapshotPartRecord{}, &CPAInFlightSnapshotAttemptRecord{}, &CPAInFlightSnapshotRecord{}}
 	check := func(want int64) {
 		t.Helper()
@@ -73,13 +84,30 @@ func TestPostgresTakeoverCleansOnlyOldLifetime(t *testing.T) {
 	if errDrop := repo.db.Exec("ALTER TABLE cpa_node_membership DROP CONSTRAINT reject_takeover").Error; errDrop != nil {
 		t.Fatal(errDrop)
 	}
+	// These statements succeed on the server. Both a suppressed UPDATE and a
+	// non-advancing RETURNING row must still cause Go to roll back all deletes.
+	for _, result := range []string{"NULL", "OLD"} {
+		if errDDL := repo.db.Exec(`CREATE OR REPLACE FUNCTION suppress_takeover() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN RETURN ` + result + `; END $$;
+			CREATE TRIGGER suppress_takeover BEFORE UPDATE ON cpa_node_membership
+			FOR EACH ROW EXECUTE FUNCTION suppress_takeover()`).Error; errDDL != nil {
+			t.Fatal(errDDL)
+		}
+		if _, errTakeover := repo.SubscribeMembership(ctx, request); errTakeover == nil {
+			t.Fatalf("takeover accepted trigger result %s", result)
+		}
+		check(1)
+		if errDrop := repo.db.Exec("DROP TRIGGER suppress_takeover ON cpa_node_membership").Error; errDrop != nil {
+			t.Fatal(errDrop)
+		}
+	}
 	counter := &lifecycleSQLCounter{Interface: repo.db.Logger}
 	repo.db = repo.db.Session(&gorm.Session{Logger: counter})
 	if _, errTakeover := repo.SubscribeMembership(ctx, request); errTakeover != nil {
 		t.Fatal(errTakeover)
 	}
-	if count := counter.statements.Load(); count > 6 {
-		t.Fatalf("takeover SQL statements = %d, want at most 6", count)
+	if count := counter.statements.Load(); count != 3 {
+		t.Fatalf("takeover SQL statements = %d, want 3", count)
 	}
 	check(0)
 	var current CPANodeMembershipRecord
@@ -89,9 +117,12 @@ func TestPostgresTakeoverCleansOnlyOldLifetime(t *testing.T) {
 	if current.State != MembershipStateActive || current.CancelRevision != 0 || current.CancelStartedAt != nil || current.ExpectedQuiescenceCount != 0 {
 		t.Fatal("takeover retained cancellation state")
 	}
-	if errFirst := repo.db.First(&other).Error; errFirst != nil {
-		t.Fatalf("unrelated lifetime removed: %v", errFirst)
+	for _, untouched := range []CPANodeParticipationRecord{other, peer} {
+		if errFirst := repo.db.First(&untouched).Error; errFirst != nil {
+			t.Fatalf("unrelated lifetime removed: %v", errFirst)
+		}
 	}
+	assertPostgresConcurrencyCountersUnchanged(t, repo, []CredentialConcurrencyCounterRecord{active})
 }
 
 func TestLifecycleHotPathSQLBudgets(t *testing.T) {

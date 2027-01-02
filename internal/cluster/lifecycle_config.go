@@ -70,6 +70,28 @@ func (r *Repository) EnsureLifecycleConfig(ctx context.Context, nodeHeartbeatTim
 	return record, nil
 }
 
+// New FOR SHARE readers can pass a queued FOR UPDATE on a PostgreSQL row.
+// Queue readers and writers before the row lock, which remains authoritative
+// for old Homes and clients without advisory lock privileges. The two-part
+// key is "CPAH" and the relation OID. Correlating with tableoid also skips
+// absent rows, so a concurrent creator can finish before the insert retry.
+const (
+	lifecycleQueueArgs   = "(1129333064, tableoid::int)"
+	lifecycleReaderLock  = " AND EXISTS (SELECT FROM pg_catalog.pg_advisory_xact_lock_shared" + lifecycleQueueArgs + ") FOR SHARE"
+	lifecycleWriterQueue = "EXISTS (SELECT FROM pg_catalog.pg_advisory_xact_lock" + lifecycleQueueArgs + ")"
+)
+
+func lifecycleQueueEnabled(tx *gorm.DB) bool {
+	return homePoolSettings(tx).canQueue
+}
+
+func lifecycleSingletonWriter(tx *gorm.DB) *gorm.DB {
+	if lifecycleQueueEnabled(tx) {
+		tx = tx.Where(lifecycleWriterQueue)
+	}
+	return tx.Clauses(clause.Locking{Strength: "UPDATE"})
+}
+
 func ensureLifecycleConfigTx(tx *gorm.DB, nodeHeartbeatTimeout time.Duration) (LifecycleConfigRecord, error) {
 	if tx == nil {
 		return LifecycleConfigRecord{}, fmt.Errorf("database connection is nil")
@@ -94,7 +116,7 @@ func ensureLifecycleConfigTx(tx *gorm.DB, nodeHeartbeatTimeout time.Duration) (L
 	}
 
 	record := LifecycleConfigRecord{}
-	if errLock := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&record, "id = ?", 1).Error; errLock != nil {
+	if errLock := lifecycleSingletonWriter(tx).First(&record, "id = ?", 1).Error; errLock != nil {
 		return LifecycleConfigRecord{}, errLock
 	}
 	if record.NodeHeartbeatTimeout != nodeHeartbeatTimeout {
@@ -272,12 +294,9 @@ func (r *Repository) WithConcurrencyActivationGate(ctx context.Context, fn func(
 		return errDB
 	}
 	return db.WithContext(contextOrBackground(ctx)).Transaction(func(tx *gorm.DB) error {
-		gate := &ConcurrencyActivationGateRecord{ID: 1}
-		if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(gate).Error; errCreate != nil {
-			return errCreate
-		}
-		if errLock := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(gate, "id = ?", 1).Error; errLock != nil {
-			return errLock
+		gate, errGate := lockConcurrencyActivationGate(tx)
+		if errGate != nil {
+			return errGate
 		}
 		return fn(tx, gate)
 	})

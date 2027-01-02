@@ -66,6 +66,9 @@ func Open(ctx context.Context, cfg PGSQLConfig) (*gorm.DB, error) {
 		}))
 	}
 	connector := &lifecyclePostgresConnector{Connector: stdlib.GetConnector(*pgConfig, options...)}
+	if pgConfig.DefaultQueryExecMode == pgx.QueryExecModeCacheStatement && pgConfig.StatementCacheCapacity > 0 {
+		connector.probeTakeover = new(bool)
+	}
 	sqlDB := sql.OpenDB(connector)
 	sqlDB.SetMaxOpenConns(cfg.MaxOpenConns)
 	if cfg.MaxIdleConns != nil {
@@ -78,7 +81,8 @@ func Open(ctx context.Context, cfg PGSQLConfig) (*gorm.DB, error) {
 		}
 		return nil, errOpen
 	}
-	if errPing := sqlDB.PingContext(ctx); errPing != nil {
+	canQueue, errPing := connector.ping(ctx, sqlDB)
+	if errPing != nil {
 		if errClose := sqlDB.Close(); errClose != nil {
 			return nil, fmt.Errorf("ping postgres: %w; close sql db: %v", errPing, errClose)
 		}
@@ -105,7 +109,8 @@ func Open(ctx context.Context, cfg PGSQLConfig) (*gorm.DB, error) {
 		}
 		return nil, errDelivery
 	}
-	return db.Set(homeWritePoolKey, sqlDB).Set(usageDeliveryStoreKey, &postgresUsageDeliveryStore{
+	homePool := postgresHomePool{pool: sqlDB, canQueue: canQueue}
+	return db.Set(homeWritePoolKey, homePool).Set(usageDeliveryStoreKey, &postgresUsageDeliveryStore{
 		db: deliveryDB, admission: make(chan struct{}, deliveryLimit),
 	}).Session(&gorm.Session{}), nil
 }

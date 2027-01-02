@@ -15,6 +15,19 @@ import (
 
 const homeWritePoolKey = "cluster:home_write_pool"
 
+// Keep the capability with the pool. GORM copies each statement setting
+// when cloning a session, including for unrelated queries.
+type postgresHomePool struct {
+	pool     *sql.DB
+	canQueue bool
+}
+
+func homePoolSettings(db *gorm.DB) postgresHomePool {
+	value, _ := db.Get(homeWritePoolKey)
+	settings, _ := value.(postgresHomePool)
+	return settings
+}
+
 // Never borrow another connection for a pinned session, outer transaction or
 // custom pool. Only Open's lifecycle connector supports the raw batch below.
 func postgresHomeWritePool(db *gorm.DB) *sql.DB {
@@ -22,7 +35,7 @@ func postgresHomeWritePool(db *gorm.DB) *sql.DB {
 	if !ok || db.DryRun || db.Error != nil || db.Dialector.Name() != "postgres" {
 		return nil
 	}
-	if configured, _ := db.Get(homeWritePoolKey); configured != pool {
+	if homePoolSettings(db).pool != pool {
 		return nil
 	}
 	return pool

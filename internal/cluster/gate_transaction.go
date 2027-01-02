@@ -15,7 +15,7 @@ import (
 
 // gateTransactionTrace observes one transaction without changing SQL logging or
 // recording parameters. Separate locking queries include their round trips;
-// the combined PostgreSQL heartbeat measures both lock phases on the server.
+// combined PostgreSQL statements measure individual lock phases on the server.
 // Held intervals include commit or rollback completion.
 type gateTransactionTrace struct {
 	gormlogger.Interface
@@ -40,6 +40,11 @@ type gateTransactionTrace struct {
 	homeLock          transactionLockTiming
 	heartbeatSQL      time.Duration
 	heartbeatDB       time.Duration
+	takeoverRounds    int
+	takeoverLockSQL   time.Duration
+	takeoverConfigDB  time.Duration
+	takeoverWriteSQL  time.Duration
+	takeoverCleanupDB time.Duration
 	batchDuration     time.Duration
 	commitDuration    time.Duration
 	rollbackDuration  time.Duration
@@ -212,7 +217,7 @@ func (t *gateTransactionTrace) observeTransaction(ctx context.Context, db *gorm.
 	// acquisition. Repeated DB.Conn calls cannot preserve that guarantee.
 	t.connectionSource = "unavailable"
 	t.pool = pool
-	startup := postgresTransactionStartup{nowFunc: t.nowFunc}
+	startup := postgresTransactionStartup{nowFunc: t.nowFunc, takeover: t.operation == "membership_takeover"}
 	transactionCtx := db.Statement.Context
 	db = db.WithContext(context.WithValue(transactionCtx, postgresTransactionStartupKey{}, &startup))
 	started := t.nowFunc()
@@ -279,12 +284,15 @@ func (t *gateTransactionTrace) logResult(err error) {
 	sample := transactionSample{
 		elapsed: total, failed: err != nil, timedOut: timedOut,
 		sqlCount: t.sqlCount, planCount: t.planCount, source: t.connectionSource, implicitBatch: t.batchDuration != 0,
+		takeoverRounds: t.takeoverRounds,
 		stages: [len(transactionStages)]time.Duration{
 			t.connectionAcquire, t.beginDuration, t.gateWait, lockHeldDuration(t.lockedAt, finishedAt),
 			t.rebalanceWait, lockHeldDuration(t.rebalanceLockedAt, finishedAt),
 			t.membershipLock.wait, t.membershipLock.held(finishedAt),
 			t.homeLock.wait, t.homeLock.held(finishedAt),
-			t.heartbeatSQL, t.heartbeatDB, t.batchDuration, t.commitDuration, t.rollbackDuration,
+			t.heartbeatSQL, t.heartbeatDB, t.batchDuration,
+			t.takeoverLockSQL, t.takeoverConfigDB, t.takeoverWriteSQL, t.takeoverCleanupDB,
+			t.commitDuration, t.rollbackDuration,
 		},
 	}
 	if t.operation == "quiescence_ack" {
@@ -324,15 +332,18 @@ func (t *gateTransactionTrace) logResult(err error) {
 		if t.operation == "home_heartbeat" || t.operation == "quiescence_ack" || t.operation == "membership_participation" {
 			fields.WriteString(batchHeartbeatTimingSources)
 		}
-	} else if t.heartbeatSQL > 0 {
-		fields.WriteString(heartbeatTimingSources)
+	} else if t.heartbeatSQL > 0 || t.takeoverLockSQL > 0 {
+		fields.WriteString(postgresLockTimingSources)
+	}
+	if t.takeoverRounds > 0 {
+		fmt.Fprintf(&fields, " business_round_trips=%d", t.takeoverRounds)
 	}
 	for i, duration := range sample.stages {
 		if duration < 0 {
 			fmt.Fprintf(&fields, " %s_ms=unavailable", transactionStages[i])
 			continue
 		}
-		if duration == 0 && (transactionStages[i] == "batch" || strings.HasPrefix(transactionStages[i], "heartbeat_")) {
+		if duration == 0 && optionalTransactionStage(transactionStages[i]) {
 			continue
 		}
 		fmt.Fprintf(&fields, " %s_ms=%.3f", transactionStages[i], milliseconds(duration))
