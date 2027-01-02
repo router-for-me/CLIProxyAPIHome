@@ -486,6 +486,7 @@ func run() int {
 			HeartbeatTimeout: nodeCfg.HeartbeatTimeout,
 			ForwardTLSConfig: clusterTLSConfig,
 			QuotaRecollect:   quotaCollector,
+			Ready:            func() bool { return coordinator.Ready(runCtx) },
 		}))
 	}
 	mgmtBuild, errMgmt := managementhttp.Build(cfgPath, mgmtOpts...)

@@ -350,6 +350,17 @@ GET /user.html
 GET /assets/*
 ```
 
+### Health check
+
+Use `GET /readyz` or `HEAD /readyz` to check whether the current Home instance is ready to accept requests. The endpoint is at the site root, without the `/v8/management` prefix. It requires no management key or client certificate and remains available when the Management API is disabled.
+
+| HTTP status | GET response | Meaning |
+| --- | --- | --- |
+| `200` | `{"status":"ready"}` | Home has initialized and its latest heartbeat succeeded and is still valid. |
+| `503` | `{"status":"not_ready"}` | Home is starting up or shutting down, or its heartbeat failed or expired. |
+
+`HEAD` returns the same status without a response body. The check reads local state only. It does not query the database. By default, Home writes a heartbeat every 5 seconds and each successful heartbeat remains valid for 20 seconds.
+
 [Back to endpoint index](#endpoint-index)
 
 ## Nodes and certificates

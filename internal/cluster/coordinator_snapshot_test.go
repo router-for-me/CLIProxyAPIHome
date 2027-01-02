@@ -390,6 +390,9 @@ func TestCoordinatorStartWaitsForSnapshotOnEveryExit(t *testing.T) {
 			}
 			finish()
 			waitSnapshotSignal(t, exited)
+			if coordinator.Ready(t.Context()) {
+				t.Fatal("Home remained ready after its heartbeat loop exited")
+			}
 			errStart := <-done
 			if reason == "canceled" && errStart != nil {
 				t.Fatal(errStart)
