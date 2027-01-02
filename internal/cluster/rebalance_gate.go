@@ -118,6 +118,12 @@ func lockRebalanceGate(tx *gorm.DB) (ClusterMasterGateRecord, time.Time, error) 
 	if errLock != nil {
 		return ClusterMasterGateRecord{}, time.Time{}, errLock
 	}
+	return lockRebalanceLegacyGuard(tx)
+}
+
+// A pre-split Home still writes client cooldowns under FOR UPDATE on the
+// master row. Keep that compatibility guard even for per-client registration.
+func lockRebalanceLegacyGuard(tx *gorm.DB) (ClusterMasterGateRecord, time.Time, error) {
 	var gate ClusterMasterGateRecord
 	errGuard := tx.Clauses(clause.Locking{Strength: "KEY SHARE"}).First(&gate, "id = ?", 1).Error
 	if errors.Is(errGuard, gorm.ErrRecordNotFound) {
