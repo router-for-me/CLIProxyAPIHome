@@ -127,6 +127,42 @@ func TestReplaceConfigSnapshotRejectsOrphanedConcurrencyCredential(t *testing.T)
 	assertProviderCredentialSecrets(t, repo, ctx, map[string]string{id: "gemini-old"})
 }
 
+func TestReplaceConfigSnapshotRemovesCredentialAfterConcurrencyLimitIsCleared(t *testing.T) {
+	ctx := context.Background()
+	repo := newCredentialFoundationTestRepository(t)
+	id := "24242424-2424-4242-8242-242424242424"
+	withKey := map[string]any{"gemini-api-key": []any{map[string]any{"id": id, "api-key": "gemini-old"}}}
+	if errReplace := repo.ReplaceConfigSnapshot(ctx, withKey); errReplace != nil {
+		t.Fatal(errReplace)
+	}
+	setExchangePolicy(t, repo, id, 2, map[string]int64{"gpt": 1})
+	clearLimits := ConcurrencyPolicyPatch{
+		MaxInFlight:        OptionalLimit{Set: true, Null: true},
+		MaxInFlightByModel: OptionalModelLimitMap{Set: true, Value: map[string]*int64{}},
+	}
+	cleared, errPatch := repo.PatchCredentialConcurrencyPolicy(ctx, id, clearLimits, nil)
+	if errPatch != nil {
+		t.Fatal(errPatch)
+	}
+
+	if errReplace := repo.ReplaceConfigSnapshot(ctx, map[string]any{"gemini-api-key": []any{}}); errReplace != nil {
+		t.Fatalf("ReplaceConfigSnapshot() error = %v, want the credential to be removed", errReplace)
+	}
+	assertProviderCredentialSecrets(t, repo, ctx, map[string]string{})
+
+	// The kept policy row continues its version history if the same credential comes back.
+	if errReplace := repo.ReplaceConfigSnapshot(ctx, withKey); errReplace != nil {
+		t.Fatal(errReplace)
+	}
+	restored, errGet := repo.GetCredentialConcurrencyPolicy(ctx, id)
+	if errGet != nil {
+		t.Fatal(errGet)
+	}
+	if restored.Version != cleared.Version || restored.MaxInFlight != nil || len(restored.MaxInFlightByModel) != 0 {
+		t.Fatalf("restored policy = %#v, want the cleared policy %#v", restored, cleared)
+	}
+}
+
 func TestReplaceConfigSnapshotImportsConcurrencyPoliciesWithoutSnapshotRecord(t *testing.T) {
 	for _, testCase := range []struct {
 		name     string
