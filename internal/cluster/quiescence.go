@@ -261,6 +261,9 @@ func (r *Repository) AcknowledgeQuiescence(ctx context.Context, fingerprint stri
 		row := CPANodeQuiescenceRecord{}
 		errRow := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&row, "certificate_fingerprint = ? AND membership_connected_at = ? AND cancel_revision = ? AND home_ip = ? AND home_port = ? AND home_started_at = ?", fingerprint, membership.ConnectedAt, revision, strings.TrimSpace(home.IP), home.Port, home.StartedAt).Error
 		if errors.Is(errRow, gorm.ErrRecordNotFound) {
+			if trace, ok := tx.Logger.(*gateTransactionTrace); ok {
+				trace.ackMismatch = ackNoRow
+			}
 			return ErrQuiescenceRevisionMismatch
 		}
 		if errRow != nil {

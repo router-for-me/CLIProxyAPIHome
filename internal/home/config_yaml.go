@@ -184,6 +184,7 @@ func sanitizeConfigYAMLForDownstream(payload []byte, continuity ...bool) ([]byte
 	}
 	normalized["home-decisions"] = true
 	normalized["home-heartbeat-protocol"] = 1
+	normalized["home-membership-leave-protocol"] = 1
 	// Advertise the optional read-only scheduler RPC separately from user config.
 	normalized["home-scheduler-protocol"] = 0
 	if len(continuity) > 0 && continuity[0] {

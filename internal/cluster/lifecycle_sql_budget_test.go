@@ -58,18 +58,37 @@ func TestPostgresTakeoverCleansOnlyOldLifetime(t *testing.T) {
 		}
 	}
 	check(1)
-	counter := &lifecycleSQLCounter{Interface: repo.db.Logger}
-	repo.db = repo.db.Session(&gorm.Session{Logger: counter})
-	if _, errTakeover := repo.SubscribeMembership(ctx, SubscribeMembershipRequest{
+	request := SubscribeMembershipRequest{
 		Fingerprint: lifetime.Fingerprint, NodeID: "node-a", Home: lifetime.Home,
 		ProtocolVersion: 1, LifecycleConfigRevision: cfg.LifecycleConfigRevision, Takeover: true,
-	}); errTakeover != nil {
+	}
+	// A failed final write must restore every row removed by takeover cleanup.
+	if errAdd := repo.db.Exec("ALTER TABLE cpa_node_membership ADD CONSTRAINT reject_takeover CHECK (node_id <> 'node-a') NOT VALID").Error; errAdd != nil {
+		t.Fatal(errAdd)
+	}
+	if _, errTakeover := repo.SubscribeMembership(ctx, request); errTakeover == nil {
+		t.Fatal("takeover succeeded despite a rejected membership write")
+	}
+	check(1)
+	if errDrop := repo.db.Exec("ALTER TABLE cpa_node_membership DROP CONSTRAINT reject_takeover").Error; errDrop != nil {
+		t.Fatal(errDrop)
+	}
+	counter := &lifecycleSQLCounter{Interface: repo.db.Logger}
+	repo.db = repo.db.Session(&gorm.Session{Logger: counter})
+	if _, errTakeover := repo.SubscribeMembership(ctx, request); errTakeover != nil {
 		t.Fatal(errTakeover)
 	}
-	if count := counter.statements.Load(); count > 8 {
-		t.Fatalf("takeover SQL statements = %d, want at most 8", count)
+	if count := counter.statements.Load(); count > 6 {
+		t.Fatalf("takeover SQL statements = %d, want at most 6", count)
 	}
 	check(0)
+	var current CPANodeMembershipRecord
+	if errRead := repo.db.First(&current, "certificate_fingerprint = ?", lifetime.Fingerprint).Error; errRead != nil {
+		t.Fatal(errRead)
+	}
+	if current.State != MembershipStateActive || current.CancelRevision != 0 || current.CancelStartedAt != nil || current.ExpectedQuiescenceCount != 0 {
+		t.Fatal("takeover retained cancellation state")
+	}
 	if errFirst := repo.db.First(&other).Error; errFirst != nil {
 		t.Fatalf("unrelated lifetime removed: %v", errFirst)
 	}
@@ -88,8 +107,8 @@ func TestLifecycleHotPathSQLBudgets(t *testing.T) {
 		if errIngest != nil || !result.Published {
 			t.Fatalf("revision %d result = %#v, error = %v", revision, result, errIngest)
 		}
-		if count := counter.statements.Load(); count > 8 {
-			t.Fatalf("revision %d SQL statements = %d, want at most 8", revision, count)
+		if count := counter.statements.Load(); count > 4 {
+			t.Fatalf("revision %d SQL statements = %d, want at most 4", revision, count)
 		} else {
 			t.Logf("single-part revision %d: %d business SQL statements", revision, count)
 		}

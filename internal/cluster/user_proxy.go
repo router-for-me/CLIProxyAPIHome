@@ -354,7 +354,8 @@ func (r *Repository) CheckPrivateProxy(ctx context.Context, auth *coreauth.Auth)
 		query = query.Where("a.user_id IS NULL")
 	}
 	var p ProxyPoolRecord
-	if errGet := query.Take(&p).Error; errGet != nil || !p.Available() || p.ProxyURL != auth.ProxyURL || auth.Disabled {
+	if errGet := query.Take(&p).Error; errGet != nil || !p.Available() || auth.Disabled ||
+		proxyutil.NormalizeURL(p.ProxyURL) != proxyutil.NormalizeURL(auth.ProxyURL) {
 		return ErrProxyUnavailable
 	}
 	return nil

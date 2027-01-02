@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -46,6 +47,9 @@ func TestPublicOAuthReauthorization(t *testing.T) {
 	testCredentialStores(t, func(t *testing.T, r *Repository) {
 		ctx := t.Context()
 		p := privateTestProxy(t, r, 1, 1, 0)
+		if errSeed := r.db.Model(&ProxyPoolRecord{}).Where("id = ?", p.ID).Update("proxy_url", p.ProxyURL+"/").Error; errSeed != nil {
+			t.Fatal(errSeed)
+		}
 		original := privateTestAuth("public", "account")
 		original.Label, original.Prefix = "custom", "group"
 		original.Metadata["filename"] = "uploaded.json"
@@ -69,6 +73,10 @@ func TestPublicOAuthReauthorization(t *testing.T) {
 		s := startPublicRenewal(t, r, original.ID, "renew")
 		if s.AuthID != original.ID || s.ProxyID != p.ID || s.UserID != nil || strings.Contains(string(s.Data), "test-refresh") || strings.Contains(string(s.Data), p.ProxyURL) {
 			t.Fatal("incorrect login binding")
+		}
+		note := "edited while signing in"
+		if _, errPatch := r.PatchProxyPoolItem(ctx, p.ID, ProxyPoolPatch{Note: &note}); errPatch != nil {
+			t.Fatal(errPatch)
 		}
 		nextNode := NewRepository(r.db)
 		if errCallback := nextNode.MergeOAuthSessionData(ctx, s.State, map[string]any{"callback_received_at": "received"}); errCallback != nil {
@@ -214,7 +222,7 @@ func TestOAuthReauthorizationRejectsStaleSessions(t *testing.T) {
 			t.Fatal(errCreate)
 		}
 		p := privateTestProxy(t, r, 1, 3, 0)
-		for _, state := range []string{"cancelled", "expired", "rotated", "nested", "proxy", "unavailable"} {
+		for _, state := range []string{"cancelled", "expired", "rotated", "nested", "proxy", "exit", "unavailable"} {
 			s := startPublicRenewal(t, r, "public", state)
 			switch state {
 			case "cancelled":
@@ -241,6 +249,11 @@ func TestOAuthReauthorizationRejectsStaleSessions(t *testing.T) {
 				if errSet := r.SetCredentialProxy(ctx, s.AuthID, p.ID); errSet != nil {
 					t.Fatal(errSet)
 				}
+			case "exit":
+				replacement := "socks5://192.0.2.2:1080/"
+				if _, errMove := r.PatchProxyPoolItem(ctx, p.ID, ProxyPoolPatch{ProxyURL: &replacement}); errMove != nil {
+					t.Fatal(errMove)
+				}
 			case "unavailable":
 				if errDisable := r.db.Model(p).Update("enabled", false).Error; errDisable != nil {
 					t.Fatal(errDisable)
@@ -250,8 +263,9 @@ func TestOAuthReauthorizationRejectsStaleSessions(t *testing.T) {
 			if errBefore != nil {
 				t.Fatal(errBefore)
 			}
-			if errCommit := NewRepository(r.db).CompletePublicOAuthReauthorization(ctx, state, renewalGrant("account", "late")); errCommit == nil {
-				t.Fatalf("accepted a stale session after %s", state)
+			errCommit := NewRepository(r.db).CompletePublicOAuthReauthorization(ctx, state, renewalGrant("account", "late"))
+			if errCommit == nil || (state == "exit" && !errors.Is(errCommit, ErrAccountConflict)) {
+				t.Fatalf("unexpected callback result after %s: %v", state, errCommit)
 			}
 			_, after, errAfter := r.GetAuth(ctx, s.AuthID)
 			if errAfter != nil || before.Version != after.Version || string(before.AuthJSON) != string(after.AuthJSON) {
@@ -259,6 +273,296 @@ func TestOAuthReauthorizationRejectsStaleSessions(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPublicOAuthReauthorizationPreUpgradeBinding(t *testing.T) {
+	const base = "socks5://192.0.2.1:1080"
+	const socks5h = "socks5h://192.0.2.1:1080"
+	for _, tc := range []struct {
+		name, explicit, effective, replacement string
+		rotate                                 bool
+		wantErr                                error
+	}{
+		{name: "canonical", explicit: base, effective: base},
+		{name: "explicit root", explicit: base + "/", effective: base + "/"},
+		{name: "explicit socks5h root", explicit: socks5h + "/", effective: socks5h + "/"},
+		{name: "inherited root", effective: base + "/"},
+		{name: "inherited socks5h root removed", effective: socks5h + "/", replacement: socks5h},
+		{name: "inherited root removed", effective: base + "/", replacement: base},
+		{name: "inherited root added", effective: base, replacement: base + "/"},
+		{name: "scheme changed", effective: base + "/", replacement: socks5h, wantErr: ErrAccountConflict},
+		{name: "HTTP root removed", effective: "http://192.0.2.1:8080/", replacement: "http://192.0.2.1:8080", wantErr: ErrAccountConflict},
+		{name: "route changed", effective: base + "/", replacement: "socks5://192.0.2.2:1080/", wantErr: ErrAccountConflict},
+		{name: "grant changed", explicit: base + "/", effective: base + "/", rotate: true, wantErr: ErrAccountConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, ctx := newOAuthSessionTestRepository(t)
+			original := privateTestAuth("public", "account")
+			setCredentialProxy(original, tc.explicit)
+			if _, errSave := r.UpsertAuth(ctx, original, "upsert"); errSave != nil {
+				t.Fatal(errSave)
+			}
+			if tc.explicit == "" {
+				if errSet := r.UpsertConfigValue(ctx, "requests", map[string]any{"proxy-url": tc.effective}); errSet != nil {
+					t.Fatal(errSet)
+				}
+			}
+			a, _, errGet := r.GetAuth(ctx, original.ID)
+			if errGet != nil {
+				t.Fatal(errGet)
+			}
+			// Reproduce the pre-normalization wire format independently of Bind.
+			target, errTarget := reauthorizationTarget(a)
+			if errTarget != nil {
+				t.Fatal(errTarget)
+			}
+			raw, errMarshal := json.Marshal([]any{a.ID, a.Provider, a.OwnerUserID, a.CredentialIdentityVersion,
+				target, sdk.AuthGrantFingerprint(a.OAuthCredential()), coreauth.AccessTokenSHA256(a),
+				a.PoolProxyID, tc.explicit, tc.effective, a.LastRefreshedAt.UTC()})
+			if errMarshal != nil {
+				t.Fatal(errMarshal)
+			}
+			// An older peer checks exactly one digest, using the stored URL spelling.
+			startPublicRenewal(t, r, a.ID, "renew")
+			peer := NewRepository(r.db)
+			s, errSession := peer.GetOAuthSession(ctx, "renew")
+			if errSession != nil || s == nil {
+				t.Fatalf("missing session on peer: %v", errSession)
+			}
+			data, errData := OAuthSessionData(s)
+			if errData != nil {
+				t.Fatal(errData)
+			}
+			if data[oauthBindingKey] != hashValue(string(raw)) {
+				t.Fatal("pre-upgrade peer would reject the stored binding")
+			}
+			if tc.replacement != "" {
+				if errSet := r.UpsertConfigValue(ctx, "requests", map[string]any{"proxy-url": tc.replacement}); errSet != nil {
+					t.Fatal(errSet)
+				}
+			}
+			if tc.rotate {
+				a.Metadata["access_token"] = "rotated"
+				if _, errSave := r.UpsertAuth(ctx, a, "update"); errSave != nil {
+					t.Fatal(errSave)
+				}
+			}
+			if errCommit := peer.CompletePublicOAuthReauthorization(ctx, s.State, renewalGrant("account", "new")); !errors.Is(errCommit, tc.wantErr) {
+				t.Fatalf("completion error = %v, want %v", errCommit, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestReviewOAuthTargetDuringProxyNormalization(t *testing.T) {
+	r, ctx := newOAuthSessionTestRepository(t)
+	p := privateTestProxy(t, r, 1, 1, 0)
+	if errSeed := r.db.Model(&ProxyPoolRecord{}).Where("id = ?", p.ID).Update("proxy_url", p.ProxyURL+"/").Error; errSeed != nil {
+		t.Fatal(errSeed)
+	}
+	original := privateTestAuth("public", "account")
+	if _, errSave := r.UpsertAuth(ctx, original, "upsert"); errSave != nil {
+		t.Fatal(errSave)
+	}
+	if errBind := r.SetCredentialProxy(ctx, original.ID, p.ID); errBind != nil {
+		t.Fatal(errBind)
+	}
+	session := startPublicRenewal(t, r, original.ID, "renew")
+
+	// Commit normalization between the credential and proxy reads.
+	const callback = "test:normalize-oauth-proxy"
+	patched := false
+	queries := r.db.Callback().Query()
+	if errRegister := queries.After("gorm:query").Register(callback, func(db *gorm.DB) {
+		if patched || db.Statement.Table != "auth" || db.Error != nil {
+			return
+		}
+		patched = true
+		note := "edited while signing in"
+		if _, errPatch := r.PatchProxyPoolItem(ctx, p.ID, ProxyPoolPatch{Note: &note}); errPatch != nil {
+			t.Fatal(errPatch)
+		}
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	t.Cleanup(func() {
+		if errRemove := queries.Remove(callback); errRemove != nil {
+			t.Error(errRemove)
+		}
+	})
+	target, errTarget := r.PublicOAuthTarget(ctx, original.ID)
+	if errTarget != nil {
+		t.Fatal(errTarget)
+	}
+	if !patched || !target.Matches(session) {
+		t.Fatal("expected the original OAuth binding to match after concurrent proxy normalization")
+	}
+}
+
+func TestPublicOAuthReauthorizationLegacySOCKSRoot(t *testing.T) {
+	note := "edited while signing in"
+	for _, tc := range []struct {
+		name    string
+		scheme  string
+		mutate  func(t *testing.T, r *Repository, p, other *ProxyPoolRecord, authID string)
+		wantErr error
+	}{
+		{
+			name:   "socks5 note edit",
+			scheme: "socks5",
+			mutate: func(t *testing.T, r *Repository, p, _ *ProxyPoolRecord, _ string) {
+				if _, errPatch := r.PatchProxyPoolItem(t.Context(), p.ID, ProxyPoolPatch{Note: &note}); errPatch != nil {
+					t.Fatal(errPatch)
+				}
+			},
+		},
+		{
+			name:   "socks5h note edit",
+			scheme: "socks5h",
+			mutate: func(t *testing.T, r *Repository, p, _ *ProxyPoolRecord, _ string) {
+				if _, errPatch := r.PatchProxyPoolItem(t.Context(), p.ID, ProxyPoolPatch{Note: &note}); errPatch != nil {
+					t.Fatal(errPatch)
+				}
+			},
+		},
+		{
+			name:   "socks5 real address change",
+			scheme: "socks5",
+			mutate: func(t *testing.T, r *Repository, p, _ *ProxyPoolRecord, _ string) {
+				replacement := "socks5://192.0.2.9:1080/"
+				if _, errPatch := r.PatchProxyPoolItem(t.Context(), p.ID, ProxyPoolPatch{ProxyURL: &replacement}); errPatch != nil {
+					t.Fatal(errPatch)
+				}
+			},
+			wantErr: ErrAccountConflict,
+		},
+		{
+			name:   "socks5h real address change",
+			scheme: "socks5h",
+			mutate: func(t *testing.T, r *Repository, p, _ *ProxyPoolRecord, _ string) {
+				replacement := "socks5h://192.0.2.9:1080/"
+				if _, errPatch := r.PatchProxyPoolItem(t.Context(), p.ID, ProxyPoolPatch{ProxyURL: &replacement}); errPatch != nil {
+					t.Fatal(errPatch)
+				}
+			},
+			wantErr: ErrAccountConflict,
+		},
+		{
+			name:   "socks5 to socks5h scheme change",
+			scheme: "socks5",
+			mutate: func(t *testing.T, r *Repository, p, _ *ProxyPoolRecord, _ string) {
+				replacement := "socks5h://192.0.2.1:1080"
+				if _, errPatch := r.PatchProxyPoolItem(t.Context(), p.ID, ProxyPoolPatch{ProxyURL: &replacement}); errPatch != nil {
+					t.Fatal(errPatch)
+				}
+			},
+			wantErr: ErrAccountConflict,
+		},
+		{
+			name:   "socks5h to socks5 scheme change",
+			scheme: "socks5h",
+			mutate: func(t *testing.T, r *Repository, p, _ *ProxyPoolRecord, _ string) {
+				replacement := "socks5://192.0.2.1:1080"
+				if _, errPatch := r.PatchProxyPoolItem(t.Context(), p.ID, ProxyPoolPatch{ProxyURL: &replacement}); errPatch != nil {
+					t.Fatal(errPatch)
+				}
+			},
+			wantErr: ErrAccountConflict,
+		},
+		{
+			name:   "socks5h rebind to another proxy",
+			scheme: "socks5h",
+			mutate: func(t *testing.T, r *Repository, _, other *ProxyPoolRecord, authID string) {
+				if errRebind := r.SetCredentialProxy(t.Context(), authID, other.ID); errRebind != nil {
+					t.Fatal(errRebind)
+				}
+			},
+			wantErr: ErrAccountConflict,
+		},
+		{
+			name:   "socks5h release proxy binding",
+			scheme: "socks5h",
+			mutate: func(t *testing.T, r *Repository, _, _ *ProxyPoolRecord, authID string) {
+				if errRelease := r.SetCredentialProxy(t.Context(), authID, ""); errRelease != nil {
+					t.Fatal(errRelease)
+				}
+			},
+			wantErr: ErrAccountConflict,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, ctx := newOAuthSessionTestRepository(t)
+			baseURL := tc.scheme + "://192.0.2.1:1080"
+			legacyURL := baseURL + "/"
+			p, errProxy := r.CreateProxyPoolItem(ctx, ProxyPoolUpdate{Name: "primary", ProxyURL: baseURL, MaxUsers: 1})
+			if errProxy != nil {
+				t.Fatal(errProxy)
+			}
+			other, errOther := r.CreateProxyPoolItem(ctx, ProxyPoolUpdate{Name: "secondary", ProxyURL: tc.scheme + "://192.0.2.2:1080", MaxUsers: 1})
+			if errOther != nil {
+				t.Fatal(errOther)
+			}
+			if errSeed := r.db.Model(&ProxyPoolRecord{}).Where("id = ?", p.ID).Update("proxy_url", legacyURL).Error; errSeed != nil {
+				t.Fatal(errSeed)
+			}
+			original := privateTestAuth("public", "account")
+			setCredentialProxy(original, "direct")
+			if _, errSave := r.UpsertAuth(ctx, original, "upsert"); errSave != nil {
+				t.Fatal(errSave)
+			}
+			if errBind := r.SetCredentialProxy(ctx, original.ID, p.ID); errBind != nil {
+				t.Fatal(errBind)
+			}
+
+			session := startPublicRenewal(t, r, original.ID, "renew")
+			tc.mutate(t, r, p, other, original.ID)
+
+			_, before, errBefore := r.GetAuth(ctx, original.ID)
+			if errBefore != nil {
+				t.Fatal(errBefore)
+			}
+			target, errTarget := r.PublicOAuthTarget(ctx, original.ID)
+			if errTarget != nil {
+				t.Fatal(errTarget)
+			}
+			if tc.wantErr == nil {
+				if !target.Matches(session) {
+					t.Fatal("note edit on legacy SOCKS proxy invalidated OAuth reauthorization binding")
+				}
+			} else if target.Matches(session) {
+				t.Fatal("non-equivalent change preserved OAuth reauthorization binding")
+			}
+
+			errCommit := NewRepository(r.db).CompletePublicOAuthReauthorization(ctx, session.State, renewalGrant("account", "new"))
+			if tc.wantErr != nil {
+				if !errors.Is(errCommit, tc.wantErr) {
+					t.Fatalf("CompletePublicOAuthReauthorization() error = %v, want %v", errCommit, tc.wantErr)
+				}
+				_, after, errAfter := r.GetAuth(ctx, original.ID)
+				if errAfter != nil || after.Version != before.Version || string(after.AuthJSON) != string(before.AuthJSON) {
+					t.Fatalf("rejected callback mutated credential: %v", errAfter)
+				}
+				return
+			}
+			if errCommit != nil {
+				t.Fatalf("CompletePublicOAuthReauthorization() error = %v", errCommit)
+			}
+			got, after, errAfter := r.GetAuth(ctx, original.ID)
+			if errAfter != nil || after.Version != before.Version+1 ||
+				got.PoolProxyID != p.ID || got.ProxyURL != baseURL || got.OriginalProxyURL != "direct" ||
+				got.Metadata["access_token"] != "access-new" || got.Metadata["refresh_token"] != "refresh-new" {
+				t.Fatalf("reauthorization did not persist normalized binding and grant: auth=%+v err=%v", got, errAfter)
+			}
+			storedProxy, errGetProxy := r.GetProxyPoolItem(ctx, p.ID)
+			if errGetProxy != nil || storedProxy.ProxyURL != baseURL || storedProxy.Note != note {
+				t.Fatalf("proxy record did not persist normalized URL and note: proxy=%+v err=%v", storedProxy, errGetProxy)
+			}
+			completed, errSession := r.GetOAuthSession(ctx, session.State)
+			if errSession != nil || completed == nil || completed.Status != "complete" || completed.AuthID != original.ID {
+				t.Fatalf("session completion was not persisted: %v", errSession)
+			}
+		})
+	}
 }
 
 func TestOAuthReauthorizationCompetingLogins(t *testing.T) {

@@ -64,8 +64,26 @@ func (r *Repository) ClassifyConnection(ctx context.Context, fingerprint string,
 	}
 	ctx, cancel := context.WithTimeout(contextOrBackground(ctx), lifecycleTransactionBudget)
 	defer cancel()
+	pool := postgresHomeWritePool(db)
+	if pool != nil && home.StartedAt.Nanosecond()%1000 == 0 {
+		slot, key := r.participationHint(fingerprint, home)
+		if slot.Load() == key {
+			if errClassify := registerParticipationPostgres(ctx, db, pool, &lifetime); errClassify != nil {
+				return ConnectionLifetime{}, errClassify
+			}
+			if !lifetime.Controlled {
+				slot.CompareAndSwap(key, 0)
+			}
+			return lifetime, nil
+		}
+	}
+	lookup := db.WithContext(ctx).Where("certificate_fingerprint = ?", fingerprint)
+	if pool != nil {
+		// A cold or foreign socket does not need the full lifecycle record.
+		lookup = lookup.Select("state, home_ip, home_port, home_started_at, connected_at, cpa_heartbeat_timeout")
+	}
 	member := CPANodeMembershipRecord{}
-	errFirst := db.WithContext(contextOrBackground(ctx)).Where("certificate_fingerprint = ?", fingerprint).First(&member).Error
+	errFirst := lookup.First(&member).Error
 	if errors.Is(errFirst, gorm.ErrRecordNotFound) {
 		return lifetime, nil
 	}
@@ -81,6 +99,9 @@ func (r *Repository) ClassifyConnection(ctx context.Context, fingerprint string,
 	lifetime.Controlled = true
 	if errParticipation := r.RecordParticipation(ctx, lifetime); errParticipation != nil {
 		return ConnectionLifetime{}, errParticipation
+	}
+	if pool != nil {
+		r.noteParticipation(fingerprint, home)
 	}
 	return lifetime, nil
 }
@@ -114,6 +135,9 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 	// a takeover, a nested transaction, or an ambiguous commit.
 	for attempt := 0; ; attempt++ {
 		member, lockConflict, errSubscribe := subscribeMembershipAttempt(ctx, db, request)
+		if errSubscribe == nil && postgresHomeWritePool(db) != nil {
+			r.noteParticipation(request.Fingerprint, request.Home)
+		}
 		if !lockConflict || attempt != 0 || request.Takeover || postgresHomeWritePool(db) == nil {
 			return member, errSubscribe
 		}
@@ -125,11 +149,31 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 	}
 }
 
+// Takeover normally finds the gate. An absent gate still needs a separate
+// locking read after the insert so a concurrent creator is visible.
+func lockSubscriptionGate(tx *gorm.DB, takeoverPostgres bool) (ConcurrencyActivationGateRecord, error) {
+	gate := ConcurrencyActivationGateRecord{ID: 1}
+	lock := func() error {
+		return tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&gate, "id = ?", 1).Error
+	}
+	if takeoverPostgres {
+		if errLock := lock(); !errors.Is(errLock, gorm.ErrRecordNotFound) {
+			return gate, errLock
+		}
+	}
+	if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&gate).Error; errCreate != nil {
+		return gate, errCreate
+	}
+	errLock := lock()
+	return gate, errLock
+}
+
 func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request SubscribeMembershipRequest) (CPANodeMembershipRecord, bool, error) {
 	var lockConflict bool
 	ctx, cancel := membershipTransactionContext(ctx)
 	defer cancel()
 	accepted := CPANodeMembershipRecord{}
+	takeoverPostgres := request.Takeover && postgresHomeWritePool(db) != nil
 	operation := "membership_subscribe"
 	if request.Takeover {
 		operation = "membership_takeover"
@@ -138,12 +182,9 @@ func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request Subscr
 		if errConfigure := configureLifecycleTransaction(tx); errConfigure != nil {
 			return errConfigure
 		}
-		gate := ConcurrencyActivationGateRecord{ID: 1}
-		if errCreate := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&gate).Error; errCreate != nil {
-			return errCreate
-		}
-		if errLock := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&gate, "id = ?", 1).Error; errLock != nil {
-			return errLock
+		gate, errGate := lockSubscriptionGate(tx, takeoverPostgres)
+		if errGate != nil {
+			return errGate
 		}
 
 		// Bound the work under the global gate independently of acquisition.
@@ -195,14 +236,6 @@ func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request Subscr
 			}
 		}
 
-		dbNow, errNow := DatabaseNow(tx.Statement.Context, tx)
-		if errNow != nil {
-			return errNow
-		}
-		connectedAt := dbNow
-		if !previous.ConnectedAt.IsZero() && !connectedAt.After(previous.ConnectedAt) {
-			connectedAt = previous.ConnectedAt.Add(databaseTimestampStep(tx))
-		}
 		accepted = CPANodeMembershipRecord{
 			CertificateFingerprint:  request.Fingerprint,
 			NodeID:                  request.NodeID,
@@ -211,16 +244,28 @@ func subscribeMembershipAttempt(ctx context.Context, db *gorm.DB, request Subscr
 			HomeStartedAt:           request.Home.StartedAt,
 			ProtocolVersion:         request.ProtocolVersion,
 			State:                   MembershipStateActive,
-			ConnectedAt:             connectedAt,
 			LifecycleConfigRevision: lifecycle.Revision,
 			CPAHeartbeatTimeout:     cfg.CPAHeartbeatTimeout,
 			CPACancelBound:          cfg.CPACancelBound,
 			ReclaimGrace:            cfg.ReclaimGrace,
-			LastSeenAt:              dbNow,
-			UpdatedAt:               dbNow,
 		}
-		if errSave := tx.Save(&accepted).Error; errSave != nil {
-			return errSave
+		if takeoverPostgres {
+			if errUpdate := updateTakenOverMembership(tx, previous.ConnectedAt, &accepted); errUpdate != nil {
+				return errUpdate
+			}
+		} else {
+			dbNow, errNow := DatabaseNow(tx.Statement.Context, tx)
+			if errNow != nil {
+				return errNow
+			}
+			accepted.ConnectedAt = dbNow
+			if !previous.ConnectedAt.IsZero() && !dbNow.After(previous.ConnectedAt) {
+				accepted.ConnectedAt = previous.ConnectedAt.Add(databaseTimestampStep(tx))
+			}
+			accepted.LastSeenAt, accepted.UpdatedAt = dbNow, dbNow
+			if errSave := tx.Save(&accepted).Error; errSave != nil {
+				return errSave
+			}
 		}
 		if deadline, ok := tx.Statement.Context.Deadline(); ok && !time.Now().Before(deadline) {
 			return context.DeadlineExceeded
@@ -270,6 +315,9 @@ func (r *Repository) RecordParticipation(ctx context.Context, lifetime Connectio
 	fingerprint := strings.TrimSpace(lifetime.Fingerprint)
 	if fingerprint == "" || lifetime.ConnectedAt.IsZero() || strings.TrimSpace(lifetime.Home.IP) == "" || lifetime.Home.Port <= 0 || lifetime.Home.StartedAt.IsZero() {
 		return fmt.Errorf("membership participation lifetime is invalid")
+	}
+	if pool := postgresHomeWritePool(db); pool != nil {
+		return registerParticipationPostgres(ctx, db, pool, &lifetime)
 	}
 	ctx, cancel := lifecycleTransactionContext(ctx)
 	defer cancel()

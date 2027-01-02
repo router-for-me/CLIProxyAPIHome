@@ -51,7 +51,9 @@ func TestRebalanceLocksLifetimeBeforeElectionGateAndClock(t *testing.T) {
 				t.Fatal("command rejected")
 			}
 			want := []string{"cpa_node_membership", "home_process_incarnation", "cluster_rebalance_gate", "cluster_master_gate", "database time"}
-			if action == "CLAIM" {
+			if action == "ENABLE" {
+				want = []string{"cpa_node_membership", "home_process_incarnation", "cluster_master_gate", "database time"}
+			} else if action == "CLAIM" {
 				want = append(want, "cluster_master_gate", "database time")
 			} else if action == "RESULT" {
 				want = append(want, "cpa_rebalance_clients", "database time")

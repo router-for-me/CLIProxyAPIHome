@@ -72,6 +72,28 @@ func TestSOCKSTransportDialContextHonorsCancellation(t *testing.T) {
 		t.Fatal("SOCKS dial did not return after context cancellation")
 	}
 }
+
+func TestNormalizeURL(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, want string
+	}{
+		{"root", " socks5://host:1080/ ", "socks5://host:1080"},
+		{"escaped userinfo", "socks5h://u:p%2F%40%23@[::1]:1080/", "socks5h://u:p%2F%40%23@[::1]:1080"},
+		{"http", "http://host:8080/", "http://host:8080/"},
+		{"https", "https://host:443/", "https://host:443/"},
+		{"double slash", "socks5://host:1080//", "socks5://host:1080//"},
+		{"path", "socks5://host:1080/path/", "socks5://host:1080/path/"},
+		{"query", "socks5://host:1080/?q=/", "socks5://host:1080/?q=/"},
+		{"fragment", "socks5://host:1080/#/", "socks5://host:1080/#/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if NormalizeURL(tc.raw) != tc.want || NormalizeURL(tc.want) != tc.want {
+				t.Fatal("unexpected proxy URL normalization")
+			}
+		})
+	}
+}
+
 func TestValidSOCKS5(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -80,6 +102,13 @@ func TestValidSOCKS5(t *testing.T) {
 	}{
 		{"username and escaped password", "socks5://name:p%40ss@127.0.0.1:1080", true},
 		{"remote resolution", "socks5h://host.example:1080", true},
+		{"root", "socks5://host.example:1080/", true},
+		{"remote root", "socks5h://[::1]:1080/", true},
+		{"root without port", "socks5://host/", false},
+		{"double slash", "socks5://host:8080//", false},
+		{"encoded slash", "socks5://host:8080/%2F", false},
+		{"root with query", "socks5://host:8080/?", false},
+		{"root with fragment", "socks5://host:8080/#", false},
 		{"ipv6", "socks5://[2001:db8::1]:65535", true},
 		{"missing scheme", "localhost:1080", false},
 		{"direct", "direct", false},

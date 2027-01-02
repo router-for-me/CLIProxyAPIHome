@@ -33,10 +33,23 @@ type Setting struct {
 	URL  *url.URL
 }
 
+// NormalizeURL removes only a SOCKS root path, preserving the original userinfo encoding.
+func NormalizeURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasSuffix(raw, "/") || strings.ContainsAny(raw, "?#") {
+		return raw
+	}
+	u, errParse := url.Parse(raw)
+	if errParse == nil && (u.Scheme == "socks5" || u.Scheme == "socks5h") && u.Host != "" && u.EscapedPath() == "/" {
+		return strings.TrimSuffix(raw, "/")
+	}
+	return raw
+}
+
 // Parse normalizes a proxy configuration value into inherit, direct, or proxy modes.
 func Parse(raw string) (Setting, error) {
 	// Validate input data before converting it into runtime state.
-	trimmed := strings.TrimSpace(raw)
+	trimmed := NormalizeURL(raw)
 	setting := Setting{Raw: trimmed}
 
 	if trimmed == "" {

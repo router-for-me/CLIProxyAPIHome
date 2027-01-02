@@ -48,6 +48,7 @@ var transactionStages = [...]string{
 type transactionSample struct {
 	elapsed             time.Duration
 	failed, timedOut    bool
+	ack                 ackOutcome
 	sqlCount, planCount int
 	source              string
 	implicitBatch       bool
@@ -56,6 +57,7 @@ type transactionSample struct {
 
 type transactionSummary struct {
 	count, failed, timeouts int64
+	ackOutcomes             map[ackOutcome]int64
 	total, maximum          time.Duration
 	samples                 []time.Duration
 	sqlCount, planCount     int64
@@ -107,6 +109,12 @@ func (v *transactionSummary) add(sample transactionSample) {
 	if sample.timedOut {
 		v.timeouts++
 	}
+	if sample.ack != "" {
+		if v.ackOutcomes == nil {
+			v.ackOutcomes = make(map[ackOutcome]int64)
+		}
+		v.ackOutcomes[sample.ack]++
+	}
 	if sample.implicitBatch {
 		v.batches++
 		v.batchSQL += int64(sample.sqlCount)
@@ -148,6 +156,11 @@ func (v *transactionSummary) fields() string {
 	fmt.Fprintf(&fields, "avg_ms=%.3f p95_ms=%.3f max_ms=%.3f success=%d failed=%d timeouts=%d sql_count=%d plan_count=%d",
 		milliseconds(v.total)/float64(v.count), milliseconds(p95), milliseconds(v.maximum),
 		v.count-v.failed, v.failed, v.timeouts, v.sqlCount, v.planCount)
+	if v.ackOutcomes != nil {
+		for _, outcome := range [...]ackOutcome{ackSuccess, ackStale, ackNoRow, ackUpdateMissed, ackExpectedRejection, ackUnexpectedError} {
+			fmt.Fprintf(&fields, " ack_%s=%d", outcome, v.ackOutcomes[outcome])
+		}
+	}
 	for _, source := range slices.Sorted(maps.Keys(v.sources)) {
 		fmt.Fprintf(&fields, " connection_source_%s=%d", source, v.sources[source])
 	}
@@ -256,6 +269,37 @@ func transactionWarningReason(err error, timedOut, slow, gateHeld bool) string {
 		return "slow"
 	}
 	return ""
+}
+
+// ACK outcomes partition the existing success/failed counts. A timeout is
+// still counted in timeouts, and a missing row is not proof of a safe fence.
+type ackOutcome string
+
+const (
+	ackSuccess           ackOutcome = "success"
+	ackStale             ackOutcome = "stale"
+	ackNoRow             ackOutcome = "no_row"
+	ackUpdateMissed      ackOutcome = "update_missed"
+	ackExpectedRejection ackOutcome = "expected_rejection"
+	ackUnexpectedError   ackOutcome = "unexpected_error"
+)
+
+func classifyAckOutcome(err error, timedOut bool, mismatch ackOutcome) ackOutcome {
+	switch {
+	case err == nil:
+		return ackSuccess
+	case timedOut:
+		return ackUnexpectedError
+	case errors.Is(err, ErrQuiescenceRevisionMismatch):
+		if mismatch != "" {
+			return mismatch
+		}
+		return ackStale
+	case expectedTransactionFailure(err):
+		return ackExpectedRejection
+	default:
+		return ackUnexpectedError
+	}
 }
 
 func expectedTransactionFailure(err error) bool {

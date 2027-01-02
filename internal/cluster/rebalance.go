@@ -522,6 +522,10 @@ func (h *RESPHandler) HandleRebalance(ctx context.Context, lifetime ConnectionLi
 		if len(args) != 3 {
 			return nil, fmt.Errorf("cluster rebalance: invalid enable arguments")
 		}
+		if errEnable := h.repo.enableRebalance(ctx, lifetime); errEnable != nil {
+			return nil, errEnable
+		}
+		return marshalRebalanceReply(true, nil)
 	case "CLAIM":
 		if len(args) != 7 {
 			return nil, fmt.Errorf("cluster rebalance: invalid claim arguments")
@@ -579,20 +583,6 @@ func (h *RESPHandler) HandleRebalance(ctx context.Context, lifetime ConnectionLi
 			return errGate
 		}
 		switch action {
-		case "ENABLE":
-			var member CPANodeMembershipRecord
-			if errFirst := tx.First(&member, "certificate_fingerprint = ?", lifetime.Fingerprint).Error; errFirst != nil {
-				return errFirst
-			}
-			if member.ProtocolVersion != 1 {
-				return ErrConcurrencyProtocolRequired
-			}
-			client := CPARebalanceClientRecord{Fingerprint: lifetime.Fingerprint, ConnectedAt: lifetime.ConnectedAt, UpdatedAt: now}
-			if errCreate := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "fingerprint"}}, DoUpdates: clause.Assignments(map[string]any{"connected_at": lifetime.ConnectedAt, "updated_at": now})}).Create(&client).Error; errCreate != nil {
-				return errCreate
-			}
-			accepted = true
-			return nil
 		case "CLAIM":
 			if gate.Term <= 0 || !now.Before(gate.LeaseUntil) {
 				return nil
@@ -701,6 +691,10 @@ func (h *RESPHandler) HandleRebalance(ctx context.Context, lifetime ConnectionLi
 	if errTransaction != nil {
 		return nil, errTransaction
 	}
+	return marshalRebalanceReply(accepted, probe)
+}
+
+func marshalRebalanceReply(accepted bool, probe *RebalanceTarget) ([]byte, error) {
 	return json.Marshal(struct {
 		OK           bool             `json:"ok"`
 		Capabilities []string         `json:"capabilities,omitempty"`

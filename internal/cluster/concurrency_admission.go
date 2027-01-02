@@ -144,17 +144,22 @@ func withConcurrencyTransaction(ctx context.Context, db *gorm.DB, fn func(*gorm.
 // LockActiveConcurrencyLifetimeTx pins the active membership and Home until the command commits.
 // State transitions must take FOR UPDATE; KEY SHARE lets independent commands and heartbeats proceed.
 func (r *Repository) LockActiveConcurrencyLifetimeTx(ctx context.Context, tx *gorm.DB, lifetime ConnectionLifetime) error {
-	if tx == nil || !lifetime.Controlled || strings.TrimSpace(lifetime.Fingerprint) == "" || lifetime.ConnectedAt.IsZero() {
-		return ErrConcurrencyNodeUnavailable
-	}
-	if strings.TrimSpace(lifetime.Home.IP) == "" || lifetime.Home.Port <= 0 || lifetime.Home.StartedAt.IsZero() {
+	return lockActiveLifetimeTx(ctx, tx, lifetime, &CPANodeMembershipRecord{})
+}
+
+func validControlledLifetime(lifetime ConnectionLifetime) bool {
+	return lifetime.Controlled && strings.TrimSpace(lifetime.Fingerprint) != "" && !lifetime.ConnectedAt.IsZero() &&
+		strings.TrimSpace(lifetime.Home.IP) != "" && lifetime.Home.Port > 0 && !lifetime.Home.StartedAt.IsZero()
+}
+
+func lockActiveLifetimeTx(ctx context.Context, tx *gorm.DB, lifetime ConnectionLifetime, membership *CPANodeMembershipRecord) error {
+	if tx == nil || !validControlledLifetime(lifetime) {
 		return ErrConcurrencyNodeUnavailable
 	}
 
-	var membership CPANodeMembershipRecord
 	errMembership := tx.WithContext(contextOrBackground(ctx)).Clauses(clause.Locking{Strength: "KEY SHARE"}).
 		Where("certificate_fingerprint = ? AND connected_at = ? AND state = ? AND home_ip = ? AND home_port = ? AND home_started_at = ?", strings.TrimSpace(lifetime.Fingerprint), lifetime.ConnectedAt, MembershipStateActive, strings.TrimSpace(lifetime.Home.IP), lifetime.Home.Port, lifetime.Home.StartedAt).
-		First(&membership).Error
+		First(membership).Error
 	if errMembership != nil {
 		return ErrConcurrencyNodeUnavailable
 	}

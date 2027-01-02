@@ -314,6 +314,12 @@ func TestQuiescencePostgresConcurrentHeartbeatCancellationAndRecovery(t *testing
 	default:
 	}
 
+	// Canceling a worker can return before PostgreSQL finishes rolling back
+	// its transaction. Wait for those locks to clear in a separate statement
+	// so the final SKIP LOCKED sweep sees all members in this test schema.
+	if errBarrier := repo.db.WithContext(ctx).Exec("SELECT 1 FROM cpa_node_membership ORDER BY certificate_fingerprint FOR UPDATE").Error; errBarrier != nil {
+		t.Fatal(errBarrier)
+	}
 	if errRecover := repo.RecoverStaleQuiescence(ctx); errRecover != nil {
 		t.Fatal(errRecover)
 	}

@@ -71,7 +71,7 @@ func (r *Repository) ImportProxies(ctx context.Context, lines []string, settings
 		}
 		var records []ProxyPoolRecord
 		for i, line := range lines {
-			raw := strings.TrimSpace(line)
+			raw := proxyutil.NormalizeURL(line)
 			if raw == "" {
 				continue
 			}
@@ -129,7 +129,7 @@ func (r *Repository) markProxyResult(ctx context.Context, id, expectedURL, resul
 		if testedAt.IsZero() {
 			testedAt = now
 		}
-		if expectedURL != "" && record.ProxyURL != expectedURL {
+		if expectedURL != "" && proxyutil.NormalizeURL(record.ProxyURL) != proxyutil.NormalizeURL(expectedURL) {
 			return ErrProxyUnavailable
 		}
 		if record.LastTestedAt != nil && record.LastTestedAt.After(testedAt) {

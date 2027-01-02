@@ -261,6 +261,11 @@ func (h *blockingClusterHandler) UpdateClientCount(context.Context, int) error {
 	return nil
 }
 
+func (h *blockingClusterHandler) ClusterNodes(ctx context.Context, _ cluster.HomeSet) ([]byte, cluster.HomeSet, error) {
+	payload, err := h.Handle(ctx, []string{"CLUSTER", "NODES"}, "")
+	return payload, nil, err
+}
+
 func (h *blockingClusterHandler) RequestClientCertificate(context.Context, string, string, []byte) ([]byte, error) {
 	return nil, errors.New("not implemented")
 }

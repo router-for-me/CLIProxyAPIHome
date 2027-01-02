@@ -123,6 +123,62 @@ func TestUnifiedProxyPerCredential(t *testing.T) {
 	})
 }
 
+func TestUnifiedProxyDispatchAcrossSOCKSNormalization(t *testing.T) {
+	testCredentialStores(t, func(t *testing.T, r *Repository) {
+		ctx := t.Context()
+		p := privateTestProxy(t, r, 1, 2, 0)
+		legacy := p.ProxyURL + "/"
+		if errSeed := r.db.Model(&ProxyPoolRecord{}).Where("id = ?", p.ID).Update("proxy_url", legacy).Error; errSeed != nil {
+			t.Fatal(errSeed)
+		}
+		owner := privateTestUser(t, r, "owner")
+		finishPrivateLogin(t, r, owner, "private")
+		if _, errCreate := r.UpsertAuth(ctx, privateTestAuth("public", "shared"), "upsert"); errCreate != nil {
+			t.Fatal(errCreate)
+		}
+		if errBind := r.SetCredentialProxy(ctx, "public", p.ID); errBind != nil {
+			t.Fatal(errBind)
+		}
+
+		// Keep the peer's cached public credential and an in-flight private dispatch.
+		peer := NewRuntimeAdapter(NewRepository(r.db), "peer")
+		public, errPublic := peer.GetFullAuth(ctx, "public")
+		if errPublic != nil || public == nil || public.ProxyURL != legacy {
+			t.Fatalf("expected legacy public binding: %v", errPublic)
+		}
+		private, errPrivate := peer.GetFullAuth(ctx, "private")
+		if errPrivate != nil || private == nil || private.ProxyURL != legacy {
+			t.Fatalf("expected legacy private binding: %v", errPrivate)
+		}
+		note := "edited"
+		otherScheme := "socks5h://192.0.2.1:1080"
+		otherHost := "socks5://192.0.2.2:1080"
+		for _, tc := range []struct {
+			name    string
+			patch   ProxyPoolPatch
+			wantURL string
+			wantErr error
+		}{
+			{"note only", ProxyPoolPatch{Note: &note}, p.ProxyURL, nil},
+			{"scheme changed", ProxyPoolPatch{ProxyURL: &otherScheme}, otherScheme, ErrProxyUnavailable},
+			{"host changed", ProxyPoolPatch{ProxyURL: &otherHost}, otherHost, ErrProxyUnavailable},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, errPatch := r.PatchProxyPoolItem(ctx, p.ID, tc.patch)
+				if errPatch != nil || got == nil || got.ProxyURL != tc.wantURL {
+					t.Fatalf("unexpected stored proxy after edit: %v", errPatch)
+				}
+				if errVerify := peer.VerifyPublicDispatch(ctx, public); !errors.Is(errVerify, tc.wantErr) {
+					t.Errorf("public dispatch error = %v, want %v", errVerify, tc.wantErr)
+				}
+				if errVerify := peer.VerifyPrivateDispatch(ctx, "key-private", private); !errors.Is(errVerify, tc.wantErr) {
+					t.Errorf("private dispatch error = %v, want %v", errVerify, tc.wantErr)
+				}
+			})
+		}
+	})
+}
+
 func TestUnifiedPublicConfiguredRoutes(t *testing.T) {
 	testCredentialStores(t, func(t *testing.T, r *Repository) {
 		ctx := t.Context()
@@ -135,7 +191,7 @@ func TestUnifiedPublicConfiguredRoutes(t *testing.T) {
 			auth := privateTestAuth(id, id)
 			switch id {
 			case "explicit":
-				setCredentialProxy(auth, strings.Replace(p.ProxyURL, "socks5:", "socks5h:", 1))
+				setCredentialProxy(auth, strings.Replace(p.ProxyURL, "socks5:", "socks5h:", 1)+"/")
 			case "outside":
 				setCredentialProxy(auth, "socks5://192.0.2.9:1080")
 			}

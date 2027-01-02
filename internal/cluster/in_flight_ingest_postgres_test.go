@@ -32,9 +32,18 @@ func observeInFlightSQL(t testing.TB, repo *Repository) func() int {
 }
 
 func TestPostgresInFlightSinglePartPublication(t *testing.T) {
+	t.Run("first", func(t *testing.T) { testSinglePartPublication(t, false) })
+	t.Run("next", func(t *testing.T) { testSinglePartPublication(t, true) })
+}
+
+func testSinglePartPublication(t *testing.T, subsequent bool) {
+	t.Helper()
 	repo, identity := newActiveInFlightTestRepositoryWithDatabase(t, newPostgresQuiescenceRepository(t).db)
 	ctx, limits := t.Context(), DefaultInFlightLimits()
-	publishInFlightSnapshot(t, repo, identity, 1, nil)
+	// A new lifetime may start with a revision greater than one.
+	if subsequent {
+		publishInFlightSnapshot(t, repo, identity, 1, nil)
+	}
 	countSQL := observeInFlightSQL(t, repo)
 	frame := inFlightPart(2, 0, 1, []InFlightAggregate{{CredentialID: "cred", Model: "m", Status: InFlightAccounted, Count: 1}}, nil)
 	frame.BarrierRevision = 7
@@ -143,6 +152,61 @@ func TestPostgresInFlightSinglePartConcurrentReplay(t *testing.T) {
 	if winner.err != nil || !winner.result.Published || replay.err != nil || !replay.result.Accepted || replay.result.Published {
 		t.Fatalf("winner=%+v replay=%+v", winner, replay)
 	}
+}
+
+func TestPostgresInFlightFirstSinglePartChecksPriorBytes(t *testing.T) {
+	for _, same := range []bool{true, false} {
+		t.Run("identical="+strconv.FormatBool(same), func(t *testing.T) {
+			repo, identity := newActiveInFlightTestRepositoryWithDatabase(t, newPostgresQuiescenceRepository(t).db)
+			frame := inFlightPart(5, 0, 1, nil, nil)
+			raw := mustInFlightJSON(t, frame)
+			// A missing attempt does not prove that the part is missing.
+			part := CPAInFlightSnapshotPartRecord{
+				CertificateFingerprint: identity.CertificateFingerprint, MembershipConnectedAt: identity.MembershipConnectedAt,
+				Revision: frame.Revision, Payload: raw, EncodedBytes: len(raw), CreatedAt: frame.ObservedAt, UpdatedAt: frame.ObservedAt,
+			}
+			if errCreate := repo.db.Create(&part).Error; errCreate != nil {
+				t.Fatal(errCreate)
+			}
+			if !same {
+				raw = append(raw, '\n')
+			}
+			result, errIngest := repo.IngestInFlightFrame(t.Context(), identity, raw, DefaultInFlightLimits())
+			if same {
+				if errIngest != nil || !result.Accepted || result.Published || result.State != "staging" {
+					t.Fatalf("prior part replay: %+v %v", result, errIngest)
+				}
+			} else if !errors.Is(errIngest, ErrInFlightRevisionConflict) || result.State != "rejected" || stagedInFlightPartCount(t, repo) != 0 {
+				t.Fatalf("prior part conflict: %+v %v", result, errIngest)
+			}
+			var count int64
+			if errCount := repo.db.Model(&CPAInFlightSnapshotRecord{}).Count(&count).Error; errCount != nil || count != 0 {
+				t.Fatalf("unexpected publication: %d, error %v", count, errCount)
+			}
+		})
+	}
+}
+
+func TestPostgresInFlightFirstSinglePartRollback(t *testing.T) {
+	repo, identity := newActiveInFlightTestRepositoryWithDatabase(t, newPostgresQuiescenceRepository(t).db)
+	// Reject the final attempt update after inserting both the part and the snapshot.
+	if errCheck := repo.db.Exec("ALTER TABLE cpa_in_flight_snapshot_attempts ADD CONSTRAINT test_fail_first CHECK (state <> 'complete')").Error; errCheck != nil {
+		t.Fatal(errCheck)
+	}
+	raw := mustInFlightJSON(t, inFlightPart(7, 0, 1, nil, nil))
+	if result, errPublish := repo.IngestInFlightFrame(t.Context(), identity, raw, DefaultInFlightLimits()); errPublish == nil || result != (InFlightIngestResult{}) {
+		t.Fatalf("failed publication: %+v %v", result, errPublish)
+	}
+	for _, model := range []any{&CPAInFlightSnapshotPartRecord{}, &CPAInFlightSnapshotRecord{}, &CPAInFlightSnapshotAttemptRecord{}} {
+		var count int64
+		if errCount := repo.db.Model(model).Count(&count).Error; errCount != nil || count != 0 {
+			t.Fatalf("%T after rollback: %d rows, error %v", model, count, errCount)
+		}
+	}
+	if errDrop := repo.db.Exec("ALTER TABLE cpa_in_flight_snapshot_attempts DROP CONSTRAINT test_fail_first").Error; errDrop != nil {
+		t.Fatal(errDrop)
+	}
+	publishInFlightSnapshot(t, repo, identity, 7, nil)
 }
 
 func TestPostgresInFlightSinglePartRollback(t *testing.T) {

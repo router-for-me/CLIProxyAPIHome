@@ -35,6 +35,7 @@ type clusterHandler interface {
 	SubscribeMembership(context.Context, string, string, int, int64, bool, string) (cluster.ConnectionLifetime, error)
 	RefreshCPALiveness(context.Context, cluster.ConnectionLifetime) error
 	UpdateClientCount(context.Context, int) error
+	ClusterNodes(context.Context, cluster.HomeSet) ([]byte, cluster.HomeSet, error)
 	Handle(context.Context, []string, string) ([]byte, error)
 	RequestClientCertificate(context.Context, string, string, []byte) ([]byte, error)
 }
@@ -50,6 +51,7 @@ type Server struct {
 	inFlightLimits          atomic.Pointer[cluster.InFlightLimits]
 	clusterBroadcastMu      sync.Mutex
 	clusterBroadcast        *clusterSubscriptionBroadcast
+	wakeMembershipLeave     func()
 }
 
 const (
@@ -232,16 +234,19 @@ func (s *Server) startSubscriptionUpdates(ctx context.Context, tracked *TrackedC
 				select {
 				case <-runCtx.Done():
 					return
-				case payload := <-updates:
+				case update := <-updates:
 					if runCtx.Err() != nil {
 						return
 					}
-					if len(payload) > 0 {
-						if errSend := writer.WriteDispatchReply(subscriptionMessage(clusterSubscriptionChannel, payload)); errSend != nil {
+					if len(update.payload) > 0 {
+						if errSend := writer.WriteDispatchReply(subscriptionMessage(clusterSubscriptionChannel, update.payload)); errSend != nil {
 							log.Warnf("failed to publish cluster update to subscriber: %v", errSend)
 							cancel()
 							return
 						}
+					}
+					if !update.checkRebalance {
+						continue
 					}
 					if errSend := s.writeRebalanceInstruction(runCtx, tracked.Lifetime(), writer); errSend != nil {
 						log.Debugf("failed to publish rebalance instruction: %v", errSend)
@@ -633,6 +638,10 @@ func (s *Server) HandleConn(ctx context.Context, conn net.Conn) {
 					_ = writer.WriteRedisError("ERR cluster disabled")
 					return
 				}
+				if len(args) >= 2 && strings.EqualFold(args[1], "LEAVE") {
+					s.handleMembershipLeave(connectionCtx, tracked, writer, args)
+					return
+				}
 				if len(args) >= 2 && strings.EqualFold(args[1], "BALANCE") {
 					handler, supported := s.cluster.(clusterRebalanceHandler)
 					if !supported {
@@ -752,6 +761,12 @@ func (s *Server) HandleConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		if pendingConfigSubscriptionReady != nil {
+			if connEnv.MembershipLeave {
+				if errReceipt := tracked.writeLeaveReceipt(writer); errReceipt != nil {
+					log.Warn("failed to send Home membership leave receipt")
+					return
+				}
+			}
 			payload, errConfig := s.runtime.ReadConfigYAMLContext(connectionCtx)
 			if errConfig != nil {
 				close(pendingConfigSubscriptionAborted)

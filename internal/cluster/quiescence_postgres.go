@@ -37,7 +37,8 @@ const acknowledgeQuiescenceSQL = `WITH member AS (
 )
 SELECT EXISTS (SELECT FROM acknowledgement), (SELECT state FROM owner), EXISTS (SELECT FROM changed),
 	(extract(epoch FROM acquired - statement_timestamp()) * 1000000)::bigint,
-	(extract(epoch FROM clock_timestamp() - acquired) * 1000000)::bigint
+	(extract(epoch FROM clock_timestamp() - acquired) * 1000000)::bigint,
+	EXISTS (SELECT FROM locked)
 FROM (VALUES (1)) AS anchor(n) LEFT JOIN locked ON true`
 
 func acknowledgeQuiescencePostgres(ctx context.Context, db *gorm.DB, pool *sql.DB, fingerprint string, connectedAt time.Time, revision int64, home HomeIncarnationID) error {
@@ -54,7 +55,7 @@ func acknowledgeQuiescencePostgres(ctx context.Context, db *gorm.DB, pool *sql.D
 	trace := gateTransactionTrace{operation: "quiescence_ack"}
 	trace.membershipLock.wait, trace.homeLock.wait = stageUnavailable, stageUnavailable
 	return trace.runLifecycleBatch(ctx, db, pool, membershipTimeoutSQL, acknowledgeQuiescenceSQL, args, func(rows [][][]byte) error {
-		if len(rows) != 1 || len(rows[0]) != 5 {
+		if len(rows) != 1 || len(rows[0]) != 6 {
 			return errors.New("quiescence acknowledgement returned no unique verdict")
 		}
 		row := rows[0]
@@ -65,7 +66,10 @@ func acknowledgeQuiescencePostgres(ctx context.Context, db *gorm.DB, pool *sql.D
 			trace.membershipLock.serverHeld = time.Duration(held) * time.Microsecond
 		}
 		switch {
+		case string(row[5]) != "t":
+			return ErrQuiescenceRevisionMismatch
 		case string(row[0]) != "t":
+			trace.ackMismatch = ackNoRow
 			return ErrQuiescenceRevisionMismatch
 		case row[1] == nil:
 			return ErrHomeIncarnationNotFound
@@ -74,6 +78,7 @@ func acknowledgeQuiescencePostgres(ctx context.Context, db *gorm.DB, pool *sql.D
 		case string(row[1]) != HomeIncarnationActive:
 			return ErrHomeIncarnationInactive
 		case string(row[2]) != "t":
+			trace.ackMismatch = ackUpdateMissed
 			return ErrQuiescenceRevisionMismatch
 		}
 		return nil

@@ -162,10 +162,10 @@ func TestTransactionStatsHomeWriteBatch(t *testing.T) {
 
 func TestTransactionStatsRateLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var output bytes.Buffer
+		var initial, output bytes.Buffer
 		logger := log.StandardLogger()
 		oldOutput, oldLevel := logger.Out, logger.GetLevel()
-		logger.SetOutput(&output)
+		logger.SetOutput(&initial)
 		logger.SetLevel(log.WarnLevel)
 		defer func() { logger.SetOutput(oldOutput); logger.SetLevel(oldLevel) }()
 		stats := &transactionStats{}
@@ -179,11 +179,13 @@ func TestTransactionStatsRateLimit(t *testing.T) {
 		trace.logResult(&pgconn.PgError{Code: postgresLockNotAvailable})
 		trace.operation = "home_heartbeat"
 		trace.logResult(nil)
-		if strings.Count(output.String(), "cluster transaction | ") != 4 || !strings.Contains(output.String(), "reason=lock_timeout") {
-			t.Fatalf("warnings were not independent: %s", output.String())
+		// Switch under the logger lock before inspecting the synchronous
+		// warnings. The timer writes its summary to a separate buffer.
+		logger.SetOutput(&output)
+		if strings.Count(initial.String(), "cluster transaction | ") != 4 || !strings.Contains(initial.String(), "reason=lock_timeout") {
+			t.Fatalf("warnings were not independent: %s", initial.String())
 		}
-		output.Reset()
-		time.Sleep(transactionWarningWindow)
+		<-time.After(transactionWarningWindow)
 		synctest.Wait()
 		if strings.Count(output.String(), "cluster transaction repeated | ") != 1 || !strings.Contains(output.String(), "operation=election reason=slow suppressed=2 interval_ms=10000 avg_ms=3500.000 p95_ms=4000.000 max_ms=4000.000") ||
 			!strings.Contains(output.String(), "sql_count=6 plan_count=0 connection_source_pool=2 gate_acquire_avg_ms=1.456 gate_acquire_max_ms=1.456") {

@@ -110,6 +110,14 @@ PostgreSQL 连接池可在 `cluster.yaml` 中配置：`pgsql.max-open-conns` 默
 
 RESP 密码认证已经移除。Home RESP 只接受通过 mTLS 认证的客户端；CPA 应使用 `-home-jwt` 或配置好的 TLS 材料连接。`allow-host` 只是 IP 允许列表，不是密码机制。
 
+使用 PostgreSQL 时，每个 Home 在连接池外额外使用一条专用连接执行 `LISTEN`。如果使用数据库连接代理，这条连接需要使用会话池模式。节点开始服务、正常退出或被隔离后，其他 Home 收到通知，会重新查询节点列表并将变化推送给已订阅的 CPA。Home 在 100 毫秒内合并多次变更，每 30 秒一次的全量广播仍按原定时间执行。
+
+监听连接恢复后，Home 会重新查询节点列表。滚动升级期间，旧版 Home 不发送通知，新版 Home 也能在例行选举检查中发现节点变化，默认每 5 秒检查一次。突然宕机的节点要等心跳过期后才能被识别，默认心跳超时为 20 秒。
+
+滚动升级前，为每个 CPA 配置独立的客户端证书，保持集群发现开启，并确认每个 CPA 都能访问各 Home 对外发布的地址。每次只重启一台 Home。等重启的节点重新出现在 `CLUSTER NODES` 中、CPA 收到更新后的节点列表，并通过各 CPA 验证业务请求成功后，再停下一台。
+
+如果 CPA 日志出现 `connection refused`，先看拨号失败的地址，它可能仍指向刚停机的 Home。出现 `active membership` 则表示 Home 已收到订阅请求，但这张证书仍有归属。请检查是否有多个 CPA 共用一张证书。如果停机时有调度请求未收到回复，需要等集群安全回收旧的成员记录。
+
 Docker Compose 使用 `docker-compose.sqlite.yml` 或 `docker-compose.pgsql.yml`。将对应的 `cluster.sqlite.example.yaml` 或 `cluster.pgsql.example.yaml` 复制为 `cluster.yaml` 后，SQLite 路径使用 `/CLIProxyAPIHome/data/home.db`，PostgreSQL 主机使用 `postgres`。导入已有本地配置时二选一：
 
 ```bash

@@ -20,6 +20,7 @@ import (
 type gateTransactionTrace struct {
 	gormlogger.Interface
 	operation         string
+	ackMismatch       ackOutcome
 	startedAt         time.Time
 	nowFunc           func() time.Time
 	connectionAcquire time.Duration
@@ -286,6 +287,9 @@ func (t *gateTransactionTrace) logResult(err error) {
 			t.heartbeatSQL, t.heartbeatDB, t.batchDuration, t.commitDuration, t.rollbackDuration,
 		},
 	}
+	if t.operation == "quiescence_ack" {
+		sample.ack = classifyAckOutcome(err, timedOut, t.ackMismatch)
+	}
 	if debug {
 		stats.record(t.operation, sample)
 	}
@@ -298,6 +302,9 @@ func (t *gateTransactionTrace) logResult(err error) {
 	var fields strings.Builder
 	if reason != "" {
 		fmt.Fprintf(&fields, " reason=%s", reason)
+	}
+	if sample.ack != "" {
+		fmt.Fprintf(&fields, " ack_outcome=%s", sample.ack)
 	}
 	fmt.Fprintf(&fields, " total_ms=%.3f sql_count=%d plan_count=%d connection_source=%s", milliseconds(total), t.sqlCount, t.planCount, t.connectionSource)
 	if t.connectDuration > 0 {
@@ -314,7 +321,7 @@ func (t *gateTransactionTrace) logResult(err error) {
 	}
 	if sample.implicitBatch {
 		fmt.Fprintf(&fields, " transaction_mode=implicit_batch batch_sql_count=%d", t.sqlCount)
-		if t.operation == "home_heartbeat" || t.operation == "quiescence_ack" {
+		if t.operation == "home_heartbeat" || t.operation == "quiescence_ack" || t.operation == "membership_participation" {
 			fields.WriteString(batchHeartbeatTimingSources)
 		}
 	} else if t.heartbeatSQL > 0 {
