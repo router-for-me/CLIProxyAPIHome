@@ -7,7 +7,84 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPIHome/internal/node"
+	"gorm.io/gorm"
 )
+
+func TestCoordinatorReadinessFollowsHeartbeat(t *testing.T) {
+	for _, backend := range []struct {
+		name string
+		open func(*testing.T) *Repository
+	}{
+		{"sqlite", newCredentialFoundationTestRepository},
+		{"postgres", newPostgresQuiescenceRepository},
+	} {
+		t.Run(backend.name, func(t *testing.T) {
+			ctx := t.Context()
+			repo := backend.open(t)
+			f := seedRebalanceFixture(t, repo, 0)
+			leader, follower := f.coordinators[0], f.coordinators[1]
+			counter := &lifecycleSQLCounter{Interface: repo.db.Logger}
+			repo.db = repo.db.Session(&gorm.Session{Logger: counter})
+			if !leader.IsMaster() || follower.IsMaster() || !leader.Ready(ctx) || !follower.Ready(ctx) {
+				t.Fatal("both Homes should be ready after initialization without any CPAs")
+			}
+			stopped, cancel := context.WithCancel(ctx)
+			cancel()
+			if follower.Ready(stopped) {
+				t.Fatal("server cancellation must override a fresh heartbeat")
+			}
+			if _, errBeat := follower.heartbeatHomeIncarnation(stopped); errBeat == nil || follower.Ready(ctx) {
+				t.Fatal("failed heartbeat did not clear readiness")
+			}
+			if _, errBeat := follower.heartbeatHomeIncarnation(ctx); errBeat != nil || !follower.Ready(ctx) {
+				t.Fatalf("next successful heartbeat did not restore readiness: %v", errBeat)
+			}
+			if errFence := repo.FenceHomeIncarnation(ctx, f.homes[1], "test"); errFence != nil {
+				t.Fatal(errFence)
+			}
+			if counter.statements.Swap(0) == 0 {
+				t.Fatal("SQL counter did not observe any writes")
+			}
+			// A remote fence becomes visible on the next heartbeat, never via a probe query.
+			for range 100 {
+				if !follower.Ready(ctx) {
+					t.Fatal("probe did not use the last successful heartbeat")
+				}
+			}
+			if calls := counter.statements.Load(); calls != 0 {
+				t.Fatalf("readiness issued %d SQL statements", calls)
+			}
+			if _, errBeat := follower.heartbeatHomeIncarnation(ctx); errBeat == nil || follower.Ready(ctx) {
+				t.Fatal("fenced Home remained ready after heartbeat rejection")
+			}
+			if errRetire := leader.RetireHomeIncarnation(ctx); errRetire != nil || leader.Ready(ctx) {
+				t.Fatalf("retirement did not clear readiness: %v", errRetire)
+			}
+		})
+	}
+}
+
+func TestCoordinatorReadinessRequiresFreshHeartbeat(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name        string
+		initialized bool
+		deadline    time.Time
+		want        bool
+	}{
+		{"initializing", false, time.Now().Add(time.Minute), false},
+		{"no heartbeat", true, time.Time{}, false},
+		{"expired", true, time.Now().Add(-time.Second), false},
+		{"fresh", true, time.Now().Add(time.Minute), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Coordinator{initialized: tc.initialized, heartbeatDeadline: tc.deadline}
+			if got := c.Ready(ctx); got != tc.want {
+				t.Fatalf("Ready() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestHeartbeatElectionPersistsExactlyOneLiveMaster(t *testing.T) {
 	ctx := context.Background()

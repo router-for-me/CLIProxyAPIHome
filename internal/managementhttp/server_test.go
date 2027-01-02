@@ -14,8 +14,45 @@ import (
 	cpasdkapi "github.com/router-for-me/CLIProxyAPI/v8/sdk/api"
 	cpacoreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cpaconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
 	clustermanagement "github.com/router-for-me/CLIProxyAPIHome/internal/cluster/management"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/config"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 )
+
+func TestReadyzWithoutManagementKey(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	rt, errRuntime := home.NewRuntime(&config.Config{})
+	if errRuntime != nil {
+		t.Fatal(errRuntime)
+	}
+	var ready bool
+	built, errBuild := Build(filepath.Join(t.TempDir(), "config.yaml"), WithDatabaseManagement(DatabaseManagementOption{
+		Enabled: true, Repository: cluster.NewRepository(nil), Runtime: rt,
+		Ready: func() bool { return ready },
+	}))
+	if errBuild != nil {
+		t.Fatal(errBuild)
+	}
+	for _, tc := range []struct {
+		method string
+		ready  bool
+		code   int
+		body   string
+	}{
+		{http.MethodGet, false, http.StatusServiceUnavailable, `{"status":"not_ready"}`},
+		{http.MethodHead, false, http.StatusServiceUnavailable, ""},
+		{http.MethodGet, true, http.StatusOK, `{"status":"ready"}`},
+		{http.MethodHead, true, http.StatusOK, ""},
+	} {
+		ready = tc.ready
+		response := httptest.NewRecorder()
+		built.Engine.ServeHTTP(response, httptest.NewRequest(tc.method, "/readyz", nil))
+		if response.Code != tc.code || response.Body.String() != tc.body || response.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s /readyz (ready=%t): got %d %q %v", tc.method, ready, response.Code, response.Body.String(), response.Header())
+		}
+	}
+}
 
 func TestCORSMiddlewareMatchesCPAHeaders(t *testing.T) {
 	engine := gin.New()

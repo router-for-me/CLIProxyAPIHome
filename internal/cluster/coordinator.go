@@ -74,6 +74,8 @@ type Coordinator struct {
 	lastElectionSuccess time.Time
 	electionFailures    int
 	initialized         bool
+	retiring            bool
+	heartbeatDeadline   time.Time
 	homeIncarnation     HomeIncarnationID
 	observedHomes       HomeSet
 }
@@ -254,6 +256,17 @@ func (c *Coordinator) HomeIncarnation() (HomeIncarnationID, bool) {
 	return c.homeIncarnation, c.initialized
 }
 
+// Ready checks the server lifetime and the last published heartbeat locally.
+// Both leaders and followers can serve traffic.
+func (c *Coordinator) Ready(ctx context.Context) bool {
+	if c == nil || ctx == nil || ctx.Err() != nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.initialized && !c.retiring && time.Now().Before(c.heartbeatDeadline)
+}
+
 // RetireHomeIncarnation retires the initialized Home process incarnation.
 func (c *Coordinator) RetireHomeIncarnation(ctx context.Context) error {
 	if c == nil {
@@ -262,13 +275,15 @@ func (c *Coordinator) RetireHomeIncarnation(ctx context.Context) error {
 	if c.repo == nil {
 		return fmt.Errorf("cluster coordinator repository is nil")
 	}
-	c.mu.RLock()
-	incarnation := c.homeIncarnation
-	initialized := c.initialized
-	c.mu.RUnlock()
-	if !initialized {
+	c.mu.Lock()
+	if !c.initialized {
+		c.mu.Unlock()
 		return nil
 	}
+	// A heartbeat already in flight must not restore readiness during retirement.
+	c.retiring = true
+	incarnation := c.homeIncarnation
+	c.mu.Unlock()
 	return c.repo.RetireHomeIncarnation(ctx, incarnation)
 }
 
@@ -353,7 +368,12 @@ func (c *Coordinator) Start(ctx context.Context) error {
 
 func (c *Coordinator) runHeartbeatLoop(ctx context.Context, elections chan<- electionRequest) error {
 	ticker := time.NewTicker(c.heartbeatInterval)
-	defer ticker.Stop()
+	defer func() {
+		ticker.Stop()
+		c.mu.Lock()
+		c.heartbeatDeadline = time.Time{}
+		c.mu.Unlock()
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -637,9 +657,19 @@ func (c *Coordinator) heartbeatAndElect(ctx context.Context, home HomeIncarnatio
 }
 
 func (c *Coordinator) publishHeartbeat(ctx context.Context, home HomeIncarnationID) error {
-	return c.repo.heartbeatHomeIncarnation(ctx, home, &ClusterNodeRecord{
+	// Start the monotonic deadline before the write so database waits cannot
+	// extend local readiness beyond the heartbeat timeout.
+	deadline := time.Now().Add(c.heartbeatTimeout)
+	errHeartbeat := c.repo.heartbeatHomeIncarnation(ctx, home, &ClusterNodeRecord{
 		SecretHash: nodeSecretHash(c.node.Secret), ClientCount: node.GlobalRegistry().TotalCount(),
 	})
+	if errHeartbeat != nil {
+		deadline = time.Time{}
+	}
+	c.mu.Lock()
+	c.heartbeatDeadline = deadline
+	c.mu.Unlock()
+	return errHeartbeat
 }
 
 func (c *Coordinator) currentElectionEpoch() uint64 {

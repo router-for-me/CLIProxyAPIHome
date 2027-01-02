@@ -111,6 +111,7 @@ type ClusterManagementOption struct {
 	HeartbeatTimeout time.Duration
 	ForwardTLSConfig *tls.Config
 	QuotaRecollect   clustermanagement.QuotaRecollectTrigger
+	Ready            func() bool
 }
 
 type DatabaseManagementOption = ClusterManagementOption
@@ -528,6 +529,20 @@ func Build(configFilePath string, opts ...RouteOption) (*BuildResult, error) {
 	}
 	engine.Use(gin.Recovery())
 	engine.Use(corsMiddleware())
+
+	// Keep load balancer probes available even when management is disabled.
+	engine.Match([]string{http.MethodGet, http.MethodHead}, "/readyz", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		code, status := http.StatusServiceUnavailable, "not_ready"
+		if clusterOpt != nil && clusterOpt.Ready != nil && clusterOpt.Ready() {
+			code, status = http.StatusOK, "ready"
+		}
+		if c.Request.Method == http.MethodHead {
+			c.Status(code)
+			return
+		}
+		c.JSON(code, gin.H{"status": status})
+	})
 
 	if clusterEnabled {
 		registerManagementControlPanelRoutes(engine, func(assetName string) gin.HandlerFunc {
