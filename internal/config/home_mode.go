@@ -17,7 +17,10 @@ func ApplyHomeRuntimeScalars(root map[string]any) {
 	if _, exists := root["disable-cooling"]; !exists {
 		root["disable-cooling"] = false
 	}
-	root["ws-auth"] = false
+	// Normalize the compatibility switch without recreating a deleted setting.
+	if _, exists := root["ws-auth"]; exists {
+		root["ws-auth"] = false
+	}
 	if oauth, changed, errScope := UpdateOAuthScope(root["oauth"], "ws-auth", false); errScope == nil && changed {
 		root["oauth"] = oauth
 	}

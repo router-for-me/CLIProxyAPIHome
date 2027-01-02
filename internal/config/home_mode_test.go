@@ -79,8 +79,27 @@ func TestApplyHomeRuntimeScalarsPreservesDisableCooling(t *testing.T) {
 
 	emptyRoot := map[string]any{}
 	ApplyHomeRuntimeScalars(emptyRoot)
-	if emptyRoot["usage-statistics-enabled"] != true || emptyRoot["disable-cooling"] != false || emptyRoot["ws-auth"] != false {
-		t.Fatalf("empty Home root invariants = %#v, want usage=true disable-cooling=false ws-auth=false", emptyRoot)
+	if emptyRoot["usage-statistics-enabled"] != true || emptyRoot["disable-cooling"] != false {
+		t.Fatalf("empty Home root invariants = %#v, want usage=true disable-cooling=false", emptyRoot)
+	}
+	if _, exists := emptyRoot["ws-auth"]; exists {
+		t.Fatal("Home added an omitted ws-auth setting")
+	}
+}
+
+func TestApplyHomeRuntimeScalarsScopedWebsocketAuth(t *testing.T) {
+	for _, value := range []bool{false, true} {
+		root := map[string]any{"oauth": map[string]any{"providers": map[string]any{
+			"aistudio": map[string]any{"ws-auth": value},
+		}}}
+		ApplyHomeRuntimeScalars(root)
+		if _, exists := root["ws-auth"]; exists {
+			t.Fatal("a scoped setting added a legacy ws-auth key")
+		}
+		providers := root["oauth"].(map[string]any)["providers"].(map[string]any)
+		if providers["aistudio"].(map[string]any)["ws-auth"] != false {
+			t.Fatalf("scoped ws-auth=%t was not normalized to false", value)
+		}
 	}
 }
 

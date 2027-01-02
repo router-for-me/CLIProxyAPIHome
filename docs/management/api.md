@@ -766,7 +766,9 @@ JSON writes preserve omitted TURN `username`/`credential` values only when the n
 
 The read-only paths are `credentials/concurrency/lifecycle-config-revision`, `credentials/concurrency/observation-barrier-revision`, and `plugins/auth-revision`. Preserve their current presence and value when replacing a containing object. Setting or removing them directly is rejected.
 
-Home normalizes `observability.usage.usage-statistics-enabled` to `true`. The legacy `oauth.providers.aistudio.ws-auth` switch is normalized to `false` for compatibility and is omitted from the configuration sent to CPA. CPA does not expose `/v1/ws` in Home mode. `routing.cooldown.disable-cooling` remains Home's local scheduling policy.
+Home normalizes `observability.usage.usage-statistics-enabled` to `true`. `routing.cooldown.disable-cooling` remains Home's local scheduling policy.
+
+The legacy `oauth.providers.aistudio.ws-auth` switch is optional. Home normalizes an explicit value to `false` and leaves the field absent after deletion. When deleting the line in `config.yaml`, a blank parent is removed only if its sole setting was `ws-auth`. Home never sends this switch to CPA, which does not expose `/v1/ws` in Home mode.
 
 Downstream CPA configuration independently forces local CPA cooling off. `server.port` configures CPA, and running CPA processes need a restart to rebind. Home's listener still uses `-addr` or `cluster.yaml` / `node.port`. `oauth.auth-dir` remains an import/export path, not a runtime file-write destination.
 
@@ -5139,7 +5141,7 @@ These fields supplement the reference above. Settings under `oauth.providers` ap
 | `routing.cooldown.save-cooldown-status` | boolean | CPA compatibility setting. Home runtime cooldown state is database-backed. |
 | `routing.cooldown.status-code` | integer | HTTP status used by CPA for cooldown responses (400–599, default 429). |
 | `routing.cooldown.transient-error-cooldown-seconds` | integer | CPA transient-error cooldown setting carried with configuration. |
-| `oauth.providers.aistudio.ws-auth` | boolean | Compatibility only. Normalized to `false`, never distributed to CPA. `/v1/ws` is unavailable in Home mode. |
+| `oauth.providers.aistudio.ws-auth` | boolean | Optional compatibility setting. Normalized to `false` when present, never distributed to CPA. `/v1/ws` is unavailable in Home mode. |
 | `oauth.request-scoped-errors` | provider-to-rule-array object | OAuth request-scoped error overrides. |
 | `upstream.codex.disable-codex-cloaking` | boolean | Disables forcing official identity headers for Codex OAuth and API-key requests. |
 | `upstream.codex.stream-bootstrap-buffering` | boolean | Buffers pre-generation frames to allow failover before committing a stream. Default `false`. |
