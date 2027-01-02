@@ -180,11 +180,7 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 		return
 	}
 	if strings.EqualFold(session.Status, "complete") {
-		result := gin.H{"status": "ok"}
-		if session.AuthID != "" {
-			result["auth_id"] = session.AuthID
-		}
-		c.JSON(http.StatusOK, result)
+		h.respondCompletedOAuthStatus(c, session)
 		return
 	}
 	if strings.EqualFold(session.Status, "error") {

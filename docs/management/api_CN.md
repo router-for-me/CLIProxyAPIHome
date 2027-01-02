@@ -1934,7 +1934,7 @@ Authorization: Bearer <management-key>
 ```
 
 1. 打开完整的 `url`，登录原账号。Codex、Claude、Antigravity、xAI、Devin 和 Google AI Ultra 走[浏览器回调](#getpost-oauthcallback)。Copilot、Meta、Kimi 和 Kimi AI 使用设备授权，按提示输入 `user_code`。返回 `expires_in` 时请在指定秒数内完成。
-2. 轮询 `GET /oauth/status?state=example-state`，直到返回 `ok` 或 `error`。成功保存后会返回 `{"status":"ok","auth_id":"8c7dc270-60cd-44ba-9e30-ace4ca74a563"}`。如需取消，调用 `DELETE /oauth/session?state=example-state`。
+2. 轮询 `GET /oauth/status?state=example-state`，直到返回 `ok` 或 `error`。成功保存后会返回 `{"status":"ok","auth_id":"8c7dc270-60cd-44ba-9e30-ace4ca74a563","auth_ids":["8c7dc270-60cd-44ba-9e30-ace4ca74a563"]}`。如需取消，调用 `DELETE /oauth/session?state=example-state`。
 3. 重新读取凭证确认当前是否可调度。原 ID、归属、代理绑定、配置、手动停用状态及独立冷却都会保留。Codex 重新登录更新主授权，保留独立的 SIWC 授权。
 
 **Kimi 和 Kimi AI** 与 CPA 独立版一样，支持在原域名下重新登录。`kimi.com` 和 `kimi.ai` 不能互换。启动响应包含 `"flow":"device"`，验证码可能已包含在链接中。两者缺少稳定账号标识，Home 无法确认两次登录属于同一账号。请在设备授权页面确认所用账号，成功后新授权将替换原凭证的授权。已绑定私有凭证的授权不能用于公共凭证。
@@ -2043,9 +2043,17 @@ Kimi、Kimi AI、Meta 和 Copilot 使用设备授权，无需提交此回调。�
 | `error` | `Authentication failed` |
 | `error` | `unknown or expired state` |
 
-未知或已过期的状态 Token 会返回错误，不再被视为已完成。已完成会话会作为短期删除标记保留，使最后一次轮询能够返回 `{ "status": "ok" }`。删除标记过期后，同一状态会按未知状态处理。
+未知或已过期的状态 Token 会返回错误，不再被视为已完成。已完成会话会作为短期删除标记保留，使最后一次轮询能够返回成功状态和已保存的凭证 ID。删除标记过期后，同一状态会按未知状态处理。
 
-对于插件 OAuth 会话，Home 会轮询已加载的插件。插件返回成功后，Home 将凭证写入数据库，注册该凭证的模型，结束 OAuth 会话并返回 `{"status":"ok"}`。
+对于插件 OAuth 会话，Home 会轮询已加载的插件。插件返回成功后，Home 将凭证写入数据库，注册该凭证的模型，结束 OAuth 会话，并返回成功状态和已保存的凭证 ID。
+
+登录完成后，响应包含本次保存的凭证 ID：
+
+```json
+{ "status": "ok", "auth_id": "credential-uuid", "auth_ids": ["credential-uuid"] }
+```
+
+`auth_ids` 包含本次登录保存的所有凭证 ID。仅保存一个凭证时，响应还包含 `auth_id`；插件登录保存多个凭证时省略该字段。这些 ID 可直接用作渠道组明细的 `auth_id`。Home 在保存凭证的同一数据库事务中写入结果，因此后续轮询和其他 Home 节点会返回相同的 ID，直到完成记录的一分钟有效期结束。未传 `state`、等待中或失败的登录以及旧的完成记录不返回凭证 ID。完成记录只保留凭证 ID，不保留 PKCE 或 Token 数据。
 
 未传 `state` 时返回 `200 {"status":"ok"}`，不能据此确认登录成功。已取消的会话返回 `200 {"status":"error","error":"Authentication cancelled"}`。状态格式不合法时返回 `400`。
 

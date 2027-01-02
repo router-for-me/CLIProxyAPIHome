@@ -1,7 +1,6 @@
 package management
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -228,6 +228,9 @@ func runDevinReauthorization(t *testing.T, account string) {
 	}
 	if status["status"] != "ok" || status["auth_id"] != "existing" {
 		t.Fatalf("unexpected login result: %v", status["status"])
+	}
+	if ids, ok := status["auth_ids"].([]any); !ok || len(ids) != 1 || ids[0] != "existing" {
+		t.Fatalf("auth_ids = %v, want only the renewed credential", status["auth_ids"])
 	}
 	if errList != nil || len(auths) != 1 || auths[0].ID != "existing" || auths[0].Metadata["note"] != "operator" || !strings.Contains(stringFromAny(auths[0].Metadata["session_token"]), "fixture-new") {
 		t.Fatalf("browser login did not update only the selected grant: %v", errList)

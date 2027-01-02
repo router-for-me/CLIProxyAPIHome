@@ -2,7 +2,6 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/cluster"
@@ -110,12 +110,15 @@ waitForCompletion:
 		Status string
 		ID     string `json:"auth_id"`
 	}
-	if errDecode := json.Unmarshal(rec.Body.Bytes(), &status); errDecode != nil || rec.Code != http.StatusOK || status.Status != "ok" || status.ID != id {
+	if errDecode := json.Unmarshal(rec.Body.Bytes(), &status); errDecode != nil || rec.Code != http.StatusOK || status.Status != "ok" {
 		t.Fatal("OAuth status did not report completion")
 	}
 	auths, err := repo.ListAuths(t.Context())
 	if err != nil || len(auths) != 1 || auths[0].Provider != "copilot" || (id != "" && auths[0].ID != id) {
 		t.Fatal("missing Copilot record after transactional completion")
+	}
+	if status.ID != auths[0].ID {
+		t.Fatalf("auth_id = %q, want the saved credential %q", status.ID, auths[0].ID)
 	}
 	_, hasExpiry := auths[0].ExpirationTime()
 	meta := auths[0].Metadata

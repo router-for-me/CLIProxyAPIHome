@@ -1941,7 +1941,7 @@ Authorization: Bearer <management-key>
 ```
 
 1. Open the full `url` and sign in to the same account. For Codex, Claude, Antigravity, xAI, Devin and Google AI Ultra, submit the redirect through [the browser callback](#getpost-oauthcallback). Copilot, Meta, Kimi and Kimi AI use device authorization. Enter `user_code` when prompted. Honor `expires_in` when present.
-2. Poll `GET /oauth/status?state=example-state` until `ok` or `error`. A successful save returns `{"status":"ok","auth_id":"8c7dc270-60cd-44ba-9e30-ace4ca74a563"}`. Use `DELETE /oauth/session?state=example-state` to cancel.
+2. Poll `GET /oauth/status?state=example-state` until `ok` or `error`. A successful save returns `{"status":"ok","auth_id":"8c7dc270-60cd-44ba-9e30-ace4ca74a563","auth_ids":["8c7dc270-60cd-44ba-9e30-ace4ca74a563"]}`. Use `DELETE /oauth/session?state=example-state` to cancel.
 3. Reload the credential to check routing availability. The same ID, ownership, proxy assignment, settings, manual disablement and independent cooldowns survive. A Codex login renews the primary grant and preserves the separate SIWC grant.
 
 **Kimi and Kimi AI** support same-domain sign-in as in standalone CPA. A credential cannot switch between `kimi.com` and `kimi.ai`. The start response includes `"flow":"device"` and the link may already contain the code. Neither provider supplies a stable account ID, so Home cannot confirm that both logins belong to the same account. Check the account on the device authorization page. A successful login replaces the grant on the existing credential. Home rejects a grant already bound to a private credential.
@@ -2048,9 +2048,17 @@ For a [targeted login](#post-credentialscredential_idreauthorize), pass the retu
 | `error` | `Authentication failed` |
 | `error` | `unknown or expired state` |
 
-Unknown or expired state tokens return an error instead of being treated as completed. Completed sessions remain available as short-lived tombstones so the final poll can return `{ "status": "ok" }`. After the tombstone expires, the same state is treated as unknown.
+Unknown or expired state tokens return an error instead of being treated as completed. Completed sessions remain available as short-lived tombstones so the final poll can return success with the saved credential IDs. After the tombstone expires, the same state is treated as unknown.
 
-For plugin OAuth sessions, this route polls the Home-loaded plugin. When the plugin returns success, Home converts the returned auth data into database-backed auth records, registers models for the auths, completes the OAuth session, and then returns `{ "status": "ok" }`.
+For plugin OAuth sessions, this route polls the Home-loaded plugin. When the plugin returns success, Home converts the returned auth data into database-backed auth records, registers models for the auths, completes the OAuth session, and then returns success with the saved credential IDs.
+
+A completed login returns the IDs of the credentials it saved:
+
+```json
+{ "status": "ok", "auth_id": "credential-uuid", "auth_ids": ["credential-uuid"] }
+```
+
+`auth_ids` lists every credential saved by that login. `auth_id` is present only when exactly one was saved, so a plugin login that saves several omits it. These IDs can be used as channel group detail `auth_id` values. Home stores the result in the same database transaction as the credentials, so later polls and other Home nodes return the same IDs until the one-minute completion record expires. A missing state, pending logins, failed logins and older completion records return no IDs. Completion records keep only credential IDs, with PKCE and token data cleared.
 
 A missing `state` returns `200 {"status":"ok"}` and does not verify a login. A cancelled session returns `200 {"status":"error","error":"Authentication cancelled"}`. Invalid state syntax returns `400`.
 
