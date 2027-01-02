@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPIHome/internal/proxyutil"
 	"gorm.io/gorm"
 )
 
@@ -136,7 +137,8 @@ func (a *RuntimeAdapter) VerifyPrivateDispatch(ctx context.Context, key string, 
 		return ErrProxyUnavailable
 	}
 	p, errProxy := privateKeyProxy(a.repo.db.WithContext(ctx), key, *auth.OwnerUserID, auth.ID)
-	if errProxy != nil || p.ID != auth.PoolProxyID || p.ProxyURL != auth.ProxyURL {
+	if errProxy != nil || p.ID != auth.PoolProxyID ||
+		proxyutil.NormalizeURL(p.ProxyURL) != proxyutil.NormalizeURL(auth.ProxyURL) {
 		return ErrProxyUnavailable
 	}
 	return nil

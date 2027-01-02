@@ -230,7 +230,7 @@ func proxyPoolResponse(record *cluster.ProxyPoolRecord, o cluster.ProxyOccupancy
 		"consecutive_failures": record.ConsecutiveFailures, "failure_threshold": record.FailureThreshold,
 		"check_interval_seconds": record.CheckIntervalSeconds,
 		"name":                   record.Name,
-		"proxy_url":              record.ProxyURL,
+		"proxy_url":              proxyutil.NormalizeURL(record.ProxyURL),
 		"enabled":                record.Enabled,
 		"scope":                  record.Scope,
 		"priority":               record.Priority,

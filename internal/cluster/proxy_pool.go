@@ -160,6 +160,10 @@ func (r *Repository) PatchProxyPoolItems(ctx context.Context, ids []string, patc
 	if len(ids) > 1 && patch.ProxyURL != nil {
 		return nil, fmt.Errorf("update proxy addresses individually")
 	}
+	if patch.ProxyURL != nil {
+		normalized := proxyutil.NormalizeURL(*patch.ProxyURL)
+		patch.ProxyURL = &normalized
+	}
 	updates, errValidate := proxyPoolPatchUpdates(patch)
 	if errValidate != nil {
 		return nil, errValidate
@@ -176,9 +180,10 @@ func (r *Repository) PatchProxyPoolItems(ctx context.Context, ids []string, patc
 		cancel := patch.Enabled != nil && !*patch.Enabled
 		for i := range records {
 			record := &records[i]
-			raw, capacity := record.ProxyURL, record.MaxUsers
+			current := proxyutil.NormalizeURL(record.ProxyURL)
+			raw, capacity := current, record.MaxUsers
 			if patch.ProxyURL != nil {
-				raw = strings.TrimSpace(*patch.ProxyURL)
+				raw = *patch.ProxyURL
 			}
 			if patch.MaxUsers != nil {
 				capacity = *patch.MaxUsers
@@ -186,6 +191,7 @@ func (r *Repository) PatchProxyPoolItems(ctx context.Context, ids []string, patc
 			if capacity > 0 && !proxyutil.ValidSOCKS5(raw) {
 				return ErrInvalidSOCKS5
 			}
+			addressChanged := raw != current
 			var assigned []AuthRecord
 			if raw != record.ProxyURL {
 				var errRead error
@@ -193,7 +199,7 @@ func (r *Repository) PatchProxyPoolItems(ctx context.Context, ids []string, patc
 				if errRead != nil {
 					return errRead
 				}
-				if len(assigned) > 0 {
+				if len(assigned) > 0 && addressChanged {
 					if !proxyutil.ValidSOCKS5(raw) {
 						return ErrInvalidSOCKS5
 					}
@@ -208,9 +214,9 @@ func (r *Repository) PatchProxyPoolItems(ctx context.Context, ids []string, patc
 						return ErrProxyCapacity
 					}
 				}
-				cancel = true
 			}
-			if (capacity > 0 || len(assigned) > 0) && (raw != record.ProxyURL || record.MaxUsers == 0) {
+			enablingCapacity := record.MaxUsers == 0 && capacity > 0
+			if enablingCapacity || (addressChanged && (capacity > 0 || len(assigned) > 0)) {
 				// Scan the existing pool once, even when opting a whole legacy batch in.
 				if counts == nil {
 					var errCount error
@@ -224,12 +230,19 @@ func (r *Repository) PatchProxyPoolItems(ctx context.Context, ids []string, patc
 					return fmt.Errorf("duplicate proxy")
 				}
 			}
-			if raw != record.ProxyURL {
-				for j := range assigned {
-					if errSync := storeCredentialProxy(tx, &assigned[j], record.ID, raw, now); errSync != nil {
-						return errSync
-					}
+			for j := range assigned {
+				if errSync := storeCredentialProxy(tx, &assigned[j], record.ID, raw, now); errSync != nil {
+					return errSync
 				}
+			}
+			if patch.ProxyURL == nil && current != record.ProxyURL {
+				// Normalize legacy URLs per row, outside the shared batch updates.
+				if errNormalize := tx.Model(record).UpdateColumn("proxy_url", current).Error; errNormalize != nil {
+					return errNormalize
+				}
+			}
+			if addressChanged {
+				cancel = true
 				updates["last_tested_at"], updates["last_test_result"] = nil, ProxyPoolTestResultUntested
 				updates["consecutive_failures"], updates["health_status"] = 0, ProxyPoolTestResultUntested
 				updates["next_check_at"] = nil
@@ -304,7 +317,7 @@ func normalizeProxyPoolUpdate(update ProxyPoolUpdate) (ProxyPoolUpdate, error) {
 	normalized := ProxyPoolUpdate{
 		MaxUsers: update.MaxUsers, FailureThreshold: update.FailureThreshold, CheckIntervalSeconds: update.CheckIntervalSeconds,
 		Name:     strings.TrimSpace(update.Name),
-		ProxyURL: strings.TrimSpace(update.ProxyURL),
+		ProxyURL: proxyutil.NormalizeURL(update.ProxyURL),
 		Enabled:  update.Enabled,
 		Scope:    strings.ToLower(strings.TrimSpace(update.Scope)),
 		Priority: update.Priority,
@@ -361,7 +374,7 @@ func proxyPoolPatchUpdates(patch ProxyPoolPatch) (map[string]any, error) {
 		updates["name"] = name
 	}
 	if patch.ProxyURL != nil {
-		proxyURL := strings.TrimSpace(*patch.ProxyURL)
+		proxyURL := *patch.ProxyURL
 		if proxyURL == "" {
 			return nil, fmt.Errorf("proxy_url is required")
 		}

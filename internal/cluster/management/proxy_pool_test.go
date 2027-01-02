@@ -157,9 +157,9 @@ func TestProxyPoolDefaultMaxUsers(t *testing.T) {
 	router.POST(path, handler.CreateProxyPoolItem)
 	router.POST(path+"/import", handler.ImportProxyPoolItems)
 	for _, req := range []struct{ target, body string }{
-		{path, `{"name":"default","proxy_url":"socks5://192.0.2.1:1080"}`},
+		{path, `{"name":"default","proxy_url":"socks5://192.0.2.1:1080/"}`},
 		{path, `{"name":"paused","proxy_url":"socks5h://192.0.2.2:1080","max_users":0}`},
-		{path + "/import", `{"lines":["socks5h://192.0.2.3:1080","socks5://192.0.2.4:1080"]}`},
+		{path + "/import", `{"lines":["socks5h://192.0.2.3:1080/","socks5://192.0.2.4:1080"]}`},
 		{path + "/import", `{"lines":["socks5://192.0.2.5:1080"],"max_users":0}`},
 	} {
 		resp := performUserManagementRequest(t, router, http.MethodPost, req.target, req.body)

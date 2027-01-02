@@ -23,12 +23,13 @@ var ErrReauthorizationUnsupported = errors.New("credential does not support OAut
 // OAuthReauthorization is derived from the database, never from callback data.
 // Only the ID, pool assignment and digest are persisted in the login session.
 type OAuthReauthorization struct {
-	Provider  string `json:"-"`
-	AuthID    string `json:"-"`
-	ProxyURL  string `json:"-"`
-	proxyID   string
-	digest    string
-	sdkTarget grants.OAuthReauthorizationTarget
+	Provider        string `json:"-"`
+	AuthID          string `json:"-"`
+	ProxyURL        string `json:"-"`
+	proxyID         string
+	digest          string
+	alternateDigest string
+	sdkTarget       grants.OAuthReauthorizationTarget
 }
 
 // MatchesReauthorizationProvider checks optional provider, domain and channel
@@ -93,7 +94,8 @@ func prepareReauthorization(tx *gorm.DB, a *coreauth.Auth) (*OAuthReauthorizatio
 			return nil, errGlobal
 		}
 	}
-	if _, errProxy := proxyutil.Parse(proxyURL); errProxy != nil {
+	proxy, errProxy := proxyutil.Parse(proxyURL)
+	if errProxy != nil {
 		return nil, ErrProxyUnavailable
 	}
 	// Bind only the grant and routing identity. Usage, quota, operator settings
@@ -102,14 +104,39 @@ func prepareReauthorization(tx *gorm.DB, a *coreauth.Auth) (*OAuthReauthorizatio
 	if a.Provider == "antigravity" {
 		view = a.AntigravityCredential()
 	}
-	raw, errMarshal := json.Marshal([]any{a.ID, a.Provider, a.OwnerUserID, a.CredentialIdentityVersion,
-		target, sdk.AuthGrantFingerprint(view), coreauth.AccessTokenSHA256(a),
-		a.PoolProxyID, a.ProxyURL, proxyURL, a.LastRefreshedAt.UTC()})
-	if errMarshal != nil {
-		return nil, errMarshal
+	fingerprint, tokenHash := sdk.AuthGrantFingerprint(view), coreauth.AccessTokenSHA256(a)
+	bindingDigest := func(effective string) (string, error) {
+		// Inherited routes keep an empty explicit URL in both spellings.
+		var explicit string
+		if a.ProxyURL != "" {
+			explicit = effective
+		}
+		raw, errMarshal := json.Marshal([]any{a.ID, a.Provider, a.OwnerUserID, a.CredentialIdentityVersion,
+			target, fingerprint, tokenHash, a.PoolProxyID, explicit, effective, a.LastRefreshedAt.UTC()})
+		if errMarshal != nil {
+			return "", errMarshal
+		}
+		return hashValue(string(raw)), nil
 	}
-	return &OAuthReauthorization{Provider: a.Provider, AuthID: a.ID, ProxyURL: proxyURL,
-		proxyID: a.PoolProxyID, digest: hashValue(string(raw)), sdkTarget: target}, nil
+	// Older nodes verify only the digest of the URL as stored.
+	digest, errDigest := bindingDigest(proxyURL)
+	if errDigest != nil {
+		return nil, errDigest
+	}
+	result := &OAuthReauthorization{Provider: a.Provider, AuthID: a.ID, ProxyURL: proxyURL,
+		proxyID: a.PoolProxyID, digest: digest, sdkTarget: target}
+	// Accept the other spelling if a SOCKS root was added or removed mid-login.
+	if root := proxy.Raw + "/"; proxyutil.NormalizeURL(root) == proxy.Raw {
+		alternate := root
+		if proxyURL == root {
+			alternate = proxy.Raw
+		}
+		result.alternateDigest, errDigest = bindingDigest(alternate)
+		if errDigest != nil {
+			return nil, errDigest
+		}
+	}
+	return result, nil
 }
 
 // PublicOAuthTarget deliberately makes another user's credential indistinguishable
@@ -133,7 +160,7 @@ func (r *Repository) PublicOAuthTarget(ctx context.Context, id string) (*OAuthRe
 		if errProxy != nil {
 			return nil, errProxy
 		}
-		if p.ProxyURL != a.ProxyURL {
+		if proxyutil.NormalizeURL(p.ProxyURL) != proxyutil.NormalizeURL(a.ProxyURL) {
 			return nil, ErrProxyUnavailable
 		}
 	}
@@ -170,7 +197,11 @@ func (t *OAuthReauthorization) Matches(s *OAuthSessionRecord) bool {
 		provider = name
 	}
 	data, errData := OAuthSessionData(s)
-	return errData == nil && s.Provider == provider && data[oauthBindingKey] == t.digest
+	if errData != nil || s.Provider != provider {
+		return false
+	}
+	digest, ok := data[oauthBindingKey].(string)
+	return ok && digest != "" && (digest == t.digest || digest == t.alternateDigest)
 }
 
 // CompletePublicOAuthReauthorization commits the grant, change event and
