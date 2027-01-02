@@ -111,6 +111,8 @@ func parseXAISubscription(body []byte) (xaiSubscription, error) {
 	switch key {
 	case "", "free", "none":
 		return xaiSubscription{entitlement: xaiEntitlementFree, plan: &cluster.QuotaPlan{Name: "Free"}}, nil
+	case "grokpro":
+		plan = &cluster.QuotaPlan{Name: "Grok Pro", Premium: true}
 	case "supergrok":
 		plan = &cluster.QuotaPlan{Name: "SuperGrok"}
 	case "supergrokplus":
