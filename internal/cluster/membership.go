@@ -64,8 +64,26 @@ func (r *Repository) ClassifyConnection(ctx context.Context, fingerprint string,
 	}
 	ctx, cancel := context.WithTimeout(contextOrBackground(ctx), lifecycleTransactionBudget)
 	defer cancel()
+	pool := postgresHomeWritePool(db)
+	if pool != nil && home.StartedAt.Nanosecond()%1000 == 0 {
+		slot, key := r.participationHint(fingerprint, home)
+		if slot.Load() == key {
+			if errClassify := registerParticipationPostgres(ctx, db, pool, &lifetime); errClassify != nil {
+				return ConnectionLifetime{}, errClassify
+			}
+			if !lifetime.Controlled {
+				slot.CompareAndSwap(key, 0)
+			}
+			return lifetime, nil
+		}
+	}
+	lookup := db.WithContext(ctx).Where("certificate_fingerprint = ?", fingerprint)
+	if pool != nil {
+		// A cold or foreign socket does not need the full lifecycle record.
+		lookup = lookup.Select("state, home_ip, home_port, home_started_at, connected_at, cpa_heartbeat_timeout")
+	}
 	member := CPANodeMembershipRecord{}
-	errFirst := db.WithContext(contextOrBackground(ctx)).Where("certificate_fingerprint = ?", fingerprint).First(&member).Error
+	errFirst := lookup.First(&member).Error
 	if errors.Is(errFirst, gorm.ErrRecordNotFound) {
 		return lifetime, nil
 	}
@@ -81,6 +99,9 @@ func (r *Repository) ClassifyConnection(ctx context.Context, fingerprint string,
 	lifetime.Controlled = true
 	if errParticipation := r.RecordParticipation(ctx, lifetime); errParticipation != nil {
 		return ConnectionLifetime{}, errParticipation
+	}
+	if pool != nil {
+		r.noteParticipation(fingerprint, home)
 	}
 	return lifetime, nil
 }
@@ -114,6 +135,9 @@ func (r *Repository) SubscribeMembership(ctx context.Context, request SubscribeM
 	// a takeover, a nested transaction, or an ambiguous commit.
 	for attempt := 0; ; attempt++ {
 		member, lockConflict, errSubscribe := subscribeMembershipAttempt(ctx, db, request)
+		if errSubscribe == nil && postgresHomeWritePool(db) != nil {
+			r.noteParticipation(request.Fingerprint, request.Home)
+		}
 		if !lockConflict || attempt != 0 || request.Takeover || postgresHomeWritePool(db) == nil {
 			return member, errSubscribe
 		}
@@ -270,6 +294,9 @@ func (r *Repository) RecordParticipation(ctx context.Context, lifetime Connectio
 	fingerprint := strings.TrimSpace(lifetime.Fingerprint)
 	if fingerprint == "" || lifetime.ConnectedAt.IsZero() || strings.TrimSpace(lifetime.Home.IP) == "" || lifetime.Home.Port <= 0 || lifetime.Home.StartedAt.IsZero() {
 		return fmt.Errorf("membership participation lifetime is invalid")
+	}
+	if pool := postgresHomeWritePool(db); pool != nil {
+		return registerParticipationPostgres(ctx, db, pool, &lifetime)
 	}
 	ctx, cancel := lifecycleTransactionContext(ctx)
 	defer cancel()

@@ -27,6 +27,7 @@ import (
 
 type Repository struct {
 	db                       *gorm.DB
+	participationHints       atomic.Pointer[participationHints]
 	publicCatalog            atomic.Pointer[publicCatalogSnapshot]
 	pluginSyncConfig         atomic.Pointer[pluginSyncConfigSnapshot]
 	cpaSnapshotMu            sync.Mutex
