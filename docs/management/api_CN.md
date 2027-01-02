@@ -2918,7 +2918,7 @@ xAI 在单次探测超时内并行查询的三个 Grok CLI 接口分别为计费
 | `/config/api-keys/meta` | `meta` |
 | `/config/api-keys/openai-compatibility` | `openai-compatible-<小写组名>`（例如 `openai-compatible-copilot`） |
 
-所有路径支持 `GET`、`PUT`、`PATCH` 和 `DELETE`。`GET` 直接返回分组数组。`PUT` 和 `PATCH` 都替换该家族的整个数组，不追加元素，也不按下标修改单个 Key。`DELETE` 移除家族并清空该供应商的密钥记录。也可提交 `[]` 清空列表。删除单个 Key 时，需提交保留其他 Key 及其 `id` 的完整家族列表。成功响应为 `{"status":"ok","config-version":8}`。
+所有路径支持 `GET`、`PUT`、`PATCH` 和 `DELETE`。`GET` 直接返回分组数组。`PUT` 和 `PATCH` 都替换该家族的整个数组，不追加元素，也不按下标修改单个 Key。`DELETE` 移除家族并清空该供应商的密钥记录。也可提交 `[]` 清空列表。删除单个 Key 时，需提交保留其他 Key 及其 `id` 的完整家族列表。仍设有并发限制或仍有已准入请求的 Key 不能删除，写入会返回 `422 invalid_credential`。应先通过 `PATCH /credentials/:credential_id/concurrency-policy` 清除其限制，并等待请求完成。成功响应为 `{"status":"ok","config-version":8}`。
 
 JSON 读取会为每个 Key 附加只读的 `auth_index`，值等于该 Key 的凭证 `id`。无 Key 的 `openai-compatibility` 分组则附加在分组上。它就是 `/requests/api-call` 接受的 `auth_index` 选择器，与 CPA 的 v8 配置读取一致。`GET /config.yaml` 不包含该字段。写入时会从分组和 Key 上移除 `auth_index` 与 `auth-index`，因此读取结果可以原样写回。
 

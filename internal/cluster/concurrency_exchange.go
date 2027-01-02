@@ -24,23 +24,29 @@ type CredentialConcurrencyExchangePolicy struct {
 // ConcurrencyCredentialReferenceChecker prevents replacement of credentials still used by limiter state.
 type ConcurrencyCredentialReferenceChecker struct{}
 
-// HasCredentialReferences reports whether a policy or dynamic counter still uses a credential.
+// HasCredentialReferences reports whether a credential still has an active concurrency limit or
+// admitted requests. Policies without a limit and idle counters are kept but do not block removal.
 func (ConcurrencyCredentialReferenceChecker) HasCredentialReferences(ctx context.Context, tx *gorm.DB, credentialID string) (bool, error) {
 	if tx == nil {
 		return false, fmt.Errorf("database connection is nil")
 	}
-	var policyCount int64
-	if errCount := tx.WithContext(contextOrBackground(ctx)).Model(&CredentialConcurrencyPolicyRecord{}).Where("credential_id = ?", credentialID).Count(&policyCount).Error; errCount != nil {
-		return false, errCount
+	for _, reference := range []struct {
+		model     any
+		condition string
+	}{
+		{&CredentialConcurrencyPolicyRecord{}, "credential_id = ? AND max_in_flight IS NOT NULL"},
+		{&CredentialConcurrencyModelPolicyRecord{}, "credential_id = ?"},
+		{&CredentialConcurrencyCounterRecord{}, "credential_id = ? AND active_count <> 0"},
+	} {
+		var count int64
+		if errCount := tx.WithContext(contextOrBackground(ctx)).Model(reference.model).Where(reference.condition, credentialID).Count(&count).Error; errCount != nil {
+			return false, errCount
+		}
+		if count != 0 {
+			return true, nil
+		}
 	}
-	if policyCount != 0 {
-		return true, nil
-	}
-	var counterCount int64
-	if errCount := tx.WithContext(contextOrBackground(ctx)).Model(&CredentialConcurrencyCounterRecord{}).Where("credential_id = ?", credentialID).Count(&counterCount).Error; errCount != nil {
-		return false, errCount
-	}
-	return counterCount != 0, nil
+	return false, nil
 }
 
 // ListCredentialConcurrencyPolicies returns all stored policy rows, including inactive rows retained for identity safety.

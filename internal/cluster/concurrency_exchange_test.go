@@ -248,18 +248,42 @@ func TestExportLocalStateConcurrentPolicyMutationKeepsSerializedPoliciesResolvab
 	}
 }
 
-func TestConcurrencyCredentialReferenceCheckerIncludesCounters(t *testing.T) {
-	ctx := context.Background()
-	repo := newCredentialFoundationTestRepository(t)
-	if errCreate := repo.db.Create(&CredentialConcurrencyCounterRecord{CredentialID: "cred-1", Model: "gpt", CertificateFingerprint: "fingerprint", UpdatedAt: databaseTestTime}).Error; errCreate != nil {
-		t.Fatal(errCreate)
+func TestConcurrencyCredentialReferenceChecker(t *testing.T) {
+	limit := int64(2)
+	counter := func(active int64) any {
+		return &CredentialConcurrencyCounterRecord{CredentialID: "cred-1", Model: "gpt", CertificateFingerprint: "fingerprint", ActiveCount: active, UpdatedAt: databaseTestTime}
 	}
-	referenced, errReferences := (ConcurrencyCredentialReferenceChecker{}).HasCredentialReferences(ctx, repo.db, "cred-1")
-	if errReferences != nil {
-		t.Fatal(errReferences)
+	policy := func(maxInFlight *int64) any {
+		return &CredentialConcurrencyPolicyRecord{CredentialID: "cred-1", MaxInFlight: maxInFlight, Version: 1, EffectiveAt: databaseTestTime}
 	}
-	if !referenced {
-		t.Fatal("counter-only credential was not treated as referenced")
+	for _, testCase := range []struct {
+		name    string
+		records []any
+		want    bool
+	}{
+		{name: "no records"},
+		{name: "total limit", records: []any{policy(&limit)}, want: true},
+		{name: "model limit", records: []any{policy(nil), &CredentialConcurrencyModelPolicyRecord{CredentialID: "cred-1", Model: "gpt", MaxInFlight: limit}}, want: true},
+		{name: "policy without a limit", records: []any{policy(nil)}},
+		{name: "admitted requests", records: []any{counter(1)}, want: true},
+		{name: "idle counter", records: []any{policy(nil), counter(0)}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := context.Background()
+			repo := newCredentialFoundationTestRepository(t)
+			for _, record := range testCase.records {
+				if errCreate := repo.db.Create(record).Error; errCreate != nil {
+					t.Fatal(errCreate)
+				}
+			}
+			referenced, errReferences := (ConcurrencyCredentialReferenceChecker{}).HasCredentialReferences(ctx, repo.db, "cred-1")
+			if errReferences != nil {
+				t.Fatal(errReferences)
+			}
+			if referenced != testCase.want {
+				t.Fatalf("HasCredentialReferences() = %t, want %t", referenced, testCase.want)
+			}
+		})
 	}
 }
 
