@@ -70,6 +70,7 @@ func TestXAIWeeklySubscriptionAndPresenceMatrix(t *testing.T) {
 		{name: "free explicit rejects weekly", profile: `{"subscriptionTier":"Free"}`, percentage: `0`, plan: "Free"},
 		{name: "none rejects weekly", profile: `{"subscription_tier":"none"}`, plan: "Free"},
 		{name: "empty tier is free", profile: `{"subscriptionTier":""}`, plan: "Free"},
+		{name: "grok pro omitted zero", profile: `{"subscriptionTier":"GrokPro"}`, remaining: quotaFloatPtr(100), plan: "Grok Pro"},
 		{name: "paid omitted zero", remaining: quotaFloatPtr(100), plan: "SuperGrok Plus"},
 		{name: "paid explicit zero", percentage: `0`, remaining: quotaFloatPtr(100), plan: "SuperGrok Plus"},
 		{name: "paid numeric string zero", percentage: `"0"`, remaining: quotaFloatPtr(100), plan: "SuperGrok Plus"},
@@ -165,13 +166,18 @@ func TestXAIOmittedTotalDoesNotContradictObservedProductUsage(t *testing.T) {
 }
 
 func TestXAISubscriptionPlanNamesAndAliases(t *testing.T) {
-	for _, test := range []struct{ tier, name string }{
-		{"SuperGrok", "SuperGrok"}, {"SuperGrokPlus", "SuperGrok Plus"},
-		{"SuperGrokPro", "SuperGrok Pro"}, {"SuperGrokHeavy", "SuperGrok Heavy"},
-		{"XPremiumPlus", "X Premium+"}, {"SUBSCRIPTION_TIER_SUPER_GROK_HEAVY", "SuperGrok Heavy"},
+	for _, test := range []struct {
+		tier    string
+		name    string
+		premium bool
+	}{
+		{"GrokPro", "Grok Pro", true}, {"SUBSCRIPTION_TIER_GROK_PRO", "Grok Pro", true},
+		{"SuperGrok", "SuperGrok", false}, {"SuperGrokPlus", "SuperGrok Plus", true},
+		{"SuperGrokPro", "SuperGrok Pro", true}, {"SuperGrokHeavy", "SuperGrok Heavy", true},
+		{"XPremiumPlus", "X Premium+", true}, {"SUBSCRIPTION_TIER_SUPER_GROK_HEAVY", "SuperGrok Heavy", true},
 	} {
 		subscription, errParse := parseXAISubscription([]byte(fmt.Sprintf(`{"subscription_tier":%q}`, test.tier)))
-		if errParse != nil || subscription.entitlement != xaiEntitlementPaid || subscription.plan == nil || subscription.plan.Name != test.name {
+		if errParse != nil || subscription.entitlement != xaiEntitlementPaid || subscription.plan == nil || subscription.plan.Name != test.name || subscription.plan.Premium != test.premium {
 			t.Fatalf("subscription mapping failed: subscription=%+v error=%v", subscription, errParse)
 		}
 	}
