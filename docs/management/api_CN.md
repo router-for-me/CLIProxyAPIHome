@@ -762,7 +762,9 @@ JSON 写入仅在新旧 ICE 服务器的 `urls` 列表内容和顺序相同时�
 
 只读路径为 `credentials/concurrency/lifecycle-config-revision`、`credentials/concurrency/observation-barrier-revision` 和 `plugins/auth-revision`。替换包含这些字段的对象时，必须保留它们当前是否存在以及对应的值。直接设置或删除会被拒绝。
 
-Home 将 `observability.usage.usage-statistics-enabled` 规范化为 `true`。旧的 `oauth.providers.aistudio.ws-auth` 仅为兼容保留并规范化为 `false`，不再下发。CPA 在 Home 模式下不提供 `/v1/ws`。
+Home 将 `observability.usage.usage-statistics-enabled` 规范化为 `true`。
+
+旧的 `oauth.providers.aistudio.ws-auth` 是可选兼容项。显式设置时，Home 将其规范化为 `false`，删除后不会自动补回。在 `config.yaml` 中删除该行时，只有原本仅包含 `ws-auth` 的空白父节点才会一并移除。Home 不向 CPA 下发此项。CPA 在 Home 模式下不提供 `/v1/ws`。
 
 `routing.cooldown.disable-cooling` 仍控制 Home 本地调度冷却，下发给 CPA 的配置独立强制关闭 CPA 本地冷却。`server.port` 配置的是 CPA，运行中的 CPA 需重启才重新绑定端口。Home 监听仍使用 `-addr` 或 `cluster.yaml` 的 `node.port`。
 
@@ -5082,7 +5084,7 @@ Guardian 选择历史存入数据库，跨 Home 节点、配置重载和重启�
 | `routing.cooldown.save-cooldown-status` | boolean | CPA 兼容设置。Home 运行时冷却状态由数据库持久化。 |
 | `routing.cooldown.status-code` | integer | CPA 返回冷却错误时使用的 HTTP 状态码（400–599，默认 429）。 |
 | `routing.cooldown.transient-error-cooldown-seconds` | integer | 随配置携带的 CPA 临时错误冷却设置。 |
-| `oauth.providers.aistudio.ws-auth` | boolean | 仅兼容保留并规范化为 `false`，不下发给 CPA。Home 模式不提供 `/v1/ws`。 |
+| `oauth.providers.aistudio.ws-auth` | boolean | 可选兼容项，显式设置时规范化为 `false`，不下发给 CPA。Home 模式不提供 `/v1/ws`。 |
 | `oauth.request-scoped-errors` | 供应商到规则数组的对象 | OAuth 请求级错误覆盖规则。 |
 | `upstream.codex.disable-codex-cloaking` | boolean | 不再强制注入 Codex OAuth 和 API Key 请求的官方身份请求头。 |
 | `upstream.codex.stream-bootstrap-buffering` | boolean | 缓冲生成前帧，允许在提交流前切换凭证，默认 `false`。 |

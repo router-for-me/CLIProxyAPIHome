@@ -228,6 +228,9 @@ func updateConfigV8Document(doc *yaml.Node, parts []string, update *yaml.Node, m
 			if err := config.NormalizeV8ConfigAliases(update); err != nil {
 				return nil, false, &configV8ResponseError{http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()}}
 			}
+			if yamlRequest {
+				pruneBlankWSAuthParent(before, update)
+			}
 		}
 		// Paths identify YAML keys, never array indexes. Lists are replaced whole.
 		dst := root
@@ -318,6 +321,27 @@ func updateConfigV8Document(doc *yaml.Node, parts []string, update *yaml.Node, m
 		return nil, false, &configV8ResponseError{http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": err.Error()}}
 	}
 	return values, credentialsChanged, nil
+}
+
+// Deleting the last line in the YAML editor can leave a bare "aistudio:",
+// "providers:" or "oauth:". Only prune an implicit null if ws-auth was its sole leaf.
+func pruneBlankWSAuthParent(before, update *yaml.Node) {
+	path := []string{"oauth", "providers", "aistudio", "ws-auth"}
+	if configV8Node(before, path) == nil {
+		return
+	}
+	for i := len(path) - 1; i > 0; i-- {
+		parent := path[:i]
+		if len(configV8Node(before, parent).Content) != 2 {
+			return
+		}
+		if node := configV8Node(update, parent); node != nil {
+			if node.Tag == "!!null" && node.Value == "" && node.Style == 0 {
+				deleteConfigV8Path(update, parent)
+			}
+			return
+		}
+	}
 }
 
 var v8ICEServersPath = []string{"oauth", "providers", "codex", "live-media-relay", "ice-servers"}

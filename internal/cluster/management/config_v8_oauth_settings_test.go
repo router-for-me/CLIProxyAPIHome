@@ -3,6 +3,7 @@ package management
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	coreauth "github.com/router-for-me/CLIProxyAPIHome/internal/cliproxy/auth"
@@ -11,6 +12,64 @@ import (
 	"github.com/router-for-me/CLIProxyAPIHome/internal/home"
 	"github.com/router-for-me/CLIProxyAPIHome/internal/registry"
 )
+
+func TestConfigV8OptionalWebsocketAuth(t *testing.T) {
+	repo, request := newConfigV8AuthIndexRouter(t)
+	const configPath = "/v8/management/config"
+	const field = configPath + "/oauth/providers/aistudio/ws-auth"
+	request("PUT", configPath+"/routing/retry/request-retry", "2", http.StatusOK)
+	request("GET", field, "", http.StatusNotFound)
+	request("PUT", field, "true", http.StatusOK)
+	if got := request("GET", field, "", http.StatusOK); got != "false" {
+		t.Fatalf("ws-auth = %s, want false", got)
+	}
+	request("DELETE", field, "", http.StatusOK)
+	request("GET", field, "", http.StatusNotFound)
+
+	const source = configPath + ".yaml"
+	base := request("GET", source, "", http.StatusOK)
+	const blankStudio = "oauth:\n  providers:\n    aistudio:\n"
+	request("PUT", source, base+blankStudio, http.StatusBadRequest)
+	for _, suffix := range []string{"", "oauth:\n", "oauth:\n  providers:\n", blankStudio} {
+		request("PUT", field, "false", http.StatusOK)
+		request("PUT", source, base+suffix, http.StatusOK)
+		if got := request("GET", source, "", http.StatusOK); strings.Contains(got, "oauth:") {
+			t.Fatalf("empty OAuth parents returned after YAML edit ending in %q", suffix)
+		}
+	}
+	stored, err := repo.LoadConfigSnapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := stored["ws-auth"]; exists {
+		t.Fatal("deleted ws-auth persisted in the database")
+	}
+}
+
+func TestConfigV8WebsocketAuthYAMLEditPreservesSiblings(t *testing.T) {
+	_, request := newConfigV8AuthIndexRouter(t)
+	const path = "/v8/management/config"
+	const source = path + ".yaml"
+	request("PUT", path+"/routing/retry/request-retry", "2", http.StatusOK)
+	base := request("GET", source, "", http.StatusOK)
+	request("PUT", path+"/oauth", `{
+		"providers":{"aistudio":{"ws-auth":false},"antigravity":{"sensitive-words":["keep"]}},
+		"excluded-models":{"acp":["acp/fixture-*"]}
+	}`, http.StatusOK)
+	before := request("GET", source, "", http.StatusOK)
+	// A blank providers section would also discard Antigravity.
+	request("PUT", source, base+"oauth:\n  providers:\n", http.StatusBadRequest)
+	request("PUT", path+"/oauth/providers/aistudio", "null", http.StatusBadRequest)
+	request("PUT", source, strings.Replace(before, "ws-auth: false", "null", 1), http.StatusBadRequest)
+	request("PUT", source, strings.Replace(before, "ws-auth: false", "", 1), http.StatusOK)
+	request("GET", path+"/oauth/providers/aistudio", "", http.StatusNotFound)
+	if got := request("GET", path+"/oauth/providers/antigravity/sensitive-words", "", http.StatusOK); got != `["keep"]` {
+		t.Fatalf("unexpected Antigravity settings: %s", got)
+	}
+	if got := request("GET", path+"/oauth/excluded-models/acp", "", http.StatusOK); got != `["acp/fixture-*"]` {
+		t.Fatalf("unexpected excluded models: %s", got)
+	}
+}
 
 func TestConfigV8OAuthAliasContextReload(t *testing.T) {
 	repo, request := newConfigV8AuthIndexRouter(t)
